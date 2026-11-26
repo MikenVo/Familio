@@ -41,3 +41,10 @@ Hợp đồng tuân thủ: docs/api_contract_v1.md
   + `POST /api/v1/events/batch`: kiểm tra `idempotency_key` chống trùng và lưu sự kiện vào SQLite.
   + `POST /api/v1/heartbeat`: cập nhật trạng thái máy con, ghi Audit Log khi lệch đồng hồ > 120s, trả về `latest_policy_version` và `pending_commands`.
   + `POST /api/v1/commands/{command_id}/ack` và WebSocket `ACK` + `PING` 30s / `PONG` 10s.
+
+[2026-11-26 21:07]
+- Tạo `server/test_contract.py`: Bộ kiểm thử tự động 5 tiêu chí trong Mục 5 của `api_contract_v1.md` (chứng chỉ TLS & ROOT_CA_SHA256, Enroll/JWT/Refresh/Chống IDOR, HMAC-SHA256 Policy tiếng Việt có dấu, Idempotency chống trùng, và Dual Delivery qua WebSocket & Heartbeat) chạy trên DB tạm để không ảnh hưởng dữ liệu thật.
+
+[2026-11-26 21:17]
+- Cải tiến `server/database.py`: Chuyển `get_connection()` sang `@contextmanager` để tự động commit/rollback và `conn.close()` sau mỗi truy vấn, tránh rò rỉ kết nối SQLite trên Windows.
+- Cập nhật `server/test_contract.py` (`ignore_cleanup_errors=True` cho `TemporaryDirectory`).

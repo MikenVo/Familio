@@ -3,21 +3,31 @@ Module quản lý SQLite (chế độ WAL) cho OGK-Server.
 Tuân thủ đặc tả docs/api_contract_v1.md.
 """
 
+from contextlib import contextmanager
 import json
 import sqlite3
 import time
 from pathlib import Path
+from typing import Iterator
 
 DB_PATH = Path(__file__).parent / "ogk_server.db"
 
 
-def get_connection() -> sqlite3.Connection:
-    """Mở kết nối SQLite với chế độ WAL và trả về dict-like Row."""
+@contextmanager
+def get_connection() -> Iterator[sqlite3.Connection]:
+    """Mở kết nối SQLite với chế độ WAL, tự động commit/rollback và đóng kết nối khi thoát."""
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
