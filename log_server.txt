@@ -27,3 +27,17 @@ Hợp đồng tuân thủ: docs/api_contract_v1.md
 [2026-11-26 20:24]
 - Tạo `.gitignore` ở thư mục gốc repo để loại trừ `__pycache__/`, file database tạm (`*.db*`), và private key (`server/certs/*.key`) khi push lên GitHub.
 - Tạo `server/database.py` (Giai đoạn 3): Thiết kế schema SQLite bật `PRAGMA journal_mode=WAL` gồm các bảng `enroll_codes`, `devices`, `refresh_tokens`, `policies`, `event_batches`, `events`, `commands`, kèm dữ liệu seed mặc định để kiểm thử.
+
+[2026-11-26 20:38]
+- Thêm `PyJWT>=2.9.0` vào `server/requirements.txt`.
+- Tạo `server/auth.py`: Xây dựng xác thực JWT `access_token` (15 phút), `refresh_token` (7 ngày, chỉ lưu SHA-256 hash), `policy_secret` (32-byte hex), dependency `get_current_device`, kiểm tra chống IDOR (`verify_device_id`), và xác thực WebSocket handshake (`verify_ws_token`, trả mã `4001`/`4003`).
+- Cập nhật `server/main.py`: Tự động gọi `init_db()` khi khởi động; nối `POST /api/v1/enroll` và `POST /api/v1/auth/refresh` vào SQLite thật; gắn bảo vệ JWT + chống IDOR cho `/heartbeat`, `/policy`, `/events/batch`, `/commands/{id}/ack` và `/ws/agent`.
+
+[2026-11-26 20:59]
+- Tạo `server/ws_manager.py`: Xây dựng `ConnectionManager` quản lý các kết nối WebSocket đang online, hàm `dispatch_command` (Dual Delivery: lưu `PENDING` vào SQLite + đẩy ngay qua WSS nếu online), và hàm `mark_command_ack`.
+- Hoàn thiện `server/main.py` nối toàn bộ 6 REST API & 1 WebSocket vào SQLite thật theo đúng 100% `api_contract_v1.md`:
+  + Validate chặt các giá trị enum (`status` của Heartbeat, 9 `type` & đúng 7 trường của Event, `EXECUTED`/`FAILED` của ACK).
+  + `GET /api/v1/policy`: lấy policy thật từ bảng `policies` và ký HMAC-SHA256 bằng `policy_secret` của thiết bị.
+  + `POST /api/v1/events/batch`: kiểm tra `idempotency_key` chống trùng và lưu sự kiện vào SQLite.
+  + `POST /api/v1/heartbeat`: cập nhật trạng thái máy con, ghi Audit Log khi lệch đồng hồ > 120s, trả về `latest_policy_version` và `pending_commands`.
+  + `POST /api/v1/commands/{command_id}/ack` và WebSocket `ACK` + `PING` 30s / `PONG` 10s.

@@ -1,26 +1,48 @@
 """
-OGK-Server (Mock v1.0) - Tuân thủ docs/api_contract_v1.md
+OGK-Server (v1.0) - Tuân thủ 100% docs/api_contract_v1.md
 Chạy HTTPS/WSS trên cổng 8443.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
+import logging
 import time
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-app = FastAPI(title="OGK-Server (OpenGuard Kids)", version="1.0.0")
+from auth import (
+    create_access_token,
+    create_policy_secret,
+    create_refresh_token,
+    get_current_device,
+    hash_token,
+    verify_device_id,
+    verify_ws_token,
+)
+from database import get_connection, init_db
+from ws_manager import mark_command_ack, ws_manager
 
-MOCK_DEVICE_ID = "12-550e8400-e29b-41d4-a716-446655440000"
-MOCK_POLICY_SECRET = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+logger = logging.getLogger("ogk_server")
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="OGK-Server (OpenGuard Kids)", version="1.0.0", lifespan=lifespan)
 
 
 # --- Custom Exception Handlers (đúng format {error_code, message}) ---
@@ -38,7 +60,7 @@ async def validation_exception_handler(_: Request, exc: RequestValidationError) 
     )
 
 
-# --- Pydantic Schemas ---
+# --- Pydantic Schemas (khớp 100% hợp đồng) ---
 class EnrollRequest(BaseModel):
     enroll_code: str
     device_fingerprint: str
@@ -56,7 +78,7 @@ class HeartbeatRequest(BaseModel):
     device_id: str
     local_time: int
     policy_version: int
-    status: str
+    status: Literal["ACTIVE", "IDLE", "LOCKED", "FAIL_OPEN"]
     quota_used_sec: int
     group_used_sec: dict[str, int]
     tray_ui_alive: bool
@@ -65,10 +87,22 @@ class HeartbeatRequest(BaseModel):
 
 
 class EventItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # Chỉ cho phép đúng 7 trường theo mục 2.5
+
     ts: int
     device_id: str
     child_id: int
-    type: str
+    type: Literal[
+        "app_start",
+        "app_stop",
+        "domain_query",
+        "blocked_app",
+        "blocked_domain",
+        "quota_warning",
+        "locked",
+        "unlock_request",
+        "override_granted",
+    ]
     subject: str
     duration_sec: int
     policy_id: int
@@ -80,12 +114,12 @@ class EventsBatchRequest(BaseModel):
 
 
 class CommandAckRequest(BaseModel):
-    status: str
+    status: Literal["EXECUTED", "FAILED"]
     executed_at: int
     detail: str = ""
 
 
-# --- Helper ký HMAC-SHA256 cho Policy ---
+# --- Helper ký HMAC-SHA256 cho Policy (mục 1.4) ---
 def sign_policy(policy_obj: dict[str, Any], policy_secret: str) -> str:
     canonical = json.dumps(
         policy_obj,
@@ -98,138 +132,319 @@ def sign_policy(policy_obj: dict[str, Any], policy_secret: str) -> str:
 
 # --- 6 REST Endpoints ---
 @app.post("/api/v1/enroll")
-async def enroll(_: EnrollRequest) -> dict[str, Any]:
+async def enroll(body: EnrollRequest) -> dict[str, Any]:
     now = int(time.time())
+    with get_connection() as conn:
+        code_row = conn.execute(
+            "SELECT * FROM enroll_codes WHERE code = ?",
+            (body.enroll_code,),
+        ).fetchone()
+
+        if code_row is None or code_row["used"] != 0 or code_row["expires_at"] < now:
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "INVALID_ENROLL_CODE", "message": "Enroll code is invalid or expired"},
+            )
+
+        child_id = int(code_row["child_id"])
+        policy_secret = create_policy_secret()
+        temp_id = f"pending-{uuid.uuid4()}"
+
+        cursor = conn.execute(
+            """
+            INSERT INTO devices (
+                device_id, child_id, device_fingerprint, device_name,
+                os_version, agent_version, policy_secret, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+            """,
+            (
+                temp_id,
+                child_id,
+                body.device_fingerprint,
+                body.device_name,
+                body.os_version,
+                body.agent_version,
+                policy_secret,
+                now,
+            ),
+        )
+        seq_id = cursor.lastrowid
+        device_id = f"{seq_id}-{uuid.uuid4()}"
+        conn.execute("UPDATE devices SET device_id = ? WHERE seq_id = ?", (device_id, seq_id))
+        conn.execute("UPDATE enroll_codes SET used = 1 WHERE code = ?", (body.enroll_code,))
+
+        access_token, access_expires_at = create_access_token(device_id, child_id)
+        refresh_token, refresh_expires_at = create_refresh_token()
+        conn.execute(
+            """
+            INSERT INTO refresh_tokens (token_hash, device_id, expires_at, revoked)
+            VALUES (?, ?, ?, 0)
+            """,
+            (hash_token(refresh_token), device_id, refresh_expires_at),
+        )
+
     return {
-        "device_id": MOCK_DEVICE_ID,
-        "child_id": 3,
-        "access_token": "mock_jwt_15m",
-        "access_expires_at": now + 900,
-        "refresh_token": "mock_opaque_token_7d",
-        "refresh_expires_at": now + 604800,
-        "policy_secret": MOCK_POLICY_SECRET,
+        "device_id": device_id,
+        "child_id": child_id,
+        "access_token": access_token,
+        "access_expires_at": access_expires_at,
+        "refresh_token": refresh_token,
+        "refresh_expires_at": refresh_expires_at,
+        "policy_secret": policy_secret,
         "server_time": now,
     }
 
 
 @app.post("/api/v1/auth/refresh")
-async def refresh(_: RefreshRequest) -> dict[str, Any]:
+async def refresh(body: RefreshRequest) -> dict[str, Any]:
     now = int(time.time())
+    token_hash = hash_token(body.refresh_token)
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT rt.*, d.child_id, d.status AS device_status
+            FROM refresh_tokens rt
+            JOIN devices d ON rt.device_id = d.device_id
+            WHERE rt.token_hash = ? AND rt.device_id = ?
+            """,
+            (token_hash, body.device_id),
+        ).fetchone()
+
+    if row is None or row["revoked"] != 0 or row["expires_at"] < now:
+        raise HTTPException(
+            status_code=401,
+            detail={"error_code": "REFRESH_TOKEN_INVALID", "message": "Refresh token is invalid or expired"},
+        )
+    if row["device_status"] == "REVOKED":
+        raise HTTPException(
+            status_code=403,
+            detail={"error_code": "DEVICE_REVOKED", "message": "Device has been revoked"},
+        )
+
+    access_token, access_expires_at = create_access_token(body.device_id, int(row["child_id"]))
     return {
-        "access_token": "mock_new_jwt_15m",
-        "access_expires_at": now + 900,
+        "access_token": access_token,
+        "access_expires_at": access_expires_at,
         "server_time": now,
     }
 
 
 @app.post("/api/v1/heartbeat")
-async def heartbeat(_: HeartbeatRequest) -> dict[str, Any]:
+async def heartbeat(
+    body: HeartbeatRequest,
+    current_device: dict[str, Any] = Depends(get_current_device),
+) -> dict[str, Any]:
+    verify_device_id(body.device_id, current_device)
     now = int(time.time())
+
+    if abs(body.clock_skew_detected_sec) > 120 or abs(body.local_time - now) > 120:
+        logger.warning(
+            "AUDIT clock_skew device_id=%s reported=%s actual_diff=%s",
+            body.device_id,
+            body.clock_skew_detected_sec,
+            body.local_time - now,
+        )
+
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE devices
+            SET last_heartbeat_at = ?, last_agent_status = ?, quota_used_sec = ?,
+                tray_ui_alive = ?, fail_open_active = ?
+            WHERE device_id = ?
+            """,
+            (
+                now,
+                body.status,
+                body.quota_used_sec,
+                1 if body.tray_ui_alive else 0,
+                1 if body.fail_open_active else 0,
+                body.device_id,
+            ),
+        )
+        policy_row = conn.execute(
+            """
+            SELECT policy_version FROM policies
+            WHERE child_id = ?
+            ORDER BY policy_version DESC LIMIT 1
+            """,
+            (current_device["child_id"],),
+        ).fetchone()
+        latest_policy_version = int(policy_row["policy_version"]) if policy_row else 1
+
+        cmd_rows = conn.execute(
+            """
+            SELECT command_id, type, payload_json, issued_at
+            FROM commands
+            WHERE device_id = ? AND status = 'PENDING'
+            ORDER BY command_id ASC
+            """,
+            (body.device_id,),
+        ).fetchall()
+
+    pending_commands = [
+        {
+            "command_id": int(r["command_id"]),
+            "type": r["type"],
+            "payload": json.loads(r["payload_json"]),
+            "issued_at": int(r["issued_at"]),
+        }
+        for r in cmd_rows
+    ]
     return {
         "server_time": now,
-        "latest_policy_version": 5,
-        "pending_commands": [],
+        "latest_policy_version": latest_policy_version,
+        "pending_commands": pending_commands,
     }
 
 
 @app.get("/api/v1/policy")
-async def get_policy() -> dict[str, Any]:
-    now = int(time.time())
-    weekday_row = [0] * 14 + [1] * 28 + [0] * 6
-    weekend_row = [0] * 14 + [1] * 30 + [0] * 4
+async def get_policy(current_device: dict[str, Any] = Depends(get_current_device)) -> dict[str, Any]:
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT policy_id, child_id, policy_version, policy_json, updated_at
+            FROM policies
+            WHERE child_id = ?
+            ORDER BY policy_version DESC LIMIT 1
+            """,
+            (current_device["child_id"],),
+        ).fetchone()
+
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "POLICY_NOT_FOUND", "message": "No policy configured for child"},
+        )
+
+    policy_body = json.loads(row["policy_json"])
     policy_obj = {
-        "policy_id": 105,
-        "child_id": 3,
-        "policy_version": 5,
-        "updated_at": now - 100,
-        "offline_fail_open_days": 4,
-        "clock_skew_threshold_sec": 120,
-        "daily_quota_min": {"weekday": 90, "weekend": 150},
-        "weekly_schedule": [weekday_row] * 5 + [weekend_row] * 2,
-        "app_control": {
-            "mode": "BLOCKLIST",
-            "blocked_apps": [
-                {
-                    "name": "game_x.exe",
-                    "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
-                    "reason": "Trò chơi bị hạn chế",
-                }
-            ],
-            "allowed_apps": [],
-            "group_budgets": [
-                {
-                    "group_id": "study",
-                    "daily_limit_min": None,
-                    "apps": [
-                        {
-                            "name": "winword.exe",
-                            "sha256": "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3",
-                        }
-                    ],
-                },
-                {
-                    "group_id": "games",
-                    "daily_limit_min": 45,
-                    "apps": [
-                        {
-                            "name": "robloxplayerbeta.exe",
-                            "sha256": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
-                        }
-                    ],
-                },
-            ],
-        },
-        "dns_control": {
-            "enforce_safesearch": True,
-            "blocked_categories": ["social_media", "inappropriate"],
-            "blocked_domains": ["example-social.com", "example-blocked.test"],
-            "allowed_domains": ["khanacademy.org"],
-            "category_domains": {
-                "education": ["khanacademy.org"],
-                "entertainment": ["youtubekids.com"],
-                "social_media": ["tiktok.com"],
-                "games": ["roblox.com"],
-                "inappropriate": ["test-inappropriate.example"],
-                "uncategorized": [],
-            },
-        },
+        "policy_id": int(row["policy_id"]),
+        "child_id": int(row["child_id"]),
+        "policy_version": int(row["policy_version"]),
+        "updated_at": int(row["updated_at"]),
+        **policy_body,
     }
     return {
         "policy": policy_obj,
-        "signature": sign_policy(policy_obj, MOCK_POLICY_SECRET),
+        "signature": sign_policy(policy_obj, current_device["policy_secret"]),
     }
 
 
 @app.post("/api/v1/events/batch")
-async def events_batch(body: EventsBatchRequest) -> dict[str, Any]:
+async def events_batch(
+    body: EventsBatchRequest,
+    current_device: dict[str, Any] = Depends(get_current_device),
+) -> dict[str, Any]:
+    for item in body.events:
+        verify_device_id(item.device_id, current_device)
+
+    now = int(time.time())
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT 1 FROM event_batches WHERE idempotency_key = ?",
+            (body.idempotency_key,),
+        ).fetchone()
+        if existing is not None:
+            return {"accepted": 0, "duplicate": True}
+
+        conn.execute(
+            """
+            INSERT INTO event_batches (idempotency_key, device_id, accepted_count, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (body.idempotency_key, current_device["device_id"], len(body.events), now),
+        )
+        conn.executemany(
+            """
+            INSERT INTO events (batch_key, ts, device_id, child_id, type, subject, duration_sec, policy_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    body.idempotency_key,
+                    e.ts,
+                    e.device_id,
+                    e.child_id,
+                    e.type,
+                    e.subject,
+                    e.duration_sec,
+                    e.policy_id,
+                )
+                for e in body.events
+            ],
+        )
+
     return {"accepted": len(body.events), "duplicate": False}
 
 
 @app.post("/api/v1/commands/{command_id}/ack")
-async def command_ack(command_id: int, _: CommandAckRequest) -> dict[str, Any]:
-    _ = command_id
+async def command_ack(
+    command_id: int,
+    body: CommandAckRequest,
+    current_device: dict[str, Any] = Depends(get_current_device),
+) -> dict[str, Any]:
+    updated = mark_command_ack(
+        device_id=current_device["device_id"],
+        command_id=command_id,
+        status=body.status,
+        executed_at=body.executed_at,
+        detail=body.detail,
+    )
+    if not updated:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "COMMAND_NOT_FOUND", "message": "Command not found for this device"},
+        )
     return {"ok": True}
 
 
-# --- 1 WebSocket Endpoint ---
+# --- 1 WebSocket Endpoint (mục 3) ---
 @app.websocket("/api/v1/ws/agent")
 async def ws_agent(websocket: WebSocket) -> None:
     auth_header = websocket.headers.get("authorization", "")
-    if not auth_header.startswith("Bearer "):
-        await websocket.close(code=4001)
+    device, close_code = verify_ws_token(auth_header)
+    if device is None:
+        await websocket.close(code=close_code or 4001)
         return
 
+    device_id = device["device_id"]
     await websocket.accept()
+    ws_manager.register(device_id, websocket)
     try:
         while True:
-            # Nhận ACK hoặc PONG từ Agent (timeout 30s để gửi PING định kỳ)
             try:
-                data = await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
-                _ = data
+                raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
+                msg = json.loads(raw_text)
+                if msg.get("msg_type") == "ACK" and "command_id" in msg:
+                    ack_status = msg.get("status", "EXECUTED")
+                    if ack_status in ("EXECUTED", "FAILED"):
+                        mark_command_ack(
+                            device_id=device_id,
+                            command_id=int(msg["command_id"]),
+                            status=ack_status,
+                            executed_at=int(msg.get("executed_at", time.time())),
+                            detail=str(msg.get("detail", "")),
+                        )
             except asyncio.TimeoutError:
                 await websocket.send_json({"msg_type": "PING", "ts": int(time.time())})
-    except WebSocketDisconnect:
+                # Chờ phản hồi PONG (hoặc gói khác) trong 10 giây theo mục 3
+                pong_text = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+                pong_msg = json.loads(pong_text)
+                if pong_msg.get("msg_type") == "ACK" and "command_id" in pong_msg:
+                    ack_status = pong_msg.get("status", "EXECUTED")
+                    if ack_status in ("EXECUTED", "FAILED"):
+                        mark_command_ack(
+                            device_id=device_id,
+                            command_id=int(pong_msg["command_id"]),
+                            status=ack_status,
+                            executed_at=int(pong_msg.get("executed_at", time.time())),
+                            detail=str(pong_msg.get("detail", "")),
+                        )
+    except (WebSocketDisconnect, asyncio.TimeoutError, json.JSONDecodeError):
         pass
+    finally:
+        ws_manager.unregister(device_id, websocket)
 
 
 if __name__ == "__main__":
