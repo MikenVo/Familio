@@ -1,0 +1,29 @@
+============================================================
+NHẬT KÝ KỸ THUẬT - PHẦN MÁY CHỦ (OGK-Server)
+Thành viên: Trưn Đăng (Bên B)
+Branch: server
+Hợp đồng tuân thủ: docs/api_contract_v1.md
+============================================================
+
+[2026-11-26 19:11]
+- Clone repository Familio từ GitHub (https://github.com/MikenVo/Familio) về máy tại D:\MangMayTinh\Familio.
+
+[2026-11-26 19:12]
+- Tạo và chuyển sang branch riêng `server` (`git checkout -b server`) để làm việc độc lập, tránh xung đột với các thành viên khác.
+
+[2026-11-26 19:20]
+- Đọc và phân tích đặc tả hợp đồng giao tiếp mạng v1.0 (`api_contract_v1.md`), chốt lộ trình triển khai:
+  1. Tạo Self-signed Root CA (`root_ca.crt`), chứng chỉ Server và mã băm `ROOT_CA_SHA256`.
+  2. Dựng khung FastAPI Mock chạy HTTPS/WSS cổng 8443 (6 REST endpoint + 1 WebSocket).
+  3. Tích hợp SQLite (WAL) và các logic nghiệp vụ thật (JWT, HMAC-SHA256, Idempotency, Dual Delivery).
+- Khởi tạo file `log_server.txt` để ghi nhận các thay đổi kỹ thuật theo mốc thời gian.
+
+[2026-11-26 19:24]
+- Tạo thư mục `server/` và các file nền tảng cho Giai đoạn 1 & Giai đoạn 2:
+  + `server/requirements.txt`: Khai báo thư viện FastAPI, Uvicorn, Cryptography, Pydantic.
+  + `server/gen_certs.py`: Script sinh Self-signed Root CA (`root_ca.crt`), chứng chỉ Server (`server.crt`, `server.key`) có gắn SAN IP LAN, và xuất `ROOT_CA_SHA256`.
+  + `server/main.py`: Khung FastAPI Mock chạy HTTPS/WSS cổng 8443, đủ 6 REST endpoint + 1 WebSocket (`/api/v1/ws/agent`), custom exception handler chuẩn `{error_code, message}`, và hàm ký HMAC-SHA256 chuẩn Canonical JSON cho `GET /api/v1/policy`.
+
+[2026-11-26 20:24]
+- Tạo `.gitignore` ở thư mục gốc repo để loại trừ `__pycache__/`, file database tạm (`*.db*`), và private key (`server/certs/*.key`) khi push lên GitHub.
+- Tạo `server/database.py` (Giai đoạn 3): Thiết kế schema SQLite bật `PRAGMA journal_mode=WAL` gồm các bảng `enroll_codes`, `devices`, `refresh_tokens`, `policies`, `event_batches`, `events`, `commands`, kèm dữ liệu seed mặc định để kiểm thử.
