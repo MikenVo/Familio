@@ -1,0 +1,18 @@
+# Thư mục dữ liệu tạm phục vụ kiểm thử (Unit Test & CLI Test)
+.tmp_test/
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
