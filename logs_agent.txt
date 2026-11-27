@@ -1,0 +1,241 @@
+================================================================================
+FAMILIO — NHẬT KÝ PHÁT TRIỂN (DEVELOPMENT LOG)
+Quy chuẩn: Mỗi mục bắt buộc theo mốc YYYY-MM-DD HH:MM và đủ 2 phần:
+  1. Công việc đã thực hiện
+  2. Lý do thực hiện
+================================================================================
+
+--------------------------------------------------------------------------------
+[2026-11-26 11:28] Khởi tạo cấu trúc dự án Agent và thư mục dữ liệu Runtime
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Khởi tạo khung thư mục mã nguồn tại `D:\Projects\Development\Familio\agent\` gồm:
+     + `requirements.txt`, `config.py`, `service.py`
+     + `storage/` (`db.py`, `crypto.py`)
+     + `security/`, `network/`, `enforcer/`
+   - Khởi tạo thư mục dữ liệu runtime trên hệ thống tại `C:\ProgramData\Familio\` gồm:
+     + `logs/`
+     + `ipc_token.txt`
+     + `ogk_agent.db`
+
+2. Lý do thực hiện:
+   - Phân tách rõ mã nguồn (quản lý trên Git) và dữ liệu vận hành cục bộ (SQLite cache, token, log) để tránh lộ thông tin nhạy cảm lên repository và áp dụng chính xác cơ chế phân quyền Windows ACL lên thư mục dữ liệu.
+   - Tổ chức các module theo trách nhiệm độc lập (`storage`, `security`, `network`, `enforcer`) để dễ mở rộng và kiểm thử song song theo kiến trúc Familio.
+
+--------------------------------------------------------------------------------
+[2026-11-26 11:35] Cấu hình đường dẫn động và thiết lập ACL thủ công cho ProgramData
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Triển khai module cấu hình đường dẫn động tại `agent/config.py` (khai báo `DATA_DIR`, `DB_PATH`, `LOG_DIR`, `IPC_TOKEN_PATH` lấy theo biến môi trường `PROGRAMDATA`, trỏ tới `C:\ProgramData\Familio`, kèm hàm `ensure_data_dirs()`).
+   - Thiết lập Windows ACL thủ công cho thư mục `C:\ProgramData\Familio` bằng lệnh:
+     `icacls "C:\ProgramData\Familio" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
+   - Kiểm tra kết quả bằng `icacls "C:\ProgramData\Familio"`: xác nhận chỉ còn 2 mục quyền `NT AUTHORITY\SYSTEM:(OI)(CI)(F)` và `BUILTIN\Administrators:(OI)(CI)(F)`.
+
+2. Lý do thực hiện:
+   - Dùng `agent/config.py` làm nguồn cấu hình tập trung giúp các module (`db.py`, `crypto.py`, `service.py`) dùng chung đường dẫn, tránh hardcode rải rác.
+   - Mặc định `C:\ProgramData` cho phép nhóm `Users` đọc và tạo tệp; việc ngắt kế thừa (`/inheritance:r`) và chỉ cấp toàn quyền cho `SYSTEM` và `Administrators` đáp ứng yêu cầu bảo vệ đặc quyền cục bộ (ngăn tài khoản của trẻ đọc, sửa hoặc xóa CSDL và cấu hình).
+
+--------------------------------------------------------------------------------
+[2026-11-26 11:42] Tự động hóa phân quyền ACL bằng Python (`agent/security/acl.py`)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Tạo module `D:\Projects\Development\Familio\agent\security\acl.py`.
+   - Triển khai các hàm:
+     + `is_admin_or_system()`: kiểm tra đặc quyền tiến trình hiện tại.
+     + `_run_icacls()`: thực thi `icacls` qua `subprocess.run` với cờ `CREATE_NO_WINDOW`.
+     + `apply_data_dir_acl()`: đặt lại quyền sạch (`/reset /T /C`), ngắt kế thừa và khóa quyền `C:\ProgramData\Familio` chỉ cho `SYSTEM` (`*S-1-5-18`) và `Administrators` (`*S-1-5-32-544`).
+     + `apply_ipc_token_acl()`: chuẩn bị sẵn hàm cấp quyền chỉ đọc (`R`) cho nhóm `Users` (`*S-1-5-32-545`) trên tệp `ipc_token.txt` phục vụ giao tiếp Tray UI.
+
+2. Lý do thực hiện:
+   - Tự động hóa quá trình thiết lập ACL ngay khi cài đặt hoặc khởi động Windows Service, đảm bảo Familio chạy đúng yêu cầu bảo mật trên máy Windows sạch mà không cần thao tác tay.
+   - Sử dụng mã SID chuẩn của Windows thay vì tên nhóm dạng chuỗi để tránh lỗi không tương thích khi cài trên các phiên bản Windows khác ngôn ngữ.
+
+--------------------------------------------------------------------------------
+[2026-11-26 11:47] Cấu hình Python Package và kiểm chứng module ACL
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Tạo 2 tệp rỗng `agent/__init__.py` và `agent/security/__init__.py`.
+   - Chạy kiểm chứng dưới quyền Administrator tại thư mục gốc dự án:
+     + `python -m agent.security.acl`
+     + `icacls "C:\ProgramData\Familio"`
+
+2. Lý do thực hiện:
+   - Khai báo `agent` và `agent.security` là các Python package hợp lệ để `agent/security/acl.py` có thể import chuẩn hóa từ `agent.config` khi chạy theo cú pháp module (`python -m`).
+   - Xác minh thực tế hàm `apply_data_dir_acl()` vận hành không lỗi và áp đúng bộ quyền ACL trên hệ điều hành trước khi tích hợp vào Windows Service.
+
+
+--------------------------------------------------------------------------------
+[2026-11-26 12:24] Triển khai tầng lưu trữ cục bộ SQLite (WAL) và bảo mật dữ liệu tại chỗ (DPAPI, HMAC)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Tạo và triển khai `agent/storage/__init__.py`, `agent/storage/crypto.py`, `agent/storage/db.py` và cập nhật `agent/requirements.txt`.
+   - Trong `agent/storage/crypto.py`:
+     + Triển khai `encrypt_secret()` và `decrypt_secret()` gọi trực tiếp Windows DPAPI (`crypt32.dll` qua `ctypes`) với cờ `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN` và `DPAPI_ENTROPY` cố định của ứng dụng.
+     + Triển khai `get_device_fingerprint()` tạo mã băm SHA-256 (64 ký tự hex) từ `MachineGuid` và thông tin phần cứng SMBIOS trong Windows Registry (`KEY_WOW64_64KEY`), không sử dụng địa chỉ MAC.
+     + Triển khai `compute_policy_hmac()` và `verify_policy_hmac()` theo chuẩn Canonical JSON (`sort_keys=True, separators=(",", ":"), ensure_ascii=False`) và `hmac.compare_digest()` của Hợp đồng 1.
+   - Trong `agent/storage/db.py`:
+     + Triển khai lớp `LocalStorage` cấu hình SQLite với `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000` kết hợp `threading.RLock()`.
+     + Khởi tạo đủ 4 bảng (`device_config`, `policy_cache`, `event_queue`, `sync_state`) và các chỉ mục `idx_event_queue_synced_seq`, `idx_event_queue_ts`.
+     + Cung cấp đầy đủ API nội bộ: `init_db()`, `save_device_config()`, `get_device_config()`, `mark_device_revoked()`, `save_policy()`, `get_policy()`, `enqueue_event()`, `get_unsynced_batch()`, `mark_batch_synced()`, `update_sync_state()`, `get_sync_state()`, `wipe_local_data()`, `purge_old_events()`.
+   - Tạo bộ kiểm thử tự động `tests/test_storage.py` chạy trên thư mục tạm (`TemporaryDirectory`) và thực thi `python -m unittest discover -s tests -v`: PASS 10/10 kịch bản kiểm thử (0 lỗi, 0 cảnh báo).
+
+2. Lý do thực hiện:
+   - Sử dụng Windows DPAPI với cờ `CRYPTPROTECT_LOCAL_MACHINE` kèm entropy riêng giúp khóa mã hóa được quản lý bởi hệ điều hành ở cấp máy: cả tiến trình cài đặt (Administrator) và Windows Service (`LocalSystem`) trên cùng máy đều giải mã được `refresh_token` và `policy_secret`, không cần hardcode khóa đối xứng trong mã nguồn và vô hiệu hóa việc sao chép tệp `ogk_agent.db` sang máy khác để giải mã.
+   - Chế độ SQLite `WAL` (Write-Ahead Logging) kết hợp `busy_timeout=5000` và `RLock` cho phép nhiều luồng trong Windows Service (luồng giám sát tiến trình/DNS ghi sự kiện, luồng đồng bộ mạng đọc lô sự kiện, luồng IPC phục vụ Tray UI) hoạt động đồng thời mà không gây lỗi `database is locked`.
+   - Cấu trúc 4 bảng tách biệt rõ dữ liệu định danh một dòng (`device_config`, `policy_cache`, `sync_state` đều ràng buộc `CHECK (id = 1)`) với hàng đợi sự kiện (`event_queue`), giúp kiểm soát chặt tính toàn vẹn chính sách qua chữ ký HMAC-SHA256 và theo dõi chính xác mốc `last_server_contact_ts` phục vụ cơ chế Fail-open 4 ngày.
+   - Cơ chế lưu và giữ nguyên `batch_key` (`<first_seq_id>-<uuidv4>`) trong `get_unsynced_batch()` cho tới khi `mark_batch_synced()` được gọi đảm bảo khi mất mạng hoặc timeout giữa chừng, các lần thử gửi lại tiếp theo vẫn dùng đúng một `idempotency_key` và đúng tập sự kiện đó, giúp Server chống chèn trùng dữ liệu theo Hợp đồng 1.
+
+
+--------------------------------------------------------------------------------
+[2026-11-26 20:58] [AGENT] Triển khai bộ đếm thời gian sử dụng và khóa màn hình (agent/enforcer/screentime.py)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Tạo và triển khai 3 tệp mới: `agent/enforcer/__init__.py`, `agent/enforcer/screentime.py`, và `tests/test_screentime.py` (tuyệt đối không tạo tệp JSON mẫu bên ngoài).
+   - Trong `agent/enforcer/screentime.py`:
+     + Triển khai các hàm tích hợp Windows API qua `ctypes`: `get_idle_duration_sec()` (`user32.GetLastInputInfo` + `kernel32.GetTickCount64`), `is_workstation_locked()` (`user32.OpenInputDesktop` + `GetUserObjectInformationW`), `lock_workstation()` (`user32.LockWorkStation`) và `get_schedule_slot()` (quy đổi giờ UTC+7 sang ma trận lịch tuần `7x48`).
+     + Triển khai lớp `ScreenTimeEnforcer` tách bạch Monotonic Clock (`time.monotonic()`) và Wall Clock (`UTC+7`), hỗ trợ chặn bẫy Sleep/Hibernate (`max_delta_sec = 15.0`), tạm dừng cộng giờ khi Idle (`>= 300s`) hoặc khóa màn hình, lưu bền vững vào bảng `sync_state` của SQLite mỗi 30 giây và khi khóa/dừng, kiểm tra cơ chế Fail-Open 4 ngày (`> 345600s`), ghi sự kiện `quota_warning` ở các mốc còn 10/5/1 phút (`600s`, `300s`, `60s`), đếm ngược 60 giây ân hạn trước khi khóa màn hình và ghi sự kiện `locked` vào `event_queue`.
+     + Hỗ trợ Dependency Injection (`monotonic_fn`, `wall_time_fn`, `idle_sec_fn`, `is_locked_fn`, `lock_workstation_fn`) và chế độ chạy thử CLI (`--dry-run`) trên DB tạm.
+   - Thực thi bộ kiểm thử tự động `python -m unittest discover -s tests -v`: PASS 17/17 kịch bản kiểm thử (7 kịch bản `test_screentime.py` + 10 kịch bản `test_storage.py`, 0 lỗi, 0 cảnh báo).
+
+2. Lý do thực hiện:
+   - Tách bạch `time.monotonic()` và giờ hệ thống (`Wall Clock UTC+7`): đồng hồ hệ thống trên Windows có thể bị thay đổi hoặc nhảy lùi bởi người dùng/NTP, nên mọi phép đo thời lượng (`quota_used_sec`) và đếm ngược 60 giây ân hạn (`grace_period`) bắt buộc dựa trên `time.monotonic()` (bộ đếm đơn điệu của phần cứng chỉ tiến về phía trước); trong khi `Wall Clock UTC+7` chỉ dùng để xác định mốc qua ngày mới (`YYYY-MM-DD`) và tra cứu ô 30 phút hiện tại trong ma trận lịch tuần `schedule_7x48`.
+   - Cơ chế chống nhảy `delta` (`delta > max_delta_sec`): trên Windows, `time.monotonic()` (dựa trên `QueryPerformanceCounter`) vẫn tiếp tục tăng trong thời gian máy ngủ đông (Sleep/Hibernate). Việc giới hạn `max_delta_sec = 15.0` giây với chu kỳ `tick_interval = 1.0` giây giúp loại bỏ ngay bước nhảy lớn khi máy vừa thức dậy, không cộng oan thời gian ngủ máy vào hạn mức của trẻ.
+   - Sử dụng trực tiếp Windows API (`GetLastInputInfo`, `GetTickCount64`, `OpenInputDesktop`) qua `ctypes` giúp đo chính xác thời gian không thao tác chuột/phím và trạng thái màn hình khóa `Winlogon` mà không cần cài thêm thư viện C mở rộng bên ngoài.
+   - Lưu trữ định kỳ `quota_used_sec`, `quota_date`, `fail_open_active` vào bảng `sync_state` (SQLite WAL) đảm bảo khi máy bị tắt ngang hoặc khởi động lại, Agent khôi phục đúng số giây đã dùng trong ngày.
+
+3. Hành vi của Monotonic Clock qua từng tình huống thực tế:
+   - (a) Trẻ chỉnh lùi đồng hồ Windows: Dù `wall_time` bị chỉnh lùi vài tiếng, `time.monotonic()` hoàn toàn độc lập với giờ hệ thống và vẫn tăng đều. Do đó `delta = now_mono - prev_mono` vẫn dương và `quota_used_sec` tiếp tục cộng dồn chính xác, trẻ không thể ăn gian thêm thời gian.
+   - (b) Máy ngủ đông (Sleep/Hibernate): Khi máy thức dậy sau 1 tiếng ngủ, nhịp `tick()` đầu tiên ghi nhận `delta = now_mono - prev_mono` (~3600s) vượt ngưỡng `max_delta_sec` (`15.0s`). Hệ thống cập nhật `prev_mono = now_mono` nhưng bỏ qua `delta` của nhịp này (`effective_delta = 0`), giữ nguyên `quota_used_sec` trước lúc ngủ.
+   - (c) Trẻ không thao tác (Idle > 5 phút) hoặc khóa màn hình: Khi `get_idle_duration_sec() >= 300s` hoặc `is_workstation_locked() == True`, vòng lặp vẫn cập nhật `prev_mono = now_mono` ở mỗi nhịp nhưng đặt `effective_delta = 0` (tạm dừng cộng vào `quota_used_sec`). Khi trẻ thao tác trở lại, bộ đếm chỉ cộng tiếp từ nhịp hiện tại, không cộng bù khoảng thời gian rời máy.
+   - (d) Trẻ khởi động lại máy (Reboot): Khi Windows khởi động lại, `time.monotonic()` quay về gần `0`, nhưng `ScreenTimeEnforcer` đọc bảng `sync_state` trong SQLite: nếu `quota_date == today_str` (cùng ngày `UTC+7`), hệ thống nạp lại `quota_used_sec` đã lưu trước khi reboot rồi cộng tiếp `delta` mới; nếu đã sang ngày mới (`quota_date != today_str`), hệ thống tự động đặt lại `quota_used_sec = 0`.
+   - (e) Mất mạng quá 4 ngày (Fail-open) rồi có mạng lại: Khi `now_utc_ts - last_server_contact_ts > 345600` (4 ngày), `fail_open_active` bật `True` — bộ đếm vẫn ghi nhận `quota_used_sec` theo `monotonic` nhưng tạm ngưng mọi lệnh khóa máy và xóa bộ đếm ân hạn. Khi kết nối Server khôi phục (`fail_open_active` về `False`), nếu `quota_used_sec` đã vượt hạn mức ngày, hệ thống không khóa đột ngột mà khởi tạo mốc `_grace_start_mono = now_mono` mới để đếm ngược đủ 60 giây ân hạn cho trẻ kịp lưu bài trước khi khóa.
+
+4. Cách chạy thử và kiểm chứng:
+   - Chạy toàn bộ bộ kiểm thử tự động (Unit Tests):
+     `python -m unittest discover -s tests -v`
+   - Chạy riêng bộ kiểm thử module ScreenTimeEnforcer:
+     `python -m unittest tests/test_screentime.py -v`
+   - Chạy chế độ thử nghiệm trực tiếp (`--dry-run`) trên cơ sở dữ liệu tạm để quan sát trực quan từng giây (`wall_time`, `delta`, `quota_used_sec`, `idle_sec`, `trạng thái`, cảnh báo và đếm ngược ân hạn) mà không khóa máy thật:
+     `python -m agent.enforcer.screentime --dry-run --quota-min 1 --grace-sec 10`
+
+
+--------------------------------------------------------------------------------
+[2026-11-27 09:40] [AGENT] Triển khai bộ kiểm soát ứng dụng và liên kết đồng bộ với ScreenTime (agent/enforcer/app_controller.py)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Cài đặt thư viện `psutil` (`psutil-7.2.2`) vào môi trường Python hiện hành và bổ sung `psutil>=5.9.0` vào `agent/requirements.txt`.
+   - Mở rộng tương thích ngược `agent/enforcer/screentime.py` (`ScreenTimeEnforcer.tick()` trả về thêm `now_mono`, `is_counting`, `is_idle`, `is_locked`, `today_str`; `persist_state()` hỗ trợ `reset_group_used=True` khi bước sang ngày mới) và cập nhật `agent/enforcer/__init__.py` theo chuẩn PEP 562 lazy import.
+   - Tạo và triển khai `agent/enforcer/app_controller.py` gồm:
+     + `ExeHashCache` (`SHA256Cache`): bộ nhớ đệm mã băm SHA-256 dùng `hashlib.file_digest(f, "sha256")` với khóa `(exe_path_lower, st_mtime_ns, st_size)` và cơ chế xoay vòng LRU (mặc định 512 mục).
+     + `SYSTEM_WHITELIST_EXES` và `is_system_whitelisted()`: danh sách bảo vệ cứng các tiến trình hệ thống Windows, `ApplicationFrameHost.exe`, trình thông dịch/terminal và PID hiện tại của Agent (`os.getpid()`).
+     + `AppController`: xử lý Blacklist (đóng ngay lập tức, chống spam theo `(pid, app_key, reason)`), Group Budgets (cộng đúng `1 * delta` mỗi nhóm khi có `>= 1` tiến trình chạy và `is_counting == True`, đếm ngược `grace_period_sec`, chống mở lại sau khi hết hạn mức trong ngày), theo dõi vòng đời `app_start` / `app_stop` (kèm `duration_sec`), quy trình đóng tiến trình an toàn (`terminate()` -> `psutil.wait_procs(timeout=2.0s)` -> `kill()`), lưu bền vững `group_used_json` vào bảng `sync_state` và hỗ trợ cơ chế Fail-Open 4 ngày.
+     + `EnforcerCoordinator`: bộ điều phối chạy kết hợp `ScreenTimeEnforcer` (chu kỳ `1.0s`) và `AppController` (cộng dồn `pending_delta`, quét `psutil.process_iter` mỗi `scan_interval_sec = 2.0s`) trên cùng một `LocalStorage`.
+     + `discover_local_test_app_hashes()` và chế độ chạy sống CLI (`python -m agent.enforcer.app_controller`) tự động phát hiện đường dẫn + mã băm SHA-256 thật của **Notepad**, **Paint**, **Solitaire & Casual Games** từ `System32` và `WindowsApps` (qua Registry) để kiểm chứng đóng ứng dụng thật trên DB tạm (không tạo `sample_policy.json` rời).
+   - Tạo bộ kiểm thử tự động `tests/test_app_controller.py` (7 kịch bản toàn diện dùng Dependency Injection) và thực thi toàn bộ test suite `python -m unittest discover -s tests -v`: PASS 100% (24/24 bài kiểm thử: 7 bài `test_app_controller.py`, 7 bài `test_screentime.py`, 10 bài `test_storage.py`, 0 lỗi, 0 cảnh báo).
+
+2. Lý do thực hiện:
+   - Kiến trúc `EnforcerCoordinator` chuẩn bị sẵn sàng cho Windows Service: dùng `ScreenTimeEnforcer` làm nguồn sự thật duy nhất (Single Source of Truth) về `delta` (đã lọc cú nhảy Sleep/Hibernate), trạng thái `is_idle` (`GetLastInputInfo >= 300s`), `is_locked` (`Winlogon`), mốc ngày `today_str` (`UTC+7`) và `fail_open_active`, rồi truyền trực tiếp sang `AppController.tick(...)` giúp cả hai bộ đếm chạy/dừng đồng bộ tuyệt đối và cập nhật độc lập `quota_used_sec` và `group_used_json` trên cùng bảng `sync_state` mà không ghi đè lẫn nhau.
+   - Tối ưu hiệu năng CPU & I/O: vòng lặp chính nhảy mỗi `1.0s` nhưng `AppController` tích lũy `pending_delta` và chỉ gọi `psutil.process_iter` mỗi `2.0s` (hoặc ngay tại giây chạm ngưỡng hạn mức/hết ân hạn); đồng thời `ExeHashCache` chỉ băm mỗi tệp `.exe` đúng 1 lần cho tới khi `(st_mtime_ns, st_size)` thay đổi, giữ mức tiêu thụ CPU và đọc đĩa gần như bằng 0%.
+   - Chiến lược nhận diện 2 tầng (Ưu tiên 1: SHA-256 -> Ưu tiên 2: dự phòng tên `.exe`): mã băm SHA-256 ngăn chặn triệt để hành vi trẻ đổi tên tệp trò chơi (`game.exe` -> `word.exe`), trong khi cơ chế dự phòng theo tên tiến trình (`proc.name().lower()`) giải quyết đặc thù của Windows 10/11 khi các ứng dụng UWP/MSIX trong `C:\Program Files\WindowsApps` (như Notepad, Paint, Solitaire) ném lỗi `psutil.AccessDenied` hoặc `PermissionError`.
+   - Bảo vệ hệ thống và chống trừ giờ kép: `SYSTEM_WHITELIST_EXES` ngăn chặn mọi rủi ro tắt nhầm tiến trình cốt lõi của Windows (`explorer.exe`, `svchost.exe`, `ApplicationFrameHost.exe`, v.v.) kể cả khi chính sách bị cấu hình sai; quy tắc cộng `1 * delta` cho mỗi nhóm có `>= 1` tiến trình đang chạy đảm bảo trẻ mở nhiều cửa sổ hoặc nhiều ứng dụng trong cùng một nhóm không bị trừ thời gian gấp đôi theo Hợp đồng 1.
+
+3. Kịch bản xử lý thực tế:
+   - (a) Trẻ đổi tên file `.exe` để lách luật: Dù trẻ đổi tên tệp thực thi bị cấm thành `word.exe`, `AppController` đọc đường dẫn thực thi, băm SHA-256 qua `ExeHashCache` và khớp ở Ưu tiên 1 (`match_by="sha256"`), lập tức gọi `terminate()` -> `wait_procs(2.0s)` -> `kill()` và ghi sự kiện `blocked_app` (`reason="blacklist"`).
+   - (b) Ứng dụng Windows Store/UWP (`WindowsApps`) bị `AccessDenied`: Khi đọc `proc.exe()` hoặc mở file trong `WindowsApps` bị từ chối quyền, `AppController` tự động chuyển sang Ưu tiên 2 khớp theo danh sách tên tệp thực thi (`match_by="exe_name"`, hỗ trợ nhiều bí danh như `["solitaire.exe", "microsoft.microsoftsolitairecollection.exe"]`) và bỏ qua khung chứa chung `ApplicationFrameHost.exe`.
+   - (c) Máy Idle (`>= 5 phút`), khóa màn hình hoặc ngủ đông (Sleep/Hibernate): `ScreenTimeEnforcer` trả về `is_counting=False` (hoặc chặn bước nhảy `delta > 15.0s`), truyền sang `AppController.tick(...)` khiến `pending_delta` không tăng — toàn bộ đồng hồ nhóm (`creative`, `games`) tự động tạm dừng đồng bộ với đồng hồ tổng.
+   - (d) Reboot máy giữa ngày và bước sang ngày mới: Khi khởi động lại trong cùng `quota_date` (`UTC+7`), `AppController` nạp lại `group_used_json` từ SQLite `sync_state` để đếm tiếp (hoặc chặn mở lại ngay nếu nhóm đã cạn hạn mức trước khi reboot); khi `today_str` bước sang ngày mới, cả `quota_used_sec` và `group_used_json` đều tự động reset về `0` và `{}`.
+   - (e) Mất kết nối Server quá 4 ngày (Fail-Open) và khi có mạng trở lại: Khi `fail_open=True`, `AppController` tạm ngưng toàn bộ lệnh đóng ứng dụng (cả Blacklist lẫn Group Budgets). Ngay khi kết nối phục hồi (`fail_open` về `False`), ứng dụng Blacklist bị đóng ngay, còn các nhóm đã vượt hạn mức không bị tắt đột ngột mà được cấp lại đủ thời gian đếm ngược `grace_period_sec` mới trước khi đóng.
+
+4. Cách chạy thử kiểm chứng thực tế:
+   - Chạy toàn bộ bộ kiểm thử tự động (24 kịch bản Unit Test):
+     `python -m unittest discover -s tests -v`
+   - Chạy riêng bộ kiểm thử `AppController` + `EnforcerCoordinator` và kiểm tra không hồi quy `ScreenTimeEnforcer`:
+     `python -m unittest tests/test_app_controller.py tests/test_screentime.py -v`
+   - Chạy chế độ sống kết hợp (`ScreenTimeEnforcer` + `AppController`) kiểm chứng tắt thật 3 ứng dụng trên Windows (**Notepad**, **Paint**, **Solitaire & Casual Games**):
+     `python -m agent.enforcer.app_controller`
+     + Hành vi 1 (**Notepad** - Blacklist): Mở Notepad -> trên console xuất hiện ngay `[BLOCKED/KILLED] Đã đóng notepad.exe (lý do='blacklist', khớp=sha256 ...)` và cửa sổ Notepad tự tắt ngay lập tức.
+     + Hành vi 2 (**Paint** - Nhóm `creative`, hạn mức 30s, ân hạn 10s): Mở Paint -> console in `[APP_START]`, bộ đếm `creative=1/30s .. 30/30s` tăng đồng bộ từng giây cùng `ScreenTime`; chạm 30s -> in `[GRACE]` đếm ngược 10s ân hạn -> hết 10s tự động tắt cửa sổ Paint (`[APP_STOP]` + `[BLOCKED/KILLED]`); thử mở lại Paint sẽ bị tắt ngay lập tức.
+     + Hành vi 3 (**Solitaire & Casual Games** - Nhóm `games`, hạn mức 45s, ân hạn 10s): Mở Solitaire -> bộ đếm `games=1/45s .. 45/45s` tăng đồng bộ; chạm 45s -> đếm ngược 10s ân hạn -> tự động tắt cửa sổ Solitaire (không ảnh hưởng các ứng dụng UWP khác); mở lại bị tắt ngay.
+     + Tùy chọn cờ CLI: có thể tùy chỉnh thời gian test nhanh với `--paint-limit-sec 15 --solitaire-limit-sec 20 --app-grace-sec 5`, thêm `--dry-run-apps` nếu chỉ muốn quan sát log mà không tắt ứng dụng, hoặc thêm `--real-lock` nếu muốn kích hoạt khóa màn hình thật khi hết tổng `screentime`.
+
+
+--------------------------------------------------------------------------------
+[2026-11-27 11:25] [AGENT] Nâng cấp cơ chế Re-lock chống đăng nhập lại, chống Reboot và chế độ test chu kỳ khóa (screentime.py & app_controller.py)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Nâng cấp `agent/storage/db.py` và `agent/storage/__init__.py`:
+     + Mở rộng bảng `sync_state` thêm 3 cột lưu bền vững trạng thái khóa: `lock_active INTEGER NOT NULL DEFAULT 0`, `lock_remaining_sec REAL NOT NULL DEFAULT 0.0`, `lock_reason TEXT NOT NULL DEFAULT ''`.
+     + Triển khai cơ chế tự động migration tương thích ngược bằng `PRAGMA table_info(sync_state)` kết hợp `ALTER TABLE sync_state ADD COLUMN` cho các tệp SQLite tạo từ phiên bản cũ.
+     + Cập nhật `get_sync_state()`, `update_sync_state()` (hỗ trợ cập nhật từng phần không ghi đè mất `quota_used_sec`, `group_used_json`, `last_server_contact_ts`) và `wipe_local_data()`.
+     + Mở rộng danh sách sự kiện vận hành nội bộ `EXTENDED_ENFORCER_EVENT_TYPES` (`unlock_attempt_blocked`, `unlocked`, `group_warning`) trong `enqueue_event()` mà vẫn giữ nguyên `VALID_EVENT_TYPES` (9 loại chuẩn Hợp đồng 1).
+   - Nâng cấp `agent/enforcer/screentime.py` và `agent/enforcer/__init__.py`:
+     + Triển khai cơ chế **Re-lock chống đăng nhập lại** với chu kỳ kiểm tra nhanh `relock_check_interval_sec = 0.5s`, khoảng nghỉ chống spam Win32 API `relock_cooldown_sec = 1.5s` (debounce bằng `time.monotonic()`), tự động gọi lại `LockWorkStation()` khi phát hiện `is_workstation_locked() == False` và ghi sự kiện `unlock_attempt_blocked` kèm metadata (`reason`, `lock_remaining_sec`).
+     + Phân tách rõ 2 chế độ vận hành: **Chế độ Chuẩn Đồ án** (`lock_duration_sec = None` theo Hợp đồng 1) và **Chế độ Test có thời hạn khóa** (`lock_duration_sec > 0`, đếm lùi `lock_remaining_sec` thuần bằng Monotonic Clock, khi về `0` tự mở khóa, ghi sự kiện `unlocked`, gọi `reset_cycle()` và trả cờ `cycle_reset_required = True`).
+     + Triển khai cơ chế **Chống lách bằng Reboot**: lưu định kỳ trạng thái khóa mỗi `5.0s` (`lock_persist_interval_sec = 5.0`), khi bắt đầu khóa, khi mở khóa và khi dừng; tự động khôi phục thẳng vào trạng thái khóa (bỏ qua `grace_period_sec`) khi khởi tạo lại trên cùng DB.
+     + Bổ sung hàm kiểm tra van an toàn `validate_test_lock_min()` (`0 < --lock-min <= 5.0` phút).
+   - Nâng cấp `agent/enforcer/app_controller.py` và tạo `.gitignore` (bỏ qua `.tmp_test/`):
+     + Bổ sung `AppController.reset_usage(today_str)` xóa trắng `group_used_sec` (đưa `creative`, `games` và mọi nhóm về `0`), xóa cờ hết hạn mức nhóm, xóa bộ đếm ân hạn nhóm và lưu `group_used_json = "{}"` vào `sync_state` (vẫn giữ nguyên hiệu lực của Blacklist).
+     + Nâng cấp `EnforcerCoordinator`: tự động rút nhịp lặp xuống `0.5s` khi `lock_active == True` (và giữ `1.0s` khi bình thường), ép `is_counting = False` sang `AppController` khi máy đang khóa, và tự động gọi `app_controller.reset_usage(today_str)` ngay khi nhận `cycle_reset_required == True`.
+     + Nâng cấp CLI (`--use-min`, `--lock-min` kèm van an toàn cứng `<= 5.0` phút và đếm ngược 3 giây cảnh báo trước khi khóa thật, `--dry-run-lock`, `--db-path` hỗ trợ test giả lập Reboot, và tự tạo/dọn dẹp DB tạm trong `.tmp_test/`).
+   - Bổ sung các kịch bản kiểm thử tự động mới vào `tests/test_screentime.py` (10 bài test) và `tests/test_app_controller.py` (10 bài test). Thực thi `python -m unittest discover -s tests -v`: **PASS 100% (30/30 bài kiểm thử: 10 bài `test_app_controller.py`, 10 bài `test_screentime.py`, 10 bài `test_storage.py`, 0 lỗi)**.
+
+2. Lý do thực hiện:
+   - Chọn vòng lặp **Re-lock (`0.5s`) + Debounce (`1.5s`)** thay vì vô hiệu hóa tài khoản Windows (`net user /active:no`): trên Windows 10/11 (đặc biệt các bản Home hoặc tài khoản gắn Microsoft Account/PIN Windows Hello), lệnh khóa màn hình đơn lẻ `LockWorkStation()` chỉ đưa máy ra màn hình đăng nhập nên trẻ có thể nhập lại mã PIN ngay, trong khi việc disable tài khoản cấp OS tiềm ẩn rủi ro làm hỏng phiên làm việc hoặc nhốt vĩnh viễn người dùng nếu tiến trình gặp sự cố. Vòng lặp kiểm tra `OpenInputDesktop` mỗi `0.5s` kết hợp gọi lại `LockWorkStation()` với debounce `1.5s` vừa chặn đứng việc đăng nhập lại tức thì, vừa chống xung đột Win32 API trong lúc Windows chuyển desktop sang `Winlogon`, lại tuyệt đối an toàn cho tài khoản hệ điều hành.
+   - Đếm lùi `lock_remaining_sec` bằng **Monotonic Clock** và lưu định kỳ `5.0s` vào SQLite `sync_state`: ngăn chặn triệt để cả hai mánh khóe phổ biến là chỉnh tăng đồng hồ hệ thống Windows để vượt qua giờ khóa và bấm nút nguồn khởi động lại máy (Reboot) để xóa trạng thái khóa trong RAM hoặc xin lại 60 giây ân hạn.
+   - Tách biệt **Chế độ Test có thời hạn khóa (`--lock-min`)** với **Chế độ Chuẩn Đồ án (`lock_duration_sec = None`)** kèm **Van an toàn cứng `<= 5.0` phút**: cho phép kiểm chứng trực quan trọn vẹn vòng đời *Sử dụng -> Ân hạn -> Khóa thật -> Chống đăng nhập lại (Re-lock) -> Hết giờ tự mở khóa & Reset cả ScreenTime lẫn Paint/Solitaire* chỉ trong 30–60 giây mà không làm sai lệch đặc tả Hợp đồng 1 khi vận hành thực tế.
+
+3. Kịch bản xử lý thực tế:
+   - (a) Trẻ nhập PIN / mật khẩu mở lại máy giữa giờ khóa: Ngay khi trẻ vừa vào lại màn hình Desktop (`is_workstation_locked() == False`) trong lúc `lock_active == True`, nhịp kiểm tra `0.5s` của `ScreenTimeEnforcer` phát hiện ngay, ghi sự kiện `unlock_attempt_blocked` (kèm `reason` và `lock_remaining_sec`) vào `event_queue` và gọi lập tức `LockWorkStation()` để khóa màn hình trở lại (với khoảng nghỉ debounce `1.5s` giữa hai lần gọi).
+   - (b) Trẻ khởi động lại máy (Reboot) hoặc tắt ngang tiến trình giữa giờ khóa: Nhờ `lock_active`, `lock_remaining_sec`, `lock_reason` được lưu xuống SQLite mỗi `5.0s` và ngay khi khóa/dừng, khi Agent khởi động lại trên cùng tệp DB, hệ thống bỏ qua hoàn toàn `grace_period_sec`, khôi phục thẳng trạng thái `lock_active = True`, kích hoạt Re-lock ngay ở nhịp đầu tiên và đếm lùi tiếp đúng số giây `lock_remaining_sec` còn lại.
+   - (c) Khi hết thời gian khóa (So sánh 2 chế độ):
+     + *Chế độ Chuẩn Đồ án (`lock_duration_sec = None`)*: Duy trì `lock_active = True` và Re-lock xuyên suốt cho tới khi sang ngày mới (`YYYY-MM-DD` theo `UTC+7`), hoặc bước sang ô lịch `schedule_7x48` được phép (`1`) khi vẫn còn quota, hoặc phụ huynh tăng quota từ Server, hoặc kích hoạt Fail-Open (> 4 ngày mất mạng).
+     + *Chế độ Test chu kỳ (`--lock-min`, `lock_duration_sec > 0`)*: Khi `lock_remaining_sec` đếm lùi về `0`, hệ thống tự động gỡ `lock_active = False`, ghi sự kiện `unlocked`, đặt lại `quota_used_sec = 0` và phát tín hiệu `cycle_reset_required = True` để `EnforcerCoordinator` gọi `app_controller.reset_usage()`, đưa hạn mức nhóm `creative` (Paint) và `games` (Solitaire) về `0s` để trẻ có thể đăng nhập và mở lại ứng dụng trong chu kỳ mới (trong khi Notepad thuộc Blacklist vẫn bị chặn ngay).
+
+4. Cách chạy thử kiểm chứng thực tế:
+   - (a) Kiểm chứng trọn vẹn vòng đời **Dùng 30s -> Ân hạn 5s -> Khóa màn hình thật 30s (thử nhập PIN mở máy sẽ bị Re-lock ngay) -> Hết 30s khóa tự động mở khóa & reset cả ScreenTime, Paint (`creative`) và Solitaire (`games`)**:
+     `python -m agent.enforcer.app_controller --use-min 0.5 --lock-min 0.5 --lock-grace-sec 5 --paint-limit-sec 15 --solitaire-limit-sec 20 --app-grace-sec 5`
+     *(Lưu ý: Nếu chỉ muốn xem log chuyển pha `[ACTIVE]` -> `[LOCK_GRACE]` -> `[LOCKED - RE-LOCK ACTIVE]` -> `[UNLOCKED - RESET QUOTA & CREATIVE/GAMES]` trên console mà không khóa màn hình Windows thật, thêm cờ `--dry-run-lock`)*.
+   - (b) Kiểm chứng kịch bản **Chống lách bằng Reboot** với tệp SQLite cố định (`--db-path`):
+     + Bước 1 — Chạy lệnh sau cho tới khi máy bắt đầu vào pha `[LOCKED - RE-LOCK ACTIVE | còn ~25.0s]`, sau đó mở khóa nhanh và nhấn `Ctrl+C` để giả lập máy bị tắt/reboot giữa giờ khóa:
+       `python -m agent.enforcer.app_controller --use-min 0.3 --lock-min 0.5 --lock-grace-sec 5 --db-path .tmp_test/reboot_demo.db`
+     + Bước 2 — Chạy lại ngay cùng lệnh trên với đúng `--db-path .tmp_test/reboot_demo.db`:
+       `python -m agent.enforcer.app_controller --use-min 0.3 --lock-min 0.5 --lock-grace-sec 5 --db-path .tmp_test/reboot_demo.db`
+       -> Hệ thống in ngay `[CHỐNG REBOOT] Khôi phục trạng thái ĐANG KHÓA từ SQLite`, bỏ qua hoàn toàn 5s ân hạn, lập tức Re-lock màn hình và đếm lùi tiếp đúng số giây khóa còn lại trong `.tmp_test/reboot_demo.db` trước khi mở khóa và reset chu kỳ.
+
+
+--------------------------------------------------------------------------------
+[2026-11-27 22:14] [AGENT] Hoàn thiện điều khiển âm thanh khi khóa, phân loại kill_on_lock, nạp nóng policy và rà soát tối ưu (screentime.py & app_controller.py)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Cài đặt thư viện `pycaw` và `comtypes` vào môi trường Python hiện hành, cập nhật `agent/requirements.txt`.
+   - Nâng cấp và tối ưu `agent/storage/db.py`:
+     + Thêm cột `was_muted_before_lock INTEGER NOT NULL DEFAULT 0` vào bảng `sync_state` kèm cơ chế tự động migration (`PRAGMA table_info(sync_state)` + `ALTER TABLE ADD COLUMN`) tương thích ngược cho các tệp SQLite cũ.
+     + Tối ưu `update_sync_state()` thực hiện cả thao tác đọc trạng thái hiện tại và ghi cập nhật nguyên tử (atomic) trên **cùng một kết nối và giao dịch SQLite** bên trong `RLock`, cắt giảm 50% chi phí mở kết nối và loại bỏ hoàn toàn nguy cơ xung đột ghi đè giữa `ScreenTimeEnforcer` và `AppController`.
+   - Nâng cấp và rà soát `agent/enforcer/screentime.py`:
+     + Xây dựng lớp `SystemAudioController` tích hợp `VK_MEDIA_STOP` (`0xB2` qua `user32.keybd_event`) và `pycaw` (`AudioUtilities.GetSpeakers()` -> `IAudioEndpointVolume`): khi vào khóa (`on_lock_enter`) tự động dừng phát media, đọc trạng thái `GetMute()` gốc lưu vào `was_muted_before_lock` (và ghi bền vững vào SQLite `sync_state`), sau đó gọi `SetMute(1, None)`; khi mở khóa (`on_lock_exit`) khôi phục chính xác trạng thái loa trước khi khóa (`SetMute(1 if was_muted_before_lock else 0, None)`).
+     + Bọc `comtypes.CoInitialize()` / `CoUninitialize()` trong `try...finally` để không rò rỉ COM và bắt ngoại lệ an toàn khi chạy trên máy không có thiết bị âm thanh hoặc Session 0; rà soát hàm `is_workstation_locked()` đảm bảo luôn giải phóng `CloseDesktop(hdesk)` trong khối `finally` ngoài cùng để không rò rỉ Windows Desktop Handle.
+     + Nâng cấp `reload_policy(new_policy)` hỗ trợ nạp nóng chính sách mà không mất `quota_used_sec`, tự động gỡ khóa tức thì, khôi phục loa và ghi sự kiện `unlocked` (`reason="policy_updated"`) nếu chính sách mới tăng quota hoặc mở khung giờ `7×48`.
+   - Nâng cấp `agent/enforcer/app_controller.py`:
+     + Bổ sung thuộc tính `kill_on_lock: bool` cho `GroupBudgetConfig` (mặc định `True` cho nhóm `"games"` như Solitaire, Roblox; `False` cho nhóm `"creative"`, `"study"` như Paint, Anki). Khi `lock_active == True`, `AppController` quét và đóng ngay các ứng dụng thuộc nhóm `kill_on_lock == True` (ghi sự kiện `blocked_app` với `reason="locked_kill_games"`), đồng thời giữ nguyên nhóm `creative`, `study` và trình duyệt.
+     + Bổ sung phương thức `EnforcerCoordinator.get_status_snapshot()` trả về `dict` chuẩn JSON-serializable phục vụ giao tiếp IPC với Tray UI (Hợp đồng 2) và cập nhật CLI (`--no-audio-control`, cấu hình mẫu `blacklist`, `creative`, `games`).
+   - Bổ sung các bài kiểm thử tự động mới vào `tests/test_screentime.py` (`test_11_audio_mute_restore_and_reboot_preservation`) và `tests/test_app_controller.py` (`test_11_kill_on_lock_closes_games_but_preserves_creative_study_and_browsers`, `test_12_hot_reload_policy_unlocks_restores_audio_and_get_status_snapshot`). Thực thi `python -m unittest discover -s tests -v`: **PASS 100% (33/33 bài kiểm thử: 12 bài `test_app_controller.py`, 11 bài `test_screentime.py`, 10 bài `test_storage.py`, 0 lỗi)**.
+
+2. Lý do thực hiện:
+   - Kết hợp `VK_MEDIA_STOP` (`0xB2`) và lưu `was_muted_before_lock` trong SQLite: khi Windows khóa màn hình bằng `LockWorkStation()`, các trình phát nhạc hoặc tab YouTube trên trình duyệt vẫn có thể tiếp tục phát âm thanh dưới nền. Phím `VK_MEDIA_STOP` (thay vì `PLAY_PAUSE`) đảm bảo nguồn đang phát phải dừng hẳn mà không vô tình kích hoạt phát lại video đang tạm dừng; đồng thời việc lưu trạng thái mute gốc vào bảng `sync_state` giúp hệ thống khôi phục đúng ý muốn người dùng sau khi hết giờ khóa (kể cả khi máy bị Reboot giữa lúc đang khóa).
+   - Phân loại ứng dụng theo `kill_on_lock`: các trò chơi (`games` như Solitaire, Roblox) cần được đóng ngay khi hết giờ sử dụng máy để giải phóng tài nguyên và chấm dứt phiên chơi; ngược lại, các ứng dụng vẽ/sáng tạo (`creative` như Paint), ứng dụng học tập (`study`) và các cửa sổ trình duyệt bắt buộc được giữ nguyên để trẻ không bị mất bài văn, bức vẽ hay trang tài liệu chưa kịp lưu.
+   - Giới hạn kỹ thuật của tầng tiến trình đối với từng tab trình duyệt: ở tầng quản lý tiến trình (`psutil`), mọi tab của Chrome/Edge đều chạy chung dưới các tiến trình `chrome.exe` / `msedge.exe`, nên việc kill tiến trình trình duyệt sẽ làm mất toàn bộ các tab học tập đang mở. Do đó, ở bước khóa máy, Agent xử lý âm thanh trình duyệt bằng `VK_MEDIA_STOP` + Mute loa hệ thống, còn việc chặn truy cập từng tên miền giải trí/mạng xã hội và ép chế độ tìm kiếm an toàn (SafeSearch / YouTube Restricted Mode) sẽ được giải quyết triệt để ở tầng mạng thông qua module `agent/enforcer/dns_proxy.py` ở bước tiếp theo.
+
+3. Kịch bản xử lý thực tế:
+   - (a) Khi máy bị khóa lúc trẻ đang mở đồng thời YouTube (phát nhạc trên trình duyệt) + Solitaire (`games`) + Paint (`creative`): Ngay khi hết thời gian ân hạn và chuyển sang `lock_active = True`, `ScreenTimeEnforcer` gửi `VK_MEDIA_STOP` dừng video YouTube, lưu trạng thái loa hiện tại vào `sync_state` rồi Mute toàn bộ loa hệ thống qua `pycaw`, khóa màn hình Windows (`LockWorkStation`), đồng thời `AppController` đóng ngay tiến trình `Solitaire.exe` (`reason="locked_kill_games"`) nhưng giữ nguyên cửa sổ `mspaint.exe` và trình duyệt.
+   - (b) Khi hết thời gian khóa (hoặc sang ngày mới): Hệ thống tự động gỡ `lock_active = False`, gọi `on_lock_exit()` khôi phục nguyên trạng âm thanh trước lúc khóa (bật lại loa nếu trước đó đang mở, hoặc giữ nguyên mute nếu trước đó người dùng đã tự tắt tiếng), ghi sự kiện `unlocked` và reset hạn mức cho chu kỳ mới.
+   - (c) Khi phụ huynh cấp thêm giờ từ xa qua `reload_policy(new_policy)`: Nếu máy đang bị khóa do hết quota mà chính sách mới tăng `daily_quota_min` lớn hơn số giây đã dùng, `EnforcerCoordinator.reload_policy()` lập tức gỡ khóa, bật lại loa, ghi sự kiện `unlocked` (`reason="policy_updated"`) mà không làm mất số giây đã thống kê trong ngày; trò chơi đã bị đóng trước đó không tự động bật lại nhưng trẻ có thể chủ động mở lại nếu vẫn còn hạn mức nhóm `games`.
+
+4. Cách chạy thử kiểm chứng thực tế:
+   - Chạy toàn bộ bộ kiểm thử tự động (33 kịch bản Unit Test):
+     `python -m unittest discover -s tests -v`
+   - Chạy kiểm chứng thực tế đồng thời với **YouTube (đang phát tiếng trên trình duyệt) + Paint (`mspaint.exe`) + Solitaire (`Solitaire.exe`) + Notepad (`notepad.exe`)**:
+     `python -m agent.enforcer.app_controller --use-min 0.5 --lock-min 0.5 --lock-grace-sec 5 --paint-limit-sec 120 --solitaire-limit-sec 120`
+     + Mở sẵn một video YouTube có tiếng trên trình duyệt, mở **Paint** (vẽ thử vài nét) và mở **Solitaire**.
+     + Mở thử **Notepad** -> bị tắt ngay lập tức (`reason='blacklist'`).
+     + Sau 30 giây sử dụng + 5 giây ân hạn: máy tự động khóa màn hình, nhạc YouTube tắt ngay lập tức (dừng phát + biểu tượng loa Windows chuyển sang Mute), cửa sổ **Solitaire** tự động bị đóng (`reason='locked_kill_games'`), trong khi cửa sổ **Paint** và trình duyệt vẫn còn nguyên.
+     + Sau 30 giây khóa: hệ thống tự động gỡ khóa, biểu tượng loa Windows tự động bật tiếng trở lại đúng như trước khi khóa, toàn bộ bộ đếm `ScreenTime`, `creative`, `games` reset về `0s` và bức vẽ trên **Paint** vẫn nguyên vẹn.
