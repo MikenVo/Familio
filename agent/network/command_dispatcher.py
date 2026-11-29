@@ -1,0 +1,482 @@
+"""
+Bộ điều phối lệnh khẩn thực tế (`CommandDispatcher`) cho Familio Agent (Bước 4b).
+
+Đấu dây trực tiếp qua Dependency Injection với:
+- `LocalStorage` (SQLite WAL: kiểm tra & lưu `command_id` chống thực thi trùng ở bảng `processed_commands`)
+- `LocalDnsProxy`, `AppController`, `ScreenTimeEnforcer` (3 bộ cưỡng chế thực tế)
+- `AuthManager` (xóa phiên & tệp DPAPI khi nhận `WIPE_LOCAL_DATA`)
+- `on_sync_policy` (callback tải, xác thực HMAC-SHA256 và nạp nóng Policy ngay lập tức)
+
+Hỗ trợ đầy đủ 5 lệnh khẩn theo Hợp đồng 1 (`docs/api_contract_v1.md`):
+1. `SYNC_POLICY`
+2. `ADD_TIME`
+3. `LOCK`
+4. `UNLOCK`
+5. `WIPE_LOCAL_DATA`
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import inspect
+import logging
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+from agent.config import DATA_DIR
+from agent.enforcer.screentime import lock_workstation
+from agent.storage.db import LocalStorage
+
+logger = logging.getLogger(__name__)
+
+VALID_COMMAND_TYPES: frozenset[str] = frozenset({
+    "SYNC_POLICY",
+    "ADD_TIME",
+    "LOCK",
+    "UNLOCK",
+    "WIPE_LOCAL_DATA",
+})
+
+
+class CommandDispatchResult(dict[str, Any]):
+    """
+    Kết quả điều phối một lệnh khẩn từ Server.
+    Kế thừa `dict` để tương thích đồng thời cả truy cập kiểu `res["already_processed"]`
+    lẫn truy cập thuộc tính `res.already_processed`.
+    """
+
+    @property
+    def command_id(self) -> int:
+        return int(self["command_id"])
+
+    @property
+    def cmd_type(self) -> str:
+        return str(self["type"])
+
+    @property
+    def type(self) -> str:
+        return str(self["type"])
+
+    @property
+    def status(self) -> str:
+        return str(self["status"])
+
+    @property
+    def executed_at(self) -> int:
+        return int(self["executed_at"])
+
+    @property
+    def detail(self) -> str:
+        return str(self["detail"])
+
+    @property
+    def already_processed(self) -> bool:
+        return bool(self["already_processed"])
+
+    @property
+    def ws_ack(self) -> dict[str, Any]:
+        """Gói xác nhận `ACK` chuẩn WebSocket (Mục 3.2 Hợp đồng 1)."""
+        return dict(self["ws_ack"])
+
+    @property
+    def rest_ack(self) -> dict[str, Any]:
+        """Body JSON xác nhận `ACK` chuẩn REST `POST /api/v1/commands/{id}/ack` (Mục 2.6 Hợp đồng 1)."""
+        return dict(self["rest_ack"])
+
+
+class CommandDispatcher:
+    """
+    Bộ điều phối lệnh khẩn có chống thực thi trùng (`Idempotent Command Execution`)
+    lưu bền vững trong SQLite (`LocalStorage.processed_commands`).
+    """
+
+    def __init__(
+        self,
+        storage: LocalStorage,
+        dns_proxy: Any = None,
+        app_controller: Any = None,
+        screentime: Any = None,
+        auth_manager: Any = None,
+        on_sync_policy: Callable[..., Any] | None = None,
+        safe_mode: bool = False,
+        *,
+        now_fn: Callable[[], int | float] | None = None,
+    ) -> None:
+        self.storage: LocalStorage = storage
+        self.dns_proxy: Any = dns_proxy
+        self.app_controller: Any = app_controller
+        self.screentime: Any = screentime
+        self.auth_manager: Any = auth_manager
+        self.on_sync_policy: Callable[..., Any] | None = on_sync_policy
+        self.safe_mode: bool = bool(safe_mode)
+        self._now_fn: Callable[[], int | float] = now_fn or time.time
+        self._lock = threading.RLock()
+
+        # Thống kê số lần thực thi thực tế (không tính các lần bị chặn do trùng command_id)
+        self.execution_counts: dict[str, int] = {t: 0 for t in VALID_COMMAND_TYPES}
+        self.duplicate_count: int = 0
+        self.simulated_lock_active: bool = False
+        self.simulated_lock_reason: str = ""
+
+    def set_sync_policy_callback(self, callback: Callable[..., Any] | None) -> None:
+        """Gán hoặc cập nhật callback tải Policy mới khi nhận lệnh `SYNC_POLICY`."""
+        self.on_sync_policy = callback
+
+    @staticmethod
+    def _is_production_data_path(target_path: Path | str | None) -> bool:
+        """
+        Kiểm tra xem `target_path` có nằm trong thư mục dữ liệu thật của hệ thống
+        (`C:\\ProgramData\\Familio`) hay không.
+        Khi `safe_mode=True`, không xóa dữ liệu trong `C:\\ProgramData\\Familio`,
+        nhưng cho phép xóa bình thường trong thư mục test (`tmp_path`).
+        """
+        if target_path is None:
+            return False
+        try:
+            resolved_target = Path(target_path).resolve()
+            resolved_prod = Path(DATA_DIR).resolve()
+            return (
+                resolved_target == resolved_prod
+                or resolved_prod in resolved_target.parents
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _build_result(
+        *,
+        command_id: int,
+        cmd_type: str,
+        status: str,
+        executed_at: int,
+        detail: str,
+        already_processed: bool,
+    ) -> CommandDispatchResult:
+        clean_status = "EXECUTED" if status.upper() == "EXECUTED" else "FAILED"
+        ws_ack = {
+            "msg_type": "ACK",
+            "command_id": int(command_id),
+            "status": clean_status,
+            "executed_at": int(executed_at),
+            "detail": str(detail),
+        }
+        rest_ack = {
+            "status": clean_status,
+            "executed_at": int(executed_at),
+            "detail": str(detail),
+        }
+        return CommandDispatchResult(
+            command_id=int(command_id),
+            type=str(cmd_type),
+            status=clean_status,
+            executed_at=int(executed_at),
+            detail=str(detail),
+            already_processed=bool(already_processed),
+            ws_ack=ws_ack,
+            rest_ack=rest_ack,
+        )
+
+    def _invoke_sync_policy(self, latest_policy_version: int | None) -> Any:
+        """Gọi callback `on_sync_policy` linh hoạt theo chữ ký hàm."""
+        if self.on_sync_policy is None:
+            # Nếu chưa gắn callback mạng, nạp nóng lại từ policy_cache cục bộ vào 3 Enforcer
+            cached = self.storage.get_policy()
+            policy_obj = cached["policy"] if cached and isinstance(cached.get("policy"), dict) else None
+            for enf in (self.dns_proxy, self.app_controller, self.screentime):
+                if enf is not None and hasattr(enf, "reload_policy"):
+                    enf.reload_policy(policy_obj)
+            return True
+
+        cb = self.on_sync_policy
+        try:
+            sig = inspect.signature(cb)
+            params = sig.parameters
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            kwargs: dict[str, Any] = {}
+            if "force" in params or accepts_kwargs:
+                kwargs["force"] = True
+            if latest_policy_version is not None:
+                if "latest_policy_version" in params or accepts_kwargs:
+                    kwargs["latest_policy_version"] = int(latest_policy_version)
+                elif "expected_version" in params:
+                    kwargs["expected_version"] = int(latest_policy_version)
+            if kwargs:
+                return cb(**kwargs)
+            if len(params) >= 1:
+                first_param = next(iter(params.values()))
+                if first_param.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    if latest_policy_version is not None and first_param.name in (
+                        "latest_policy_version",
+                        "version",
+                        "expected_version",
+                    ):
+                        return cb(int(latest_policy_version))
+                    if first_param.name == "force":
+                        return cb(True)
+            return cb()
+        except TypeError:
+            return cb()
+
+    def _execute_command_action(
+        self,
+        command_id: int,
+        cmd_type: str,
+        payload: dict[str, Any],
+        exec_ts: int,
+    ) -> tuple[str, str]:
+        """
+        Thực thi hành động tương ứng với từng loại lệnh khẩn.
+        Trả về bộ `(status, detail)` theo chuẩn Hợp đồng 1 (`EXECUTED` hoặc `FAILED`).
+        """
+        if cmd_type == "SYNC_POLICY":
+            raw_ver = payload.get("latest_policy_version")
+            latest_ver = int(raw_ver) if raw_ver is not None else None
+            sync_res = self._invoke_sync_policy(latest_ver)
+            if sync_res is False or (
+                isinstance(sync_res, dict)
+                and (sync_res.get("ok") is False or sync_res.get("hmac_valid") is False)
+            ):
+                return "FAILED", "Policy sync or HMAC verification failed"
+            self.execution_counts["SYNC_POLICY"] = (
+                self.execution_counts.get("SYNC_POLICY", 0) + 1
+            )
+            ver_suffix = f" (version={latest_ver})" if latest_ver is not None else ""
+            return "EXECUTED", f"Synchronized policy immediately{ver_suffix}"
+
+        if cmd_type == "ADD_TIME":
+            raw_minutes = payload.get("minutes", 15)
+            try:
+                minutes_f = float(raw_minutes)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Trường 'minutes' trong ADD_TIME không hợp lệ: {raw_minutes!r}") from exc
+
+            if minutes_f <= 0:
+                raise ValueError(f"Số phút ADD_TIME phải > 0 (nhận được {minutes_f}).")
+
+            minutes_val: int | float = (
+                int(minutes_f) if minutes_f.is_integer() else minutes_f
+            )
+            added_sec = max(1, int(round(minutes_f * 60.0)))
+
+            if self.screentime is not None and hasattr(self.screentime, "add_time"):
+                self.screentime.add_time(minutes_val)
+            else:
+                state = self.storage.get_sync_state()
+                current_bonus = int(state.get("bonus_quota_sec") or 0)
+                self.storage.update_sync_state(
+                    bonus_quota_sec=current_bonus + added_sec
+                )
+
+            self.execution_counts["ADD_TIME"] = (
+                self.execution_counts.get("ADD_TIME", 0) + 1
+            )
+            return "EXECUTED", f"Added {minutes_val} minutes to daily quota"
+
+        if cmd_type == "LOCK":
+            reason = str(payload.get("reason") or "Phụ huynh yêu cầu tạm nghỉ").strip()
+            if self.safe_mode:
+                self.simulated_lock_active = True
+                self.simulated_lock_reason = reason
+                logger.info(
+                    "[SAFE_MODE] Thực thi giả lập lệnh LOCK (command_id=%s, reason=%s) — không gọi Win32 LockWorkStation.",
+                    command_id,
+                    reason,
+                )
+
+            if self.screentime is not None and hasattr(self.screentime, "lock_now"):
+                self.screentime.lock_now(reason=reason, safe_mode=self.safe_mode)
+            else:
+                self.storage.update_sync_state(
+                    lock_active=True,
+                    lock_reason=reason,
+                )
+                if not self.safe_mode:
+                    lock_workstation()
+
+            self.execution_counts["LOCK"] = (
+                self.execution_counts.get("LOCK", 0) + 1
+            )
+            detail_msg = (
+                f"[SAFE_MODE] Workstation locked ({reason})"
+                if self.safe_mode
+                else "Workstation locked"
+            )
+            return "EXECUTED", detail_msg
+
+        if cmd_type == "UNLOCK":
+            reason = str(payload.get("reason") or "parent_unlock").strip()
+            if self.safe_mode:
+                self.simulated_lock_active = False
+                self.simulated_lock_reason = ""
+                logger.info(
+                    "[SAFE_MODE] Thực thi giả lập lệnh UNLOCK (command_id=%s).",
+                    command_id,
+                )
+
+            if self.screentime is not None and hasattr(self.screentime, "unlock_now"):
+                self.screentime.unlock_now(reason=reason, safe_mode=self.safe_mode)
+            else:
+                self.storage.update_sync_state(
+                    lock_active=False,
+                    lock_remaining_sec=0.0,
+                    lock_reason="",
+                )
+
+            self.execution_counts["UNLOCK"] = (
+                self.execution_counts.get("UNLOCK", 0) + 1
+            )
+            detail_msg = (
+                "[SAFE_MODE] Workstation unlocked"
+                if self.safe_mode
+                else "Workstation unlocked"
+            )
+            return "EXECUTED", detail_msg
+
+        if cmd_type == "WIPE_LOCAL_DATA":
+            raw_wipe_ts = payload.get("wipe_before_ts")
+            wipe_before_ts = (
+                int(raw_wipe_ts) if raw_wipe_ts is not None else (exec_ts + 86400)
+            )
+
+            deleted_events = 0
+            if self.safe_mode and self._is_production_data_path(self.storage.db_path):
+                logger.info(
+                    "[SAFE_MODE] Bỏ qua xóa SQLite thật trong ProgramData (%s).",
+                    self.storage.db_path,
+                )
+            else:
+                deleted_events = self.storage.wipe_local_data(
+                    wipe_before_ts=wipe_before_ts
+                )
+
+            if self.screentime is not None and hasattr(self.screentime, "reset_cycle"):
+                self.screentime.reset_cycle()
+            if self.app_controller is not None and hasattr(
+                self.app_controller, "reset_usage"
+            ):
+                self.app_controller.reset_usage()
+            if self.dns_proxy is not None and hasattr(self.dns_proxy, "cache"):
+                try:
+                    self.dns_proxy.cache.clear()
+                except Exception:
+                    pass
+
+            if self.auth_manager is not None:
+                dpapi_path = getattr(
+                    getattr(self.auth_manager, "secret_store", None),
+                    "file_path",
+                    None,
+                )
+                if self.safe_mode and self._is_production_data_path(dpapi_path):
+                    logger.info(
+                        "[SAFE_MODE] Bảo vệ tệp DPAPI thật ngoài tmp_path (%s).",
+                        dpapi_path,
+                    )
+                elif hasattr(self.auth_manager, "clear_session"):
+                    self.auth_manager.clear_session()
+
+            self.execution_counts["WIPE_LOCAL_DATA"] = (
+                self.execution_counts.get("WIPE_LOCAL_DATA", 0) + 1
+            )
+            return (
+                "EXECUTED",
+                f"Wiped local data and credentials (deleted_events={deleted_events})",
+            )
+
+        raise ValueError(f"Loại lệnh khẩn không được hỗ trợ: {cmd_type!r}")
+
+    def dispatch(self, command: dict[str, Any]) -> CommandDispatchResult:
+        """
+        Điều phối và thực thi một gói lệnh khẩn từ Server (qua WebSocket hoặc Heartbeat `pending_commands`).
+
+        - Kiểm tra `command_id` trong bảng `processed_commands` của `LocalStorage`:
+          + Nếu đã tồn tại -> bỏ qua không thực thi lại, tăng `duplicate_count` và trả về
+            `CommandDispatchResult(..., already_processed=True)` để caller vẫn gửi `ACK`.
+          + Nếu chưa tồn tại -> thực thi lệnh, lưu `command_id` vào SQLite và trả về
+            `CommandDispatchResult(..., already_processed=False)`.
+        """
+        if not isinstance(command, dict):
+            raise ValueError("Gói lệnh (command) phải là kiểu dict.")
+
+        raw_id = command.get("command_id")
+        if raw_id is None or isinstance(raw_id, bool):
+            raise ValueError("Gói lệnh thiếu trường bắt buộc 'command_id'.")
+        try:
+            command_id = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Giá trị command_id không hợp lệ: {raw_id!r}") from exc
+
+        if command_id <= 0:
+            raise ValueError(f"command_id phải là số nguyên dương (nhận được {command_id}).")
+
+        cmd_type = str(command.get("type") or "").strip().upper()
+        if not cmd_type:
+            raise ValueError(f"Gói lệnh command_id={command_id} thiếu trường 'type'.")
+
+        raw_payload = command.get("payload")
+        payload: dict[str, Any] = (
+            dict(raw_payload) if isinstance(raw_payload, dict) else {}
+        )
+        exec_ts = int(self._now_fn())
+
+        with self._lock:
+            existing = self.storage.get_processed_command(command_id)
+            if existing is not None:
+                self.duplicate_count += 1
+                logger.info(
+                    "Bỏ qua lệnh trùng command_id=%s (type=%s) — đã xử lý trước đó, vẫn trả ACK.",
+                    command_id,
+                    cmd_type,
+                )
+                return self._build_result(
+                    command_id=command_id,
+                    cmd_type=existing.get("type") or cmd_type,
+                    status=existing.get("status") or "EXECUTED",
+                    executed_at=int(existing.get("executed_at") or exec_ts),
+                    detail=str(existing.get("detail") or "Already executed"),
+                    already_processed=True,
+                )
+
+            try:
+                status, detail = self._execute_command_action(
+                    command_id=command_id,
+                    cmd_type=cmd_type,
+                    payload=payload,
+                    exec_ts=exec_ts,
+                )
+            except Exception as exc:
+                logger.error(
+                    "Lỗi khi thực thi lệnh command_id=%s (type=%s): %s",
+                    command_id,
+                    cmd_type,
+                    exc,
+                )
+                status = "FAILED"
+                detail = str(exc)
+
+            self.storage.record_processed_command(
+                command_id=command_id,
+                cmd_type=cmd_type,
+                status=status,
+                detail=detail,
+                executed_at=exec_ts,
+            )
+
+            return self._build_result(
+                command_id=command_id,
+                cmd_type=cmd_type,
+                status=status,
+                executed_at=exec_ts,
+                detail=detail,
+                already_processed=False,
+            )
+
+    handle_command = dispatch
+    execute = dispatch

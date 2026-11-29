@@ -800,6 +800,18 @@ class AppController:
             fail_open_active=self.fail_open_active,
         )
 
+    def set_fail_open(self, active: bool) -> None:
+        """
+        Cập nhật cờ `fail_open_active` từ tầng đồng bộ mạng (`SyncClient`) và lưu xuống SQLite.
+        Khi vào hoặc thoát khỏi Fail-Open, xóa mốc ân hạn & cờ exhausted để cấp lại ân hạn mới.
+        """
+        new_state = bool(active)
+        if new_state != self.fail_open_active:
+            self.fail_open_active = new_state
+            self._group_grace_start_mono.clear()
+            self._group_exhausted_today.clear()
+        self.persist_state()
+
     def reset_usage(self, today_str: str | None = None) -> dict[str, Any]:
         """
         Đặt lại toàn bộ thời gian sử dụng nhóm (creative, games, ...) về 0,

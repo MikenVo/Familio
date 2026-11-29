@@ -47,6 +47,7 @@ from agent.network.tls_client import (
     DEFAULT_ROOT_CA_PIN_PATH,
     CertificatePinningError,
     PinnedHttpxClient,
+    build_pinned_ssl_context,
     check_tls_connection,
     create_httpx_client,
 )
@@ -948,6 +949,71 @@ class AuthManager:
 
         logger.info("Đã làm mới access_token và xoay vòng refresh_token cho device_id=%s.", self._device_id)
         return new_access_token
+
+    def ensure_access_token(self) -> str:
+        """
+        Đảm bảo trên RAM đã có `access_token` hợp lệ (nếu chưa có sẽ tự động gọi
+        `/api/v1/auth/refresh` một cách an toàn đa luồng bằng Double-Checked Locking).
+        """
+        self._ensure_credentials_loaded()
+        tok = self._access_token
+        if tok is None:
+            with self._refresh_lock:
+                if self._access_token is None:
+                    self._refresh_access_token_locked()
+                tok = self._access_token
+        assert tok is not None
+        return tok
+
+    def refresh_access_token(self, failed_token: str | None = None) -> str:
+        """
+        Làm mới `access_token` qua `POST /api/v1/auth/refresh` có bảo vệ bằng
+        `threading.Lock` + Double-Checked Locking (dùng khi WebSocket nhận mã `4001`
+        hoặc khi cần chủ động làm mới token).
+        """
+        self._ensure_credentials_loaded()
+        with self._refresh_lock:
+            if (
+                failed_token is not None
+                and self._access_token is not None
+                and self._access_token != failed_token
+            ):
+                return self._access_token
+            return self._refresh_access_token_locked()
+
+    def get_ssl_context(self) -> ssl.SSLContext:
+        """
+        Trả về `ssl.SSLContext` đã ghim cứng chứng chỉ Root CA (`build_pinned_ssl_context`)
+        phục vụ kết nối WebSocket (`wss://`).
+        """
+        if self._ssl_context is not None:
+            return self._ssl_context
+        self._ssl_context = build_pinned_ssl_context(
+            cert_path=self._cert_path,
+            pin_path=self._pin_path,
+            expected_sha256=self._expected_sha256,
+        )
+        return self._ssl_context
+
+    def resolve_ws_url(
+        self,
+        path: str = "/api/v1/ws/agent",
+        server_url_override: str | None = None,
+    ) -> str:
+        """
+        Chuẩn hóa địa chỉ WebSocket `wss://<SERVER_LAN_IP>:8443/api/v1/ws/agent`
+        theo Mục 1.1 & Mục 3 của `docs/api_contract_v1.md`.
+        """
+        raw_path = (path or "/api/v1/ws/agent").strip()
+        if raw_path.startswith("wss://") or raw_path.startswith("ws://"):
+            return raw_path
+
+        http_url = self._resolve_url(raw_path, server_url_override=server_url_override)
+        if http_url.startswith("https://"):
+            return "wss://" + http_url[len("https://") :]
+        if http_url.startswith("http://"):
+            return "ws://" + http_url[len("http://") :]
+        return f"wss://{http_url}"
 
     def request(
         self,

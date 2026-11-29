@@ -481,6 +481,7 @@ class ScreenTimeEnforcer:
         self._running: bool = False
         self._warned_thresholds: set[int] = set()
         self._quota_used_float: float = 0.0
+        self.bonus_quota_sec: int = 0
 
         # Nạp cấu hình chính sách từ policy_cache hoặc dict mặc định
         self.policy_id: int = 1
@@ -504,6 +505,7 @@ class ScreenTimeEnforcer:
         sync_state = self.storage.get_sync_state()
         saved_date = str(sync_state.get("quota_date") or "")
         saved_used = int(sync_state.get("quota_used_sec") or 0)
+        saved_bonus = int(sync_state.get("bonus_quota_sec") or 0)
         last_contact_ts = int(sync_state.get("last_server_contact_ts") or 0)
         saved_lock_active = bool(sync_state.get("lock_active", False))
         saved_lock_remaining = max(
@@ -515,8 +517,10 @@ class ScreenTimeEnforcer:
         self.quota_date: str = today_str
         if saved_date == today_str:
             self._quota_used_float = float(max(0, saved_used))
+            self.bonus_quota_sec = max(0, saved_bonus)
         else:
             self._quota_used_float = 0.0
+            self.bonus_quota_sec = 0
 
         self.fail_open_active: bool = self._evaluate_fail_open(
             now_utc_ts=now_utc_ts,
@@ -632,8 +636,8 @@ class ScreenTimeEnforcer:
         elapsed = max(0.0, now_mono - self._grace_start_mono)
         return max(0.0, float(self.grace_period_sec) - elapsed)
 
-    def _resolve_daily_quota_min(self, wall_dt: datetime) -> int | float:
-        """Xác định hạn mức phút trong ngày từ cấu hình policy (hỗ trợ số nguyên, số thực lẻ và dict)."""
+    def _resolve_base_daily_quota_min(self, wall_dt: datetime) -> float:
+        """Xác định hạn mức phút gốc từ policy (chưa cộng thời gian thưởng ADD_TIME)."""
         raw = self._raw_daily_quota_min
         if isinstance(raw, dict):
             is_weekend = wall_dt.weekday() >= 5
@@ -641,15 +645,23 @@ class ScreenTimeEnforcer:
             val = float(raw.get(key, raw.get("weekday", 120)))
         else:
             val = float(raw)
-        val = max(0.0, val)
+        return max(0.0, val)
+
+    def _resolve_daily_quota_min(self, wall_dt: datetime) -> int | float:
+        """Xác định hạn mức phút trong ngày từ cấu hình policy + thời gian thưởng ADD_TIME."""
+        base_min = self._resolve_base_daily_quota_min(wall_dt)
+        bonus_min = float(max(0, getattr(self, "bonus_quota_sec", 0))) / 60.0
+        val = max(0.0, base_min + bonus_min)
         if val.is_integer():
             return int(val)
         return val
 
     def _resolve_daily_quota_sec(self, wall_dt: datetime) -> int:
-        """Quy đổi hạn mức ngày ra số giây nguyên (hỗ trợ chính xác cả --use-min 0.5 = 30 giây)."""
-        q_min = float(self._resolve_daily_quota_min(wall_dt))
-        return max(0, int(round(q_min * 60.0)))
+        """Quy đổi hạn mức ngày ra số giây nguyên (bao gồm cả thời gian thưởng ADD_TIME)."""
+        base_min = self._resolve_base_daily_quota_min(wall_dt)
+        base_sec = max(0, int(round(base_min * 60.0)))
+        bonus_sec = max(0, int(getattr(self, "bonus_quota_sec", 0)))
+        return base_sec + bonus_sec
 
     def reload_policy(self, policy_dict: dict[str, Any] | None = None) -> bool:
         """
@@ -801,6 +813,7 @@ class ScreenTimeEnforcer:
         và trạng thái khóa để bắt đầu một chu kỳ sử dụng mới.
         """
         self._quota_used_float = 0.0
+        self.bonus_quota_sec = 0
         self._warned_thresholds.clear()
         self._grace_start_mono = None
         self._grace_reason = None
@@ -809,6 +822,168 @@ class ScreenTimeEnforcer:
         self.lock_remaining_sec = 0.0
         self.lock_reason = ""
         self._last_relock_mono = None
+
+    def add_time(self, minutes: int | float) -> dict[str, Any]:
+        """
+        Cộng thêm thời gian sử dụng trong ngày (lệnh khẩn ADD_TIME từ phụ huynh):
+        - Tăng `bonus_quota_sec` thêm `minutes * 60` giây (tự động phản ánh vào `daily_quota_min`,
+          `daily_quota_sec` và `remaining_sec`).
+        - Ghi nhận ngay xuống SQLite `sync_state`.
+        - Nếu máy đang bị khóa hoặc đang đếm ngược ân hạn do hết hạn mức ngày và sau khi cộng giờ
+          đã còn hạn mức (trong khung giờ cho phép), lập tức gỡ khóa / hủy ân hạn.
+        """
+        mins_f = float(minutes)
+        if mins_f <= 0.0:
+            raise ValueError("Số phút cộng thêm (minutes) phải lớn hơn 0.")
+
+        added_sec = max(1, int(round(mins_f * 60.0)))
+        self.bonus_quota_sec = max(0, int(self.bonus_quota_sec)) + added_sec
+
+        wall_dt = _to_utc7_datetime(self.wall_time_fn())
+        now_utc_ts = int(wall_dt.timestamp())
+        weekday, slot = get_schedule_slot(wall_dt)
+        daily_quota_sec = self._resolve_daily_quota_sec(wall_dt)
+        allowed_by_schedule = bool(self.schedule_7x48[weekday][slot] == 1)
+        quota_exceeded = self.quota_used_sec >= daily_quota_sec
+
+        new_remaining = max(0, daily_quota_sec - self.quota_used_sec)
+        self._warned_thresholds = {
+            t for t in self._warned_thresholds if new_remaining <= t
+        }
+
+        unlocked_now = False
+        if self.lock_active and not quota_exceeded and allowed_by_schedule:
+            self._exit_lock_and_restore_audio(
+                now_utc_ts=now_utc_ts,
+                unlock_reason="add_time",
+                reset_cycle_quota=False,
+                reset_group_used=False,
+            )
+            unlocked_now = True
+        else:
+            if not quota_exceeded and allowed_by_schedule:
+                self._grace_start_mono = None
+                self._grace_reason = None
+            self.persist_state()
+
+        mins_out: int | float = int(mins_f) if mins_f.is_integer() else mins_f
+        return {
+            "added_minutes": mins_out,
+            "added_sec": added_sec,
+            "bonus_quota_sec": self.bonus_quota_sec,
+            "daily_quota_min": self.daily_quota_min,
+            "daily_quota_sec": daily_quota_sec,
+            "quota_used_sec": self.quota_used_sec,
+            "remaining_sec": new_remaining,
+            "unlocked": unlocked_now,
+        }
+
+    add_bonus_minutes = add_time
+    grant_extra_time = add_time
+
+    def lock_now(
+        self,
+        reason: str = "Parent command",
+        *,
+        safe_mode: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Thực thi lệnh khẩn LOCK từ phụ huynh:
+        - Đặt `lock_active = True`, `lock_reason = reason` và lưu xuống SQLite `sync_state`.
+        - Nếu `safe_mode=True` hoặc `self.dry_run=True`, chỉ ghi nhận trạng thái giả lập
+          mà KHÔNG gọi Win32 `LockWorkStation()` hay tắt loa thật.
+        """
+        clean_reason = str(reason or "Parent command").strip() or "Parent command"
+        self._grace_start_mono = None
+        self._grace_reason = None
+        self._is_locked_by_enforcer = True
+        self.lock_active = True
+        self.lock_reason = clean_reason
+        self.lock_remaining_sec = (
+            float(self.lock_duration_sec)
+            if self.lock_duration_sec is not None
+            else 0.0
+        )
+        self._last_relock_mono = None
+
+        is_safe = bool(safe_mode or self.dry_run)
+        if not is_safe:
+            self.was_muted_before_lock = bool(self.audio_controller.on_lock_enter())
+            self.lock_workstation_fn()
+
+        self.persist_state()
+        if self.on_lock is not None:
+            self.on_lock(self.lock_reason)
+
+        return {
+            "lock_active": self.lock_active,
+            "lock_reason": self.lock_reason,
+            "safe_mode": is_safe,
+        }
+
+    force_lock = lock_now
+    lock = lock_now
+
+    def unlock_now(
+        self,
+        reason: str = "Parent command",
+        *,
+        safe_mode: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Thực thi lệnh khẩn UNLOCK từ phụ huynh:
+        - Gỡ trạng thái khóa (`lock_active = False`, `lock_reason = ""`) và lưu xuống SQLite `sync_state`.
+        - Khôi phục loa hệ thống nếu không ở chế độ `safe_mode` / `dry_run`.
+        """
+        clean_reason = str(reason or "Parent command").strip() or "Parent command"
+        is_safe = bool(safe_mode or self.dry_run)
+        if not is_safe:
+            self.audio_controller.on_lock_exit(self.was_muted_before_lock)
+
+        self.was_muted_before_lock = False
+        self.lock_active = False
+        self.lock_remaining_sec = 0.0
+        self.lock_reason = ""
+        self._is_locked_by_enforcer = False
+        self._grace_start_mono = None
+        self._grace_reason = None
+        self._last_relock_mono = None
+
+        self.persist_state()
+        if self.on_unlock is not None:
+            self.on_unlock(clean_reason)
+
+        return {
+            "lock_active": self.lock_active,
+            "unlock_reason": clean_reason,
+            "safe_mode": is_safe,
+        }
+
+    force_unlock = unlock_now
+    unlock = unlock_now
+
+    def set_fail_open(self, active: bool) -> None:
+        """
+        Cập nhật cờ `fail_open_active` từ tầng đồng bộ mạng (`SyncClient`) và lưu xuống SQLite.
+        Nếu bật Fail-Open trong lúc máy đang khóa, tự động gỡ khóa cưỡng chế.
+        """
+        new_state = bool(active)
+        if new_state != self.fail_open_active:
+            self.fail_open_active = new_state
+            self._grace_start_mono = None
+            self._grace_reason = None
+            self._is_locked_by_enforcer = False
+            if self.fail_open_active and self.lock_active:
+                wall_dt = _to_utc7_datetime(self.wall_time_fn())
+                now_utc_ts = int(wall_dt.timestamp())
+                self._exit_lock_and_restore_audio(
+                    now_utc_ts=now_utc_ts,
+                    unlock_reason="fail_open",
+                    reset_cycle_quota=False,
+                    reset_group_used=False,
+                )
+                return
+        self.persist_state()
 
     def _exit_lock_and_restore_audio(
         self,
@@ -863,7 +1038,7 @@ class ScreenTimeEnforcer:
             self.on_unlock(unlock_reason)
 
     def persist_state(self, reset_group_used: bool = False) -> dict[str, Any]:
-        """Lưu ngay quota_used_sec, quota_date, fail_open_active, trạng thái khóa và âm thanh vào sync_state."""
+        """Lưu ngay quota_used_sec, quota_date, fail_open_active, trạng thái khóa, âm thanh và bonus_quota_sec vào sync_state."""
         now_m = float(self.monotonic_fn())
         self._last_persist_mono = now_m
         self._last_lock_persist_mono = now_m
@@ -876,6 +1051,7 @@ class ScreenTimeEnforcer:
             lock_remaining_sec=self.lock_remaining_sec,
             lock_reason=self.lock_reason,
             was_muted_before_lock=self.was_muted_before_lock,
+            bonus_quota_sec=self.bonus_quota_sec,
         )
 
     def _trigger_relock_if_needed(
