@@ -1,5 +1,5 @@
 """
-OGK-Server (v1.0) - Tuân thủ 100% docs/api_contract_v1.md
+OGK-Server (v1.0)
 Chạy HTTPS/WSS trên cổng 8443.
 """
 
@@ -45,7 +45,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="OGK-Server (OpenGuard Kids)", version="1.0.0", lifespan=lifespan)
 
 
-# --- Custom Exception Handlers (đúng format {error_code, message}) ---
+# --- Custom Exception Handlers ---
 @app.exception_handler(HTTPException)
 async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
     detail = exc.detail if isinstance(exc.detail, dict) else {"error_code": "HTTP_ERROR", "message": str(exc.detail)}
@@ -60,7 +60,7 @@ async def validation_exception_handler(_: Request, exc: RequestValidationError) 
     )
 
 
-# --- Pydantic Schemas (khớp 100% hợp đồng) ---
+# --- Pydantic Schemas ---
 class EnrollRequest(BaseModel):
     enroll_code: str
     device_fingerprint: str
@@ -87,7 +87,7 @@ class HeartbeatRequest(BaseModel):
 
 
 class EventItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")  # Chỉ cho phép đúng 7 trường theo mục 2.5
+    model_config = ConfigDict(extra="forbid")
 
     ts: int
     device_id: str
@@ -119,7 +119,7 @@ class CommandAckRequest(BaseModel):
     detail: str = ""
 
 
-# --- Helper ký HMAC-SHA256 cho Policy (mục 1.4) ---
+# --- Helper ký HMAC-SHA256 cho Policy ---
 def sign_policy(policy_obj: dict[str, Any], policy_secret: str) -> str:
     canonical = json.dumps(
         policy_obj,

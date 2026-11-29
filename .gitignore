@@ -1,7 +1,26 @@
+# Thư mục dữ liệu tạm phục vụ kiểm thử (Unit Test & CLI Test)
+.tmp_test/
+
+# Python bytecode & cache
 __pycache__/
 *.py[cod]
-*.db
-*.db-wal
-*.db-shm
-server/certs/*.key
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Khóa riêng và DB cục bộ của server
+/server/certs/*.key
+/server/*.db
+/server/*.db-wal
+/server/*.db-shm
+
 .env
