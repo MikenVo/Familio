@@ -22,6 +22,22 @@ if TYPE_CHECKING:
         is_system_whitelisted,
         match_process_against_rules,
     )
+    from agent.enforcer.dns_proxy import (
+        DEFAULT_BLOCKED_CATEGORIES,
+        DEFAULT_CATEGORIES_PATH,
+        DEFAULT_DNS_BACKUP_PATH,
+        SAFESEARCH_TARGETS,
+        VALID_CATEGORIES,
+        DNSCache,
+        LocalDnsProxy,
+        WindowsDnsManager,
+        extract_second_level_domain,
+        find_matching_domain_in_set,
+        load_domain_categories,
+        matches_domain,
+        normalize_domain,
+        run_m4_benchmark,
+    )
     from agent.enforcer.screentime import (
         DEFAULT_TMP_TEST_DIR,
         FAIL_OPEN_THRESHOLD_SEC,
@@ -70,7 +86,26 @@ _APP_CONTROLLER_EXPORTS: frozenset[str] = frozenset({
     "match_process_against_rules",
 })
 
-__all__ = sorted(_SCREENTIME_EXPORTS | _APP_CONTROLLER_EXPORTS)
+_DNS_PROXY_EXPORTS: frozenset[str] = frozenset({
+    "DEFAULT_BLOCKED_CATEGORIES",
+    "DEFAULT_CATEGORIES_PATH",
+    "DEFAULT_DNS_BACKUP_PATH",
+    "SAFESEARCH_TARGETS",
+    "VALID_CATEGORIES",
+    "DNSCache",
+    "LocalDnsProxy",
+    "WindowsDnsManager",
+    "extract_second_level_domain",
+    "find_matching_domain_in_set",
+    "load_domain_categories",
+    "matches_domain",
+    "normalize_domain",
+    "run_m4_benchmark",
+})
+
+__all__ = sorted(
+    _SCREENTIME_EXPORTS | _APP_CONTROLLER_EXPORTS | _DNS_PROXY_EXPORTS
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -82,4 +117,8 @@ def __getattr__(name: str) -> Any:
         from agent.enforcer import app_controller
 
         return getattr(app_controller, name)
+    if name in _DNS_PROXY_EXPORTS:
+        from agent.enforcer import dns_proxy
+
+        return getattr(dns_proxy, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -239,3 +239,58 @@ Quy chuẩn: Mỗi mục bắt buộc theo mốc YYYY-MM-DD HH:MM và đủ 2 ph
      + Mở thử **Notepad** -> bị tắt ngay lập tức (`reason='blacklist'`).
      + Sau 30 giây sử dụng + 5 giây ân hạn: máy tự động khóa màn hình, nhạc YouTube tắt ngay lập tức (dừng phát + biểu tượng loa Windows chuyển sang Mute), cửa sổ **Solitaire** tự động bị đóng (`reason='locked_kill_games'`), trong khi cửa sổ **Paint** và trình duyệt vẫn còn nguyên.
      + Sau 30 giây khóa: hệ thống tự động gỡ khóa, biểu tượng loa Windows tự động bật tiếng trở lại đúng như trước khi khóa, toàn bộ bộ đếm `ScreenTime`, `creative`, `games` reset về `0s` và bức vẽ trên **Paint** vẫn nguyên vẹn.
+
+
+--------------------------------------------------------------------------------
+[2026-11-28 00:16] [AGENT] Triển khai bộ lọc DNS Proxy cục bộ 127.0.0.1:53, kho 220+ tên miền và cơ chế khôi phục DNS an toàn (dns_proxy.py)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Cài đặt thư viện `dnslib` (`dnslib-0.9.26`) và `pytest` (`pytest-9.2.0`), cập nhật `agent/requirements.txt` (`dnslib>=0.9.24`).
+   - Xây dựng kho dữ liệu phân loại tên miền sạch `agent/data/domain_categories.json` chuẩn UTF-8 gồm **250 tên miền** chia đúng **6 nhóm** chuẩn Hợp đồng 1 (0 trùng lặp, 100% tên miền an toàn):
+     + `education`: **45** tên miền (các trường đại học/cổng giáo dục Việt Nam và quốc tế như `hcmus.edu.vn`, `vnuhcm.edu.vn`, `moet.gov.vn`, `khanacademy.org`, `wikipedia.org`, `coursera.org`, `edx.org`, `duolingo.com`, `scratch.mit.edu`, `code.org`, `hocmai.vn`, `olm.vn`, `vio.edu.vn`...).
+     + `entertainment`: **40** tên miền (`youtubekids.com`, `kids.nationalgeographic.com`, `nasa.gov`, `pbskids.org`, `formula1.com`, `vnexpress.net`, `tuoitre.vn`...).
+     + `social_media`: **40** tên miền (`facebook.com`, `tiktok.com`, `instagram.com`, `x.com`, `twitter.com`, `reddit.com`, `discord.com`, `snapchat.com`, `threads.net`, `zalo.me`, `telegram.org`...).
+     + `games`: **45** tên miền (`roblox.com`, `steampowered.com`, `store.steampowered.com`, `epicgames.com`, `minecraft.net`, `poki.com`, `crazygames.com`, `miniclip.com`, `y8.com`, `leagueoflegends.com`, `riotgames.com`, `chess.com`...).
+     + `inappropriate`: **40** tên miền mô phỏng an toàn tuyệt đối theo chuẩn **RFC 2606** (`blocked-adult-sim-01.example`..`15.example`, `test-inappropriate-01.test`..`15.test`, `demo-unsafe-site-01.example`..`10.example`).
+     + `uncategorized`: **40** tên miền trung tính mẫu (`example.com`, `example.org`, `httpbin.org`, `ietf.org`, `python.org`...).
+     + Kèm theo **15** điểm cuối DoH (`doh_endpoints`: `dns.google`, `cloudflare-dns.com`, `mozilla.cloudflare-dns.com`, `dns.quad9.net`, `doh.opendns.com`, `dns.adguard-dns.com`, `dns.nextdns.io`, `doh.cleanbrowsing.org`, `dns.alidns.com`...) và **4** tên miền Canary (`doh_canary_domains`: `use-application-dns.net`, `mask.icloud.com`, `mask-h2.icloud.com`, `_dns.resolver.arpa`).
+   - Triển khai `agent/enforcer/dns_proxy.py` và cập nhật `agent/enforcer/__init__.py` gồm:
+     + `matches_domain()` và `find_matching_domain_in_set()`: thuật toán khớp hậu tố tên miền theo ranh giới dấu chấm (`Dot-boundary suffix matching`).
+     + `extract_second_level_domain()`: trích xuất tên miền cấp hai (SLD) hỗ trợ các đuôi tên miền kép phổ biến (`.edu.vn`, `.gov.vn`, `.com.vn`, `.org.vn`, `.ac.uk`, `.co.uk`, `.co.nz`...).
+     + `DNSCache`: bộ nhớ đệm RAM thread-safe (`RLock`), tối đa `2000` mục xoay vòng LRU, kẹp TTL trong khoảng `30s`–`600s`, tự động hết hạn theo `monotonic_fn()` và cập nhật chính xác `Transaction ID` của gói hỏi khi trả từ cache.
+     + `LocalDnsProxy`: máy chủ UDP DNS đa luồng (`ThreadingUDPServer`, mặc định `127.0.0.1:53`), xử lý truy vấn theo đúng 6 bước ưu tiên (Fail-Open -> `allowed_domains` -> DoH Canary & Endpoints -> `blocked_domains` & `blocked_categories` trả `NXDOMAIN` kèm SOA TTL `60s` -> SafeSearch & YouTube Restricted trả `CNAME` kèm `A`/`AAAA` -> Cache & Forward lên Upstream `1.1.1.1:53` có failover sang `8.8.8.8:53`), ghi sự kiện 7 trường chuẩn F3 vào `event_queue` với lọc trùng `5.0s`, hỗ trợ `reload_policy()` (xóa trắng cache tức thì), `set_fail_open()` và `get_stats()`.
+     + `WindowsDnsManager`: tự động phát hiện các card mạng đang `Up`, sao lưu cấu hình DNS IPv4/IPv6 (DHCP hoặc Static) ra `.tmp_test/dns_backup.json` trước khi trỏ về `127.0.0.1`, chạy `ipconfig /flushdns`, tích hợp luồng Watchdog (`5.0s`) chống đổi DNS thủ công, và khôi phục nguyên trạng nhiều lớp (`try...finally`, `atexit`, `signal` `SIGINT`/`SIGTERM`/`SIGBREAK`, cờ cứu hộ `--restore-dns`).
+     + `run_m4_benchmark()`: công cụ tự kiểm chứng 60 tên miền và đo độ trễ phân giải DNS (`min`, `p50`, `p95`, `max`) phục vụ báo cáo Phụ lục M4.
+   - Viết bộ kiểm thử tự động `tests/test_dns_proxy.py` (10 kịch bản toàn diện dùng Dependency Injection) và thực thi `python -m pytest tests/ -v`: **PASS 100% (43/43 bài kiểm thử: 10 bài `test_dns_proxy.py`, 12 bài `test_app_controller.py`, 11 bài `test_screentime.py`, 10 bài `test_storage.py`, 0 lỗi)**.
+
+2. Lý do thực hiện:
+   - Chọn phản hồi **`NXDOMAIN` (`RCODE=3`) kèm SOA TTL ngắn (`60s`)** thay vì trả IP giả `0.0.0.0`: khi nhận `NXDOMAIN`, hệ điều hành Windows và trình duyệt ngắt kết nối ngay lập tức ở tầng phân giải tên miền mà không cố mở kết nối TCP/TLS tới `0.0.0.0:443` (tránh treo tab trình duyệt hoặc gây cảnh báo lỗi chứng chỉ SSL giả mạo); đồng thời SOA TTL `60s` đảm bảo khi phụ huynh mở chặn từ xa qua `reload_policy`, tên miền truy cập lại được nhanh chóng.
+   - Thuật toán **khớp hậu tố theo ranh giới dấu chấm (`qname == rule` hoặc `qname.endswith("." + rule)`)**: đảm bảo quy tắc chặn `tiktok.com` tự động bao phủ mọi tên miền con (`www.tiktok.com`, `m.tiktok.com`, `api.v2.tiktok.com`) nhưng tuyệt đối không chặn nhầm các tên miền khác có chung chuỗi hậu tố như `my-tiktok.com`.
+   - Cơ chế **phản hồi kép `CNAME` + `A`/`AAAA` cho SafeSearch & YouTube Restricted Mode**: khi truy vấn `www.google.com` hoặc `www.youtube.com`, việc trả đồng thời bản ghi `CNAME` trỏ sang `forcesafesearch.google.com` / `restrict.youtube.com` cùng bản ghi `A`/`AAAA` đã phân giải của máy chủ an toàn giúp công cụ `nslookup` hiển thị rõ ràng bí danh SafeSearch để kiểm chứng, đồng thời trình duyệt có ngay địa chỉ IP để kết nối trong 1 vòng hỏi đáp DNS duy nhất.
+   - Đối phó **DNS-over-HTTPS (DoH) bằng Canary (`use-application-dns.net`, `mask.icloud.com`, `_dns.resolver.arpa`) + danh sách DoH Endpoints**: trả `NXDOMAIN` cho tên miền Canary là cơ chế chuẩn được Firefox/Safari/hệ điều hành tôn trọng để tự động tắt DoH và tôn trọng bộ lọc mạng cục bộ của phụ huynh; kết hợp chặn các DoH endpoints phổ biến (`dns.google`, `cloudflare-dns.com`...) ngăn trình duyệt lách qua cổng 443.
+   - Thiết kế **Sao lưu trước khi sửa & Khôi phục đa lớp trong `WindowsDnsManager`**: việc thay đổi DNS card mạng Windows nếu không được hoàn tác khi tắt chương trình sẽ khiến máy mất kết nối tên miền. Bằng cách lưu trạng thái gốc (phân biệt rõ DHCP và danh sách IP tĩnh cho cả IPv4/IPv6) ra tệp JSON trước khi sửa, chống ghi đè bản sao lưu gốc nếu phiên trước bị tắt ngang, và bọc khôi phục trong cả `try...finally`, `atexit`, `signal` (`Ctrl+C`) cùng lệnh cứu hộ `--restore-dns`, mạng của máy phát triển luôn được bảo vệ an toàn tuyệt đối.
+
+3. Kịch bản xử lý thực tế:
+   - (a) Trẻ truy cập tên miền giáo dục (`hcmus.edu.vn`, `www.fit.hcmus.edu.vn`, `khanacademy.org`): Tên miền khớp `allowed_domains` hoặc nhóm `education` (không bị chặn) -> kiểm tra `DNSCache` (nếu Cache Hit trả ngay trong `~0.02ms`, nếu Cache Miss phân giải qua `1.1.1.1:53` rồi lưu cache) -> ghi sự kiện `domain_query` với `subject="hcmus.edu.vn"` (lọc trùng trong 5 giây).
+   - (b) Trẻ truy cập tên miền mạng xã hội hoặc nội dung bị chặn (`tiktok.com`, `m.tiktok.com`, `blocked-adult-sim-01.example`): Khớp ở Ưu tiên 3 (`blocked_categories` / `blocked_domains`) -> `LocalDnsProxy` trả ngay gói `NXDOMAIN` (`RCODE=3`, SOA TTL=60s) và ghi sự kiện `blocked_domain` (`subject="tiktok.com"`) vào bảng `event_queue`.
+   - (c) Trẻ tìm kiếm trên Google, Bing, DuckDuckGo hoặc xem YouTube (`www.google.com`, `www.youtube.com`): Khi `enforce_safesearch=True`, `LocalDnsProxy` trả gói DNS `NOERROR` chứa bản ghi `CNAME` trỏ sang `forcesafesearch.google.com` / `restrict.youtube.com` kèm bản ghi `A` (`216.239.38.120`), ép công cụ tìm kiếm và YouTube luôn ở chế độ an toàn cho trẻ em.
+   - (d) Trình duyệt thử kích hoạt DoH: Truy vấn thăm dò `use-application-dns.net` hoặc kết nối tới `dns.google` / `cloudflare-dns.com` nhận ngay `NXDOMAIN` ở Ưu tiên 2, buộc trình duyệt quay về dùng DNS hệ thống (`127.0.0.1`).
+   - (e) Trẻ mở cài đặt mạng Windows đổi thủ công DNS sang `8.8.8.8` (khi bật `--watch-dns`): Chu kỳ quét `5.0s` của `WindowsDnsManager` phát hiện `ipv4_servers != ["127.0.0.1"]`, lập tức ép card mạng quay về `127.0.0.1`, chạy `ipconfig /flushdns` và in cảnh báo `[WATCHDOG CẢNH BÁO: dns_tamper_reverted]`.
+   - (f) Người dùng nhấn `Ctrl+C` dừng chương trình: Tín hiệu `SIGINT` / khối `finally` lập tức kích hoạt `WindowsDnsManager.restore_dns()`, trả card mạng về đúng trạng thái DHCP hoặc IP tĩnh ban đầu từ `.tmp_test/dns_backup.json`, chạy `ipconfig /flushdns`, xóa tệp backup và in `[DNS RESTORED] Đã khôi phục nguyên trạng DNS Windows`.
+
+4. Cách chạy thử kiểm chứng thực tế:
+   - (a) Chế độ test an toàn bằng `nslookup` trên cổng `5353` (không cần quyền Admin, không sửa card mạng Windows):
+     + Cửa sổ 1 (chạy DNS Proxy):
+       `python -m agent.enforcer.dns_proxy --port 5353`
+     + Cửa sổ 2 (kiểm thử phân giải):
+       `nslookup -port=5353 tiktok.com 127.0.0.1` -> trả về `Non-existent domain (NXDOMAIN)`
+       `nslookup -port=5353 www.google.com 127.0.0.1` -> trả về `forcesafesearch.google.com` (`216.239.38.120`)
+       `nslookup -port=5353 hcmus.edu.vn 127.0.0.1` -> phân giải IP bình thường
+   - (b) Chế độ chạy thật toàn máy + Watchdog chống đổi DNS tay (chạy PowerShell với quyền Administrator):
+     `python -m agent.enforcer.dns_proxy --apply-system-dns --watch-dns`
+     *(Thử mở trình duyệt vào `tiktok.com` sẽ bị chặn, vào Google/YouTube sẽ tự bật SafeSearch; thử đổi DNS card mạng sang `8.8.8.8` sẽ bị Watchdog ép về `127.0.0.1` sau 5s; nhấn `Ctrl+C` sẽ tự động khôi phục nguyên trạng DNS gốc của Windows)*.
+   - (c) Chạy công cụ tự kiểm chứng 60 tên miền & đo độ trễ `p50/p95` cho Phụ lục M4 và lệnh cứu hộ khôi phục DNS:
+     + Đo benchmark M4:
+       `python -m agent.enforcer.dns_proxy --benchmark`
+     + Lệnh cứu hộ khôi phục DNS gốc bất kỳ lúc nào:
+       `python -m agent.enforcer.dns_proxy --restore-dns`
