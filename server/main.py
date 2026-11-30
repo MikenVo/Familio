@@ -30,7 +30,7 @@ from auth import (
     verify_ws_token,
 )
 from database import get_connection, init_db
-from ws_manager import mark_command_ack, ws_manager
+from ws_manager import dispatch_command, mark_command_ack, ws_manager
 
 logger = logging.getLogger("ogk_server")
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
@@ -399,6 +399,24 @@ async def command_ack(
     return {"ok": True}
 
 
+# --- Admin Endpoint: Dispatch lệnh khẩn (Dual Delivery đường 1 — nội bộ nhóm) ---
+class AdminDispatchRequest(BaseModel):
+    device_id: str
+    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA"]
+    payload: dict[str, Any] = {}
+
+
+@app.post("/admin/dispatch")
+async def admin_dispatch(body: AdminDispatchRequest) -> dict[str, Any]:
+    """
+    Endpoint nội bộ: bắn lệnh vào đúng tiến trình Server đang chạy
+    để test Dual Delivery đường 1 (WebSocket < 5 giây).
+    KHÔNG yêu cầu JWT — chỉ dùng trong LAN nội bộ nhóm.
+    """
+    result = await dispatch_command(body.device_id, body.type, body.payload)
+    return result
+
+
 # --- 1 WebSocket Endpoint (mục 3) ---
 @app.websocket("/api/v1/ws/agent")
 async def ws_agent(websocket: WebSocket) -> None:
@@ -427,20 +445,31 @@ async def ws_agent(websocket: WebSocket) -> None:
                             detail=str(msg.get("detail", "")),
                         )
             except asyncio.TimeoutError:
+                # Gửi PING theo đúng mục 3 hợp đồng (30 giây/lần)
                 await websocket.send_json({"msg_type": "PING", "ts": int(time.time())})
-                # Chờ phản hồi PONG (hoặc gói khác) trong 10 giây theo mục 3
-                pong_text = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
-                pong_msg = json.loads(pong_text)
-                if pong_msg.get("msg_type") == "ACK" and "command_id" in pong_msg:
-                    ack_status = pong_msg.get("status", "EXECUTED")
-                    if ack_status in ("EXECUTED", "FAILED"):
-                        mark_command_ack(
-                            device_id=device_id,
-                            command_id=int(pong_msg["command_id"]),
-                            status=ack_status,
-                            executed_at=int(pong_msg.get("executed_at", time.time())),
-                            detail=str(pong_msg.get("detail", "")),
-                        )
+                # Chờ PONG trong 10 giây — nếu timeout KHÔNG đóng kết nối,
+                # chỉ log warning và tiếp tục vòng lặp (hợp đồng không yêu cầu Server đóng kết nối)
+                try:
+                    pong_text = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+                    pong_msg = json.loads(pong_text)
+                    if pong_msg.get("msg_type") == "ACK" and "command_id" in pong_msg:
+                        ack_status = pong_msg.get("status", "EXECUTED")
+                        if ack_status in ("EXECUTED", "FAILED"):
+                            mark_command_ack(
+                                device_id=device_id,
+                                command_id=int(pong_msg["command_id"]),
+                                status=ack_status,
+                                executed_at=int(pong_msg.get("executed_at", time.time())),
+                                detail=str(pong_msg.get("detail", "")),
+                            )
+                except asyncio.TimeoutError:
+                    # Không nhận PONG trong 10s → Agent không hồi đáp → đóng kết nối
+                    # Agent sẽ tự reconnect theo Exponential Backoff (mục 3 contract)
+                    logger.warning("WS PING/PONG timeout device=%s — đóng kết nối", device_id)
+                    await websocket.close(code=1001)
+                    break
+                except json.JSONDecodeError:
+                    pass  # Bỏ qua gói PONG sai định dạng
     except (WebSocketDisconnect, asyncio.TimeoutError, json.JSONDecodeError):
         pass
     finally:

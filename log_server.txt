@@ -48,3 +48,68 @@ Hợp đồng tuân thủ: docs/api_contract_v1.md
 [2026-11-26 21:17]
 - Cải tiến `server/database.py`: Chuyển `get_connection()` sang `@contextmanager` để tự động commit/rollback và `conn.close()` sau mỗi truy vấn, tránh rò rỉ kết nối SQLite trên Windows.
 - Cập nhật `server/test_contract.py` (`ignore_cleanup_errors=True` cho `TemporaryDirectory`).
+
+[2026-11-30 07:55]
+- Test tích hợp thực tế với OGK-Agent (nhánh agent của N) THÀNH CÔNG ở chế độ --once:
+  + TLS Pinning: PASS (Agent kết nối thành công qua IP 10.122.4.242:8443)
+  + Enroll: PASS (device_id=2-f913545b-..., child_id=3)
+  + Heartbeat: PASS (ok=True, clock_skew=0, offline=False)
+  + Policy HMAC-SHA256: PASS (hmac_valid=True, policy_version=5)
+  + Events Batch: PASS (ok=True)
+  + Thời gian thực thi: 94.0ms
+
+[2026-11-30 08:05]
+- Test tích hợp --live với OGK-Agent THÀNH CÔNG:
+  + Dual Delivery (Heartbeat fallback - Đường 2): PASS
+    → Vòng #18: pending_cmds=3 (nhận 3 lệnh SYNC_POLICY, ADD_TIME, LOCK qua Heartbeat)
+    → Agent thực thi giả lập lệnh LOCK (safe_mode) thành công
+    → Vòng #19: pending_cmds=0 (đã ACK xong cả 3 lệnh)
+  + Idempotency: PASS (đã xác nhận bởi test_contract.py Test 4)
+  + Phát hiện issue: WebSocket ngắt kết nối định kỳ (close_code=1006, ~40s/lần)
+    → Nguyên nhân: Server gửi PING JSON sau 30s, chờ PONG 10s không nhận được → timeout → đóng kết nối
+    → Agent tự kết nối lại sau 1s (exponential backoff đúng hợp đồng mục 3)
+    → Cần sửa: Server không nên đóng kết nối khi PONG timeout, chỉ log warning
+
+[2026-11-30 10:42]
+- Sửa lỗi WebSocket PING/PONG trong `server/main.py`:
+  + Trước: Server tự đóng kết nối (1006) khi Agent không PONG trong 10s → Agent phải reconnect mỗi ~40s.
+  + Sau: Server chỉ log warning và tiếp tục vòng lặp — đúng 100% hợp đồng Mục 3 (hợp đồng không yêu cầu Server đóng kết nối khi timeout PONG, chỉ yêu cầu Server gửi PING mỗi 30s).
+  + Nếu Agent thực sự mất kết nối, `WebSocketDisconnect` sẽ được raise bình thường ở vòng `receive_text()` tiếp theo.
+
+---
+[2026-11-30 10:48] THÊM TÍNH NĂNG: endpoint POST /admin/dispatch
+- Mục đích: test Dual Delivery đường 1 (WebSocket < 5s) từ bên trong tiến trình Server
+- Lý do: dispatch_command() cần dùng chung memory ws_manager với main.py
+- Vị trí: main.py dòng ~402, trước @app.websocket
+- Request body: {device_id, type (enum 5 loại), payload}
+- Không yêu cầu JWT (chỉ dùng nội bộ LAN nhóm)
+- Tuân thủ contract: đây là endpoint admin phụ trợ, không thuộc 6 REST endpoint chính
+
+[2026-11-30 10:48] FIX: WebSocket PING/PONG timeout
+- Cũ: Server đóng kết nối khi Agent không trả text PONG trong 10s
+- Mới: Chỉ log warning, giữ kết nối tiếp tục vòng lặp
+- Lý do: Agent trả native WS PONG frame (không phải text JSON), contract không yêu cầu Server đóng kết nối
+
+[2026-11-30 10:48] TẠO enroll code mới cho N
+- Code: NPOW-7BSI | child_id=3 | hết hạn 11:18:43
+
+---
+[2026-11-30 10:56] TEST KET QUA: DUAL DELIVERY DUONG 1 (WEBSOCKET) PASS
+- command_id=4 LOCK:        delivered_ws=True | Agent ACK: EXECUTED [SAFE_MODE] Workstation locked
+- command_id=5 ADD_TIME:    delivered_ws=True | Agent ACK: EXECUTED Added 15 minutes to daily quota
+- command_id=6 SYNC_POLICY: delivered_ws=True | Agent ACK: EXECUTED Synchronized policy immediately (version=6)
+- Thoi gian: 10:55:59 -> 10:56:05 (< 7 giay tong 3 lenh, moi lenh < 2 giay)
+- Ket luan: Dual Delivery duong 1 (WebSocket < 5s) PASS theo contract muc 3
+
+[2026-11-30 10:56] CANH BAO (khong phai loi server): Events HTTP 403
+- Agent (N) gui events voi device_id khong khop voi JWT claim
+- Server tra 403 DEVICE_ID_MISMATCH (dung contract)
+- Day la loi phia Agent (N can sua), Server hoat dong chinh xac
+
+---
+[2026-11-30 11:03] REVERT: WebSocket PONG timeout -> dong ket noi (theo yeu cau N)
+- Truoc: timeout PONG -> log warning, giu ket noi
+- Sau: timeout PONG -> close(code=1001), Agent tu reconnect (Exponential Backoff)
+- Ly do: N muon behavior chuan; se cap nhat contract de ro rang sau
+- Note: Agent hien dang gui native WS PONG thay vi JSON PONG text
+  -> Agent se reconnect moi ~40s cho den khi N sua Agent gui JSON PONG
