@@ -1,6 +1,11 @@
 param([string]$Python = "python")
 $ErrorActionPreference = "Stop"
 
+$icon = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\assets\familio.ico")).ProviderPath
+$image = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\assets\familio.png")).ProviderPath
+$theme = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\styles\theme.qss")).ProviderPath
+$entry = (Join-Path $PSScriptRoot "entry.py")
+
 Push-Location (Join-Path $PSScriptRoot "..\..\..")
 try {
     & $Python -c "import platform, struct, sys; sys.exit(0 if sys.platform == 'win32' and sys.version_info >= (3, 11) and struct.calcsize('P') == 8 and platform.machine().upper() == 'AMD64' else 'Use Windows x64 Python 3.11+')"
@@ -9,11 +14,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed" }
 
     & $Python -m PyInstaller --noconfirm --clean --onefile --windowed --name FamilioTray `
-        --icon agent/tray_ui/assets/familio.ico `
-        --add-data "agent/tray_ui/assets/familio.png:agent/tray_ui/assets" `
-        --add-data "agent/tray_ui/styles/theme.qss:agent/tray_ui/styles" `
+        --icon $icon `
+        --add-data "${image}:agent/tray_ui/assets" `
+        --add-data "${theme}:agent/tray_ui/styles" `
         --collect-submodules pycaw --hidden-import comtypes.stream `
-        --specpath build --paths . agent/tray_ui/windows/entry.py
+        --specpath build --paths (Get-Location).Path $entry
     if ($LASTEXITCODE -ne 0) { throw "Tray bundle build failed" }
     Write-Output (Join-Path (Get-Location) "dist\FamilioTray.exe")
 }
