@@ -1,0 +1,6 @@
+from typing import Protocol
+
+
+class Audio(Protocol):
+    def mute_and_stop(self, send_media_stop: bool) -> bool: ...
+    def restore(self, was_muted: bool) -> None: ...

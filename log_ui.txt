@@ -1,0 +1,48 @@
+--------------------------------------------------------------------------------
+[2026-12-03 22:11] [UI] Triển khai Tray UI máy trẻ theo Hợp đồng V2
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Triển khai MainWindow, TrayIcon, ExtraTimeDialog, AgentClient, MockAgent và adapter âm thanh trong agent/tray_ui.
+   - Tạo giao diện tổng quan, danh sách hoạt động, nhật ký sự kiện theo phiên và lịch mẫu 7×48 chỉ đọc.
+   - Chuẩn bị requirements đã ghim phiên bản và script build, cài, gỡ trên Windows.
+   - Xác nhận Python 3.11.18, psutil 7.2.2, PySide6 6.12.1 và httpx 0.29.0 trong .venv. pip check không báo lỗi phụ thuộc.
+   - FAMILIO_TEST_NATIVE_TRAY=1 .venv/bin/python -m unittest discover -s tests -p test_tray_ui.py: 5/5 PASS trên macOS với TCP loopback và Qt System Tray.
+2. Lý do thực hiện:
+   - Tách transport và âm thanh khỏi giao diện nhằm kiểm thử cùng giao thức trên macOS và Windows.
+   - Hạn mức do Agent quản lý. UI dùng NDJSON theo Hợp đồng V2, duy trì kết nối để nhận sự kiện và tự kết nối lại khi dịch vụ khởi động.
+
+CHECKLIST ĐỐI CHIẾU TRAY_UI_DEV_LOG.txt
+[x] Phân tích yêu cầu và phạm vi UI.
+[x] Chọn Python và PySide6.
+[x] Cài Homebrew (đã có Python tại đường dẫn Homebrew).
+[x] Cài Python 3.11.18.
+[x] Tạo lại .venv.
+[x] Khảo sát cấu trúc repository.
+[x] Xác nhận Python 3.11 trong .venv.
+[x] Kiểm tra psutil, PySide6 và httpx.
+[x] Đặt interpreter mặc định cho VS Code tại .vscode/settings.json. Lựa chọn interpreter đã lưu trong VS Code có thể cần chọn lại.
+[x] Kiểm tra requirements.txt và .gitignore. Bỏ qua thư viện Windows trên Mac và cả hai thư mục venv trong Git.
+[x] Hoàn thiện agent/tray_ui và các package dùng cho UI, IPC và âm thanh.
+[x] Hoàn thiện main.py, main_window.py và tray_icon.py.
+[x] Chạy thử cửa sổ và System Tray macOS bằng bộ test Qt native.
+[x] Kiểm tra đóng/ẩn/mở lại cửa sổ và kích hoạt các mục menu khay.
+[x] Thiết kế màu sắc, font, icon, QSS và thanh điều hướng.
+[x] Home hiển thị hạn mức, thời gian còn lại, đã dùng và trạng thái.
+[x] Xin thêm giờ theo khoảng 5–120 phút, lý do tối đa 200 ký tự, chờ, duyệt, từ chối và lỗi.
+[x] Cảnh báo 10/5/1 phút và hộp thoại ân hạn 60 giây.
+[x] Thông báo ứng dụng bị chặn kèm lý do.
+[~] Hoạt động có danh sách ứng dụng, thời lượng theo nhóm và trạng thái rỗng. Thời lượng theo từng app và tên miền cần dữ liệu V2 bổ sung.
+[~] Nhật ký sự kiện nhận trong phiên chỉ đọc. Nhật ký kiểm toán chính thức cần Agent cấp dữ liệu.
+[x] Lịch tuần mẫu 7×48 chỉ đọc, chỉ hiển thị trong chế độ TCP khi bật cờ preview.
+[ ] Ghép nối thiết bị. Chờ nhóm thống nhất phạm vi và luồng dữ liệu.
+[ ] Thông báo chặn website. Chờ Agent có sự kiện được định nghĩa trong hợp đồng.
+[x] Mock Agent có quota, nhóm ứng dụng, cảnh báo, kết quả yêu cầu, lỗi Server và mất kết nối.
+[~] IPC và dữ liệu đã bám theo hợp đồng trên main. Cần N và V xác nhận các điểm tích hợp Windows trong README.
+[~] Đã viết client Named Pipe, kiểm tra owner và reconnect. Nhánh origin/agent tại a65ecf5 chưa có IPC server V2 để nghiệm thu thật.
+[~] Đã chuẩn bị tự khởi động Tray trong phiên đăng nhập. Phối hợp với Service và cơ chế mở lại Tray sau khi bị tắt còn chờ N.
+[ ] Kiểm thử Windows 10/11 x64, tài khoản thường và DPI.
+[x] Kiểm tra đóng/mở UI giữ kết nối và quota từ Mock Agent. Nghiệm thu giữ quota với Agent thật nằm trong checklist Windows.
+[~] Ghim các phụ thuộc trực tiếp của Tray và công cụ build. Chưa build .exe trên Windows.
+[~] Hoàn thành README và script tự khởi động, cài/gỡ. Chưa chạy script trên Windows.
+[ ] Cài trên Windows sạch trong 15 phút.
+[ ] Kiểm thử sau reboot và bàn giao nghiệm thu Windows.

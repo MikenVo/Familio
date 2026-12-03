@@ -16,3 +16,13 @@ ENV/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Local Python backup and Windows bundle output
+.venv_old/
+build/
+dist/
+
+# Shared Python interpreter setting
+!.vscode/
+.vscode/*
+!.vscode/settings.json

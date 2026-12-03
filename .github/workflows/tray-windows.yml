@@ -1,0 +1,50 @@
+name: Tray UI Windows x64
+
+"on":
+  push:
+    branches: [ui]
+    paths:
+      - '.github/workflows/tray-windows.yml'
+      - 'agent/tray_ui/**'
+      - 'tests/test_tray_ui.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tray:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Build executable
+        shell: pwsh
+        run: .\agent\tray_ui\windows\build.ps1
+      - name: Run Tray UI tests with Mock Agent
+        run: python -m unittest discover -s tests -p test_tray_ui.py
+      - name: Verify bundled app starts in Named Pipe mode
+        shell: pwsh
+        env:
+          FAMILIO_IPC_MODE: pipe
+        run: |
+          $process = Start-Process -FilePath .\dist\FamilioTray.exe -ArgumentList '--check-startup' -PassThru -Wait
+          if ($process.ExitCode -ne 0) {
+              throw "Tray failed its bundled startup check (exit code $($process.ExitCode))"
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FamilioTray-windows-x64
+          if-no-files-found: error
+          path: |
+            dist/FamilioTray.exe
+            agent/tray_ui/windows/install.ps1
+            agent/tray_ui/windows/uninstall.ps1
