@@ -1,0 +1,189 @@
+"""Contract V2 TCP and Qt regression tests. Run without Windows Agent imports."""
+
+from functools import partial
+import os
+from threading import Thread
+from time import monotonic
+import unittest
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+from agent.tray_ui.audio.mock_audio import MockAudio
+from agent.tray_ui.dialogs.extra_time import ExtraTimeDialog
+from agent.tray_ui.ipc.base import MAX_FRAME, Decoder, encode
+from agent.tray_ui.ipc.client import AgentClient
+from agent.tray_ui.ipc.tcp_client import TcpClient
+from agent.tray_ui.main import ROOT
+from agent.tray_ui.main_window import CONNECTING, MainWindow
+from agent.tray_ui.mock_agent import MockAgent
+from agent.tray_ui.tray_icon import TrayIcon
+
+
+class FramingTests(unittest.TestCase):
+    def test_fragmented_utf8_and_multiple_frames(self):
+        payload = {"reason": "Nộp bài\nTin học"}
+        wire = encode(payload) + encode({})
+        decoder = Decoder()
+        output = []
+        for byte in wire:
+            output.extend(decoder.feed(bytes([byte])))
+        self.assertEqual(output, [payload, {}])
+
+    def test_invalid_frames_and_size_bound(self):
+        largest_frame = {"s": "a" * (MAX_FRAME - len(encode({"s": ""})))}
+        self.assertEqual(list(Decoder().feed(encode(largest_frame))), [largest_frame])
+        with self.assertRaises(ValueError):
+            encode({"s": "a" * MAX_FRAME})
+        for invalid in (b"x" * MAX_FRAME, b"[]\n", b'{"s": NaN}\n', b"\xff\n"):
+            with self.subTest(head=invalid[:15]), self.assertRaises(ValueError):
+                list(Decoder().feed(invalid))
+
+
+class QtContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+        cls.app.setStyleSheet((ROOT / "styles" / "theme.qss").read_text(encoding="utf-8"))
+
+    def setUp(self):
+        self.mock = None
+        self.start_mock(("127.0.0.1", 0))
+        self.audio = MockAudio()
+        self.client = AgentClient(partial(TcpClient, self.mock.server_address), self.audio)
+        self.window = MainWindow(self.client, preview_schedule=True)
+        self.responses = []
+        self.client.response.connect(self.record_response)
+        self.client.start()
+        self.addCleanup(self.finish)
+        self.window.show()
+        self.wait_for(lambda: self.window.groups.rowCount() == 3)
+
+    def record_response(self, action, frame):
+        if action != "get_status":
+            self.responses.append((action, frame))
+
+    def start_mock(self, address):
+        self.mock = MockAgent(address)
+        self.mock_thread = Thread(target=self.mock.serve_forever, daemon=True)
+        self.mock_thread.start()
+
+    def stop_mock(self):
+        if self.mock is not None:
+            self.mock.shutdown()
+            self.mock.drop_clients()
+            self.mock.server_close()
+            self.mock_thread.join(timeout=1)
+            self.mock = None
+
+    def finish(self):
+        self.client.close()
+        self.window.countdown.close()
+        self.window.deleteLater()
+        self.stop_mock()
+        QTest.qWait(15)
+
+    def wait_for(self, predicate, timeout=2.5):
+        until = monotonic() + timeout
+        while not predicate() and monotonic() < until:
+            QTest.qWait(15)
+        self.assertTrue(predicate(), "Không nhận được trạng thái mong đợi")
+
+    def send_form(self, minutes=15):
+        def fill():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, ExtraTimeDialog):
+                dialog.minutes.setValue(minutes)
+                dialog.reason.setText("Nộp bài Tin học")
+                dialog.accept()
+
+        QTimer.singleShot(0, fill)
+        QTest.mouseClick(self.window.extra, Qt.MouseButton.LeftButton)
+
+    def test_status_requests_notifications_and_audio(self):
+        self.assertTrue(self.window.connected)
+        self.assertIn("02:00:00", self.window.quota.text())
+        self.assertEqual(self.window.apps.rowCount(), 2)
+        self.client.request("ping")
+        self.wait_for(lambda: any(action == "ping" and frame["payload"]["status"] == "alive"
+                                  for action, frame in self.responses))
+
+        for minutes in (10, 5, 1):
+            self.mock.console(str(minutes))
+            self.wait_for(lambda: f"{minutes} phút" in self.window.audit[0][2] if self.window.audit else False)
+        self.mock.console("group")
+        self.wait_for(lambda: self.window.audit[0][1] == "Hết hạn mức nhóm ứng dụng")
+        self.mock.console("block")
+        self.wait_for(lambda: "Solitaire.exe" in self.window.audit[0][2])
+        self.assertIn("Lý do", self.window.audit[0][2])
+        self.mock.console("lock")
+        self.wait_for(self.window.countdown.isVisible)
+        self.assertIn("Hết thời gian", self.window.countdown_detail.text())
+        self.assertIn("00:01:00", self.window.countdown_value.text())
+
+        self.send_form()
+        self.wait_for(lambda: "Đang chờ" in self.window.request_status.text())
+        self.mock.console("yes")
+        self.wait_for(lambda: "Đã duyệt" in self.window.request_status.text())
+        self.send_form()
+        self.wait_for(lambda: "Vui lòng chờ 60 giây" in self.window.request_status.text())
+        with self.mock.lock:
+            self.mock.last_request.pop("request_extra_time")
+        self.send_form()
+        self.wait_for(lambda: "Đang chờ" in self.window.request_status.text())
+        self.mock.console("no")
+        self.wait_for(lambda: "Đã từ chối" in self.window.request_status.text())
+
+        self.window.sync.click()
+        self.wait_for(lambda: "Đã cập nhật" in self.window.sync_status.text())
+        self.window.sync.click()
+        self.wait_for(lambda: "Vui lòng chờ 10 giây" in self.window.sync_status.text())
+        with self.mock.lock:
+            self.mock.last_request.pop("force_sync")
+        self.mock.console("server")
+        self.window.sync.click()
+        self.wait_for(lambda: "chưa kết nối được" in self.window.sync_status.text())
+
+        self.mock.console("mute")
+        self.wait_for(lambda: self.audio.muted)
+        self.mock.console("restore")
+        self.wait_for(lambda: not self.audio.muted)
+        self.mock.console("empty")
+        self.wait_for(lambda: self.window.apps.rowCount() == 0)
+        self.assertIn("Hiện chưa", self.window.apps_empty.text())
+
+    def test_disconnect_and_reconnect_after_mock_restart(self):
+        address = self.mock.server_address
+        self.stop_mock()
+        self.wait_for(lambda: self.window.connection.text() == CONNECTING)
+        self.assertFalse(self.window.extra.isEnabled())
+        self.assertEqual(self.window.timer.text(), "—")
+        self.start_mock(address)
+        self.wait_for(lambda: self.window.groups.rowCount() == 3, timeout=4.5)
+
+    def test_hide_close_and_reopen_keep_agent_quota(self):
+        if os.getenv("FAMILIO_TEST_NATIVE_TRAY") == "1":
+            self.assertTrue(QSystemTrayIcon.isSystemTrayAvailable())
+        tray = TrayIcon(self.window, QIcon(str(ROOT / "assets" / "familio.png")))
+        self.window.tray = tray
+        self.window.on_connection(True)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            tray.show()
+            self.assertTrue(tray.isVisible())
+        mock = self.mock
+        self.window.close()
+        self.assertFalse(self.window.isVisible())
+        tray.menu.actions()[0].trigger()
+        self.assertTrue(self.window.isVisible())
+        self.assertIs(self.mock, mock)
+        self.assertIn("01:00", self.window.quota.text())
+        self.assertNotEqual(self.window.timer.text(), "—")
+        tray.sync_action.trigger()
+        self.wait_for(lambda: "Đã cập nhật" in self.window.sync_status.text())
+
+
+if __name__ == "__main__":
+    unittest.main()
