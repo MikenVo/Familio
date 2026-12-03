@@ -19,6 +19,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Khay hệ thống Familio")
     parser.add_argument("--background", action="store_true", help="Chỉ hiện biểu tượng khay khi đăng nhập")
     parser.add_argument("--preview-schedule", action="store_true", help="Hiện lịch mẫu khi chạy với Mock Agent")
+    parser.add_argument("--check-startup", action="store_true", help="Kiểm tra khởi tạo giao diện và thoát")
     args = parser.parse_args(argv)
     mode = os.getenv("FAMILIO_IPC_MODE", "pipe" if sys.platform == "win32" else "tcp")
     if mode == "pipe" and sys.platform == "win32":
@@ -41,8 +42,16 @@ def main(argv=None):
     font.setPointSize(11)
     app.setFont(font)
     icon = QIcon(str(ROOT / "assets" / "familio.png"))
+    if icon.pixmap(32, 32).isNull():
+        raise RuntimeError("Không thể nạp biểu tượng Familio")
     app.setWindowIcon(icon)
     app.setStyleSheet((ROOT / "styles" / "theme.qss").read_text(encoding="utf-8"))
+
+    if args.check_startup:
+        window = MainWindow(client, args.preview_schedule and mode == "tcp")
+        window.close()
+        window.countdown.close()
+        return 0
 
     if sys.platform == "win32":
         directory = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))

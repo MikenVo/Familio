@@ -1,0 +1,12 @@
+---
+
+## [2026-12-03 22:31] [UI] Chuẩn bị build và kiểm tra gói Tray UI trên Windows x64
+
+1. Công việc đã thực hiện:
+   - Tạo `.github/workflows/tray-windows.yml` với job `tray` để build `FamilioTray.exe`, chạy bộ kiểm thử Mock Agent và lưu gói cài `FamilioTray-windows-x64`.
+   - Cập nhật `main()` tại `agent/tray_ui/main.py` với tùy chọn `--check-startup` để kiểm tra nạp biểu tượng, QSS và khởi tạo cửa sổ khi Agent chưa chạy. Bổ sung cách lấy gói cài vào `agent/tray_ui/README.md`.
+   - `FAMILIO_TEST_NATIVE_TRAY=1 .venv/bin/python -m unittest discover -s tests -p test_tray_ui.py`: PASS 5/5 trên macOS.
+   - `QT_QPA_PLATFORM=offscreen .venv/bin/python -m agent.tray_ui.main --check-startup --preview-schedule`: mã thoát 0. Kiểm tra cú pháp workflow bằng Ruby YAML và `git diff --check`: đạt.
+   - Chờ chạy workflow sau khi nhánh `ui` được đẩy lên GitHub. Nghiệm thu trên Windows 10/11 và tích hợp Agent thật vẫn mở.
+2. Lý do thực hiện:
+   - Build bằng Python 3.11 x64 trên Windows để xác nhận phụ thuộc và tài nguyên trong gói thực thi. Tách kiểm tra khởi tạo gói khỏi phiên bản Agent để kiểm thử đóng gói ngay cả khi máy chủ Named Pipe chưa có.

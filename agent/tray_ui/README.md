@@ -67,6 +67,8 @@ $env:FAMILIO_IPC_MODE = "pipe"
 
 ### Build, cài và gỡ
 
+Sau khi đẩy thay đổi Tray lên nhánh `ui`, mở **Actions → Tray UI Windows x64** trên GitHub. Workflow chạy bộ kiểm thử Mock Agent trên Windows Server x64, build và kiểm tra bản `.exe` có thể khởi tạo giao diện ở chế độ Named Pipe. Khi job thành công, tải artifact `FamilioTray-windows-x64` để cài trên máy nghiệm thu.
+
 Build trên máy Windows x64. Dùng Python 3.11 x64 trong môi trường riêng:
 
 ```powershell
