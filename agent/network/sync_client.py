@@ -89,6 +89,7 @@ class SyncClient:
         fail_open_threshold_sec: int = FAIL_OPEN_THRESHOLD_SEC,
         wall_time_fn: Callable[[], float | int] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
+        on_policy_updated: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.auth_manager: AuthManager = auth_manager
         self.storage: LocalStorage = storage
@@ -97,6 +98,9 @@ class SyncClient:
         self.screentime: Any = screentime
         self.safe_mode: bool = bool(safe_mode)
         self.tray_ui_alive: bool = bool(tray_ui_alive)
+        self.on_policy_updated: Callable[[dict[str, Any]], None] | None = (
+            on_policy_updated
+        )
 
         self.clock_skew_threshold_sec: int = max(1, int(clock_skew_threshold_sec))
         self.fail_open_threshold_sec: int = max(1, int(fail_open_threshold_sec))
@@ -701,7 +705,7 @@ class SyncClient:
             new_policy_id,
             new_version,
         )
-        return {
+        result = {
             "ok": True,
             "synced": True,
             "hmac_valid": True,
@@ -709,6 +713,12 @@ class SyncClient:
             "policy_version": new_version,
             "policy": policy_obj,
         }
+        if self.on_policy_updated is not None:
+            try:
+                self.on_policy_updated(result)
+            except Exception:
+                logger.exception("Lỗi trong callback on_policy_updated.")
+        return result
 
     # -------------------------------------------------------------------------
     # 3. Đẩy sự kiện theo lô (POST /api/v1/events/batch)

@@ -1022,3 +1022,16 @@ class LocalStorage:
                     return int(cur.rowcount)
             finally:
                 conn.close()
+
+    def close(self) -> None:
+        """Thực hiện checkpoint WAL an toàn khi đóng tầng lưu trữ cục bộ."""
+        with self._lock:
+            if not self.db_path.exists():
+                return
+            conn = self._get_connection()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()

@@ -110,13 +110,14 @@ FORBIDDEN_ACTIONS: frozenset[str] = frozenset({
     "audio_restore",
 })
 
-# Các loại sự kiện đẩy Agent -> Tray UI (Mục 4.2 Hợp đồng 2)
+# Các loại sự kiện đẩy Agent -> Tray UI (Mục 4.2 Hợp đồng 2 + policy_updated nội bộ)
 VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
     "quota_warning",
     "lock_countdown",
     "group_warning",
     "app_blocked",
     "extra_time_result",
+    "policy_updated",
 })
 
 # Các lệnh ủy quyền Agent -> Tray UI (Mục 4.3 Hợp đồng 2)
@@ -1779,6 +1780,29 @@ class IpcPipeServer:
                 "request_id": str(request_id).strip(),
                 "approved": is_ok,
                 "granted_minutes": mins,
+                "message": msg,
+            },
+        )
+
+    def push_policy_updated(
+        self,
+        policy_version: int,
+        policy_id: int = 0,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `policy_updated` thông báo Tray UI khi chính sách mới vừa được nạp nóng."""
+        ver = max(0, int(policy_version))
+        pid = max(0, int(policy_id))
+        msg = (
+            message
+            if message is not None
+            else f"Chính sách bảo vệ đã được cập nhật lên phiên bản {ver}."
+        )
+        return self.broadcast_event(
+            "policy_updated",
+            {
+                "policy_id": pid,
+                "policy_version": ver,
                 "message": msg,
             },
         )

@@ -411,3 +411,46 @@ Quy chuẩn: Mỗi mục bắt buộc theo mốc YYYY-MM-DD HH:MM và đủ 2 ph
    - **Xử lý triệt để deadlock Full-Duplex Overlapped I/O (`test_02`):**
      + *Nguyên nhân:* Trong lần chạy kiểm thử đầu tiên, `_write_session_bytes()` gọi `win32file.FlushFileBuffers(session.pipe_handle)` sau khi `WriteFile` ghi dữ liệu đẩy `event` (`push_quota_warning()`). Trên Windows Named Pipe (NPFS), `FlushFileBuffers` không chỉ đẩy bộ đệm xuống kernel mà **chặn đồng bộ vô hạn cho tới khi phía client gọi `ReadFile` đọc hết toàn bộ dữ liệu**, dẫn tới deadlock khi luồng gọi vừa đẩy `event` trước khi client đọc (hoặc khi Tray UI tạm bận chưa kịp đọc). Đồng thời khi `ReadFile` hoàn tất đồng bộ (`hr == 0`) với buffer cấp phát sẵn (`AllocateReadBuffer`), cần gọi `GetOverlappedResult(..., False)` để cắt đúng `nbytes` thực đọc, tránh giữ lại byte `\x00` thừa trong `recv_buf`.
      + *Khắc phục:* Bỏ hoàn toàn `FlushFileBuffers`, tách 2 cặp `OVERLAPPED` + `hEvent` (manual-reset) độc lập cho chiều Đọc và chiều Ghi, chỉ khóa `write_lock` trên chiều Ghi với timeout rõ ràng `2000ms` kết hợp hủy I/O an toàn (`CancelIo` / `CancelIoEx`), giúp toàn bộ `test_ipc_server.py` chạy xanh 5/5 chỉ trong `0.60s` và `server.stop()` thoát ngay không treo.
+
+
+--------------------------------------------------------------------------------
+[2026-12-07 21:08] [AGENT] Triển khai Bước 6 — Tiến trình tổng Agent Daemon (agent/main.py & agent/__main__.py) và kiểm thử liên hoàn End-to-End
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện (Kiến trúc, Danh sách file tạo/sửa, Lệnh CLI mẫu & Kết quả kiểm chứng):
+   - Xây dựng lớp điều phối tổng `FamilioAgentDaemon` tại `agent/main.py` và điểm khởi chạy `agent/__main__.py` kết nối thực tế trọn bộ 5 phân hệ theo luồng 3 chiều **OGK-Server (HTTPS REST + WSS) ↔ Enforcers (ScreenTime / AppController / LocalDnsProxy) ↔ Named Pipe IPC (Tray UI)**:
+     + **Khởi động Offline-First (5 bước)**:
+       1. Khởi tạo `LocalStorage` (SQLite WAL) và nạp Policy đang lưu cục bộ (nếu có).
+       2. Khởi tạo 3 Enforcer thật (`ScreenTimeEnforcer`, `AppController`/`EnforcerCoordinator`, `LocalDnsProxy`). Khi `safe_mode=False`, tự động áp dụng DNS hệ thống (`127.0.0.1:53`) qua `WindowsDnsManager` (kèm Watchdog chống đổi DNS); khi `safe_mode=True`, chạy `LocalDnsProxy` trên cổng `--dns-port` (mặc định `0` — cổng ngẫu nhiên), KHÔNG sửa DNS Windows và KHÔNG gọi `LockWorkStation`.
+       3. Bật `IpcPipeServer` (`\\.\pipe\FamilioAgent` hoặc `--pipe-name`) đấu dây trực tiếp vào `LocalStorage`, 3 Enforcer và `SyncClient`.
+       4. Chạy luồng vòng lặp giám sát Enforcer định kỳ (`--tick-interval`, mặc định `1.0s`): đếm giờ, quét tiến trình/nhóm ứng dụng, tự động đẩy cảnh báo (`quota_warning`, `lock_countdown`, `group_warning`, `app_blocked`) sang Tray UI qua `IpcPipeServer.broadcast_event(...)`.
+       5. Chạy luồng mạng bền bỉ (Resilient Network Stack): hỗ trợ ghép đôi `--enroll <CODE>` qua `AuthManager`; chạy song song vòng lặp Heartbeat/Events định kỳ (`--interval`, mặc định `60s`) và luồng `WsClient` nhận lệnh khẩn; tự động vận hành ngoại tuyến không crash khi `--offline`, chưa có DPAPI credential hoặc Server tạm tắt; khi `SyncClient` tải & xác thực HMAC-SHA256 thành công Policy mới thì **nạp nóng đồng thời** cả 3 Enforcer và đẩy sự kiện `policy_updated` sang Tray UI qua IPC.
+     + **Dừng an toàn tuyệt đối (Graceful Shutdown `< 3s` & Idempotent)**:
+       * Đăng ký bắt `SIGINT` / `SIGTERM` (/ `SIGBREAK`) và bọc thân chạy chính trong `try...finally`.
+       * Dừng theo đúng thứ tự ngược: (1) `WsClient` & vòng lặp `SyncClient` -> (2) `IpcPipeServer` (`timeout <= 2.0s`) -> (3) vòng lặp Enforcer & lưu trạng thái xuống SQLite -> (4) `LocalDnsProxy` và **BẮT BUỘC gọi `WindowsDnsManager.restore_dns()`** trong khối `finally` nếu trước đó đã thay đổi DNS -> (5) đóng `LocalStorage` (WAL checkpoint). Hỗ trợ gọi `stop()` nhiều lần không lỗi.
+     + **Chuẩn hóa CLI & Bảo mật**:
+       * Hỗ trợ đầy đủ cờ: `--server`, `--offline`, `--safe-mode`, `--enroll`, `--interval`, `--tick-interval`, `--pipe-name`, `--db-path`, `--dpapi-path`, `--cert-path`, `--pin-path`, `--dns-port`, `--verbose`.
+       * Cấu hình UTF-8 an toàn (`sys.stdout.reconfigure` / `sys.stderr.reconfigure`) đầu `main()` chống lỗi `cp1252`; tuyệt đối không in `access_token`, `refresh_token`, `policy_secret` ra log/stdout/stderr.
+   - Danh sách tệp tin tạo mới / cập nhật:
+     + Tạo mới: `agent/main.py`, `agent/__main__.py`, `tests/test_agent_main.py`.
+     + Cập nhật tương thích ngược:
+       * `agent/__init__.py`: bổ sung cơ chế lazy import chuẩn **PEP 562** (`__getattr__`, `__dir__`) xuất `FamilioAgentDaemon` mà không nạp sớm `agent.main`, triệt tiêu hoàn toàn `RuntimeWarning`.
+       * `agent/storage/db.py`: bổ sung `LocalStorage.close()` thực hiện `PRAGMA wal_checkpoint(PASSIVE)` khi dừng Daemon.
+       * `agent/network/sync_client.py`: bổ sung callback tùy chọn `on_policy_updated` kích hoạt ngay sau khi xác thực HMAC và nạp nóng Policy mới.
+       * `agent/ipc/pipe_server.py`: bổ sung sự kiện `policy_updated` vào `VALID_IPC_EVENT_TYPES` và hàm tiện ích `push_policy_updated()`.
+   - Lệnh CLI mẫu chạy thực tế:
+     + Chạy thử nghiệm an toàn ngoại tuyến (không sửa DNS Windows, không khóa máy, cổng DNS ngẫu nhiên):
+       `python -m agent --offline --safe-mode --verbose`
+       *(hoặc `python -m agent.main --offline --safe-mode --dns-port 5353`)*
+     + Chạy ghép đôi & kết nối thật với OGK-Server (chạy PowerShell quyền Administrator khi bỏ `--safe-mode`):
+       `python -m agent --server https://172.16.0.33:8443 --enroll A7K9-M2P4 --interval 60`
+       *(chạy lại sau khi đã ghép đôi: `python -m agent --server https://172.16.0.33:8443 --interval 60`)*
+   - Kết quả nghiệm thu kiểm chứng thực tế:
+     + `python -W error::RuntimeWarning -m agent.main --help` -> `returncode = 0` (0 cảnh báo `RuntimeWarning`).
+     + `python -W error::RuntimeWarning -m agent --help` -> `returncode = 0` (0 cảnh báo `RuntimeWarning`, kể cả dưới `PYTHONIOENCODING=cp1252`).
+     + `pytest tests/test_agent_main.py -v` -> **PASS 100% (4/4 kịch bản liên hoàn E2E trong 3.89s)**.
+     + `pytest -v` -> **PASS 100% (71/71 bài kiểm thử toàn dự án trong 23.17s: 4 bài `test_agent_main.py`, 5 bài `test_ipc_server.py`, 11 bài `test_sync_and_ws.py`, 8 bài `test_network_auth.py`, 10 bài `test_dns_proxy.py`, 12 bài `test_app_controller.py`, 11 bài `test_screentime.py`, 10 bài `test_storage.py`, 0 lỗi hồi quy)**.
+
+2. Lý do thực hiện:
+   - **Kiến trúc Offline-First trong tiến trình tổng (`FamilioAgentDaemon`)**: Khởi chạy `LocalStorage`, 3 Enforcer và `IpcPipeServer` trước khi mở luồng mạng đảm bảo ngay cả khi máy trẻ vừa khởi động chưa có Wi-Fi, chưa ghép đôi hoặc `OGK-Server` tạm bảo trì, mọi chính sách đã cache trong SQLite (lọc DNS, hạn mức ScreenTime, khóa/giới hạn ứng dụng) và giao tiếp Tray UI vẫn hoạt động thông suốt mà không văng ngoại lệ.
+   - **Đấu dây 3 chiều qua Dependency Injection & Nạp nóng đồng bộ**: Thay vì để các phân hệ chạy rời rạc, `FamilioAgentDaemon` tiêm chung một bộ instance thật (`LocalStorage`, `ScreenTimeEnforcer`, `AppController`, `LocalDnsProxy`, `IpcPipeServer`, `SyncClient`, `WsClient`) nên mọi lệnh khẩn từ Server (`SYNC_POLICY`, `ADD_TIME`, `LOCK`, `UNLOCK`, `WIPE_LOCAL_DATA`) đều cập nhật tức thì cả bộ cưỡng chế lẫn trạng thái hiển thị trên Tray UI trong cùng tiến trình, đồng thời cho phép kiểm thử tự động End-to-End 100% trong `pytest` mà không cần sửa đổi trạng thái máy chủ thật.
+   - **Cam kết dừng sạch `< 3s` và bảo toàn DNS Windows qua `try...finally`**: Dùng `threading.Event.wait(...)` thay cho `time.sleep(...)` ở các vòng lặp nền kết hợp hủy tác vụ `asyncio` tức thì trên luồng WebSocket và Overlapped I/O của Named Pipe giúp toàn bộ luồng thoát sạch chỉ trong tích tắc; đặc biệt khối `try...finally` trong cả `start()`, `run_forever()` và `stop()` bảo đảm kể cả khi phát sinh lỗi đột ngột giữa chừng hay nhấn `Ctrl+C`, `WindowsDnsManager.restore_dns()` luôn được gọi sau khi dừng `LocalDnsProxy` để máy không bao giờ bị mất mạng do kẹt DNS tại `127.0.0.1`.
