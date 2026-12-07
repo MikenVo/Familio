@@ -27,6 +27,7 @@ import inspect
 import json
 import logging
 from pathlib import Path
+import random
 import ssl
 import threading
 import time
@@ -56,9 +57,10 @@ logger = logging.getLogger(__name__)
 WS_CLOSE_TOKEN_EXPIRED: int = 4001
 WS_CLOSE_DEVICE_REVOKED: int = 4003
 
-# Cấu hình Exponential Backoff chuẩn: 1s -> 2s -> 4s -> 8s -> tối đa 30s
+# Cấu hình Exponential Backoff chuẩn: 1s -> 2s -> 4s -> 8s -> tối đa 30s (kèm Random Jitter ±20%)
 DEFAULT_BACKOFF_BASE_SEC: float = 1.0
 DEFAULT_BACKOFF_MAX_SEC: float = 30.0
+DEFAULT_BACKOFF_JITTER_RATIO: float = 0.2
 DEFAULT_PING_INTERVAL_SEC: float = 30.0
 DEFAULT_PING_TIMEOUT_SEC: float = 10.0
 
@@ -70,6 +72,30 @@ _HEADERS_KW: str = (
 )
 
 
+def compute_backoff_delay(
+    base_delay: float,
+    max_delay: float = DEFAULT_BACKOFF_MAX_SEC,
+    jitter_ratio: float = DEFAULT_BACKOFF_JITTER_RATIO,
+) -> float:
+    """
+    Tính thời gian chờ kết nối lại WebSocket có áp dụng Random Jitter ±20% (chống Thundering Herd):
+    1. Nếu `base_delay <= 0` hoặc `max_delay <= 0` -> trả về `0.0`.
+    2. Giới hạn mức nền: `capped_base = min(float(base_delay), float(max_delay))`.
+    3. Nhân hệ số ngẫu nhiên đều trong `[1.0 - jitter_ratio, 1.0 + jitter_ratio]`
+       (mặc định `[0.8, 1.2]`) bằng `random.uniform(...)`.
+    4. Chặn trần tối đa: `return min(jittered_delay, float(max_delay))`
+       (đảm bảo tại mốc trần `30.0s` kết quả dao động trong `[24.0, 30.0]` và không bao giờ vượt `30.0s`;
+       với mốc thấp hơn như `4.0s` kết quả nằm gọn trong `[3.2, 4.8]`).
+    """
+    if float(base_delay) <= 0.0 or float(max_delay) <= 0.0:
+        return 0.0
+
+    capped_base = min(float(base_delay), float(max_delay))
+    ratio = max(0.0, float(jitter_ratio))
+    jittered_delay = capped_base * random.uniform(1.0 - ratio, 1.0 + ratio)
+    return min(max(0.0, jittered_delay), float(max_delay))
+
+
 def compute_exponential_backoff(
     attempt: int,
     *,
@@ -77,7 +103,7 @@ def compute_exponential_backoff(
     max_sec: float = DEFAULT_BACKOFF_MAX_SEC,
 ) -> float:
     """
-    Tính thời gian chờ kết nối lại theo Exponential Backoff:
+    Tính mức nền Exponential Backoff (chưa nhân jitter):
     `attempt = 0 -> 1s`, `1 -> 2s`, `2 -> 4s`, `3 -> 8s`, `4 -> 16s`, `>= 5 -> 30s` (max_sec).
     """
     exp = max(0, int(attempt))
@@ -135,6 +161,7 @@ class WsClient:
         ssl_context: ssl.SSLContext | None = None,
         backoff_base_sec: float = DEFAULT_BACKOFF_BASE_SEC,
         backoff_max_sec: float = DEFAULT_BACKOFF_MAX_SEC,
+        backoff_jitter_ratio: float = DEFAULT_BACKOFF_JITTER_RATIO,
         stable_connection_sec: float = 0.2,
         ping_interval_sec: float | None = DEFAULT_PING_INTERVAL_SEC,
         ping_timeout_sec: float | None = DEFAULT_PING_TIMEOUT_SEC,
@@ -155,6 +182,7 @@ class WsClient:
 
         self.backoff_base_sec: float = max(0.0, float(backoff_base_sec))
         self.backoff_max_sec: float = max(self.backoff_base_sec, float(backoff_max_sec))
+        self.backoff_jitter_ratio: float = max(0.0, float(backoff_jitter_ratio))
         self.stable_connection_sec: float = max(0.0, float(stable_connection_sec))
         self.ping_interval_sec: float | None = ping_interval_sec
         self.ping_timeout_sec: float | None = ping_timeout_sec
@@ -319,6 +347,7 @@ class WsClient:
         """
         self._stop_requested = False
         backoff_attempt = 0
+        current_backoff = self.backoff_base_sec
         cycles = 0
 
         while not self._stop_requested:
@@ -366,6 +395,7 @@ class WsClient:
                         async for raw_msg in ws:
                             received_any_frame = True
                             backoff_attempt = 0
+                            current_backoff = self.backoff_base_sec
                             await self._handle_incoming_message(ws, raw_msg)
                             if self._stop_requested:
                                 break
@@ -426,6 +456,7 @@ class WsClient:
                     used_token,
                 )
                 backoff_attempt = 0
+                current_backoff = self.backoff_base_sec
                 continue
 
             # 3. Reset Exponential Backoff về 1s nếu kết nối trước đó đã duy trì ổn định
@@ -433,23 +464,30 @@ class WsClient:
                 lived_sec = max(0.0, time.monotonic() - connected_at_mono)
                 if received_any_frame or lived_sec >= self.stable_connection_sec:
                     backoff_attempt = 0
+                    current_backoff = self.backoff_base_sec
 
             if max_cycles is not None and cycles >= max_cycles:
                 break
 
-            # 4. Chờ theo Exponential Backoff: 1s -> 2s -> 4s -> 8s -> max 30s
-            delay_sec = compute_exponential_backoff(
-                backoff_attempt,
-                base_sec=self.backoff_base_sec,
-                max_sec=self.backoff_max_sec,
+            # 4. Chờ theo Exponential Backoff có Random Jitter ±20%: 1s -> 2s -> 4s -> 8s -> 16s -> max 30s
+            delay_sec = compute_backoff_delay(
+                current_backoff,
+                max_delay=self.backoff_max_sec,
+                jitter_ratio=self.backoff_jitter_ratio,
             )
             self.backoff_history.append(delay_sec)
             backoff_attempt += 1
 
             logger.info(
-                "Sẽ tự động kết nối lại WebSocket sau %.1f giây (attempt=%d, close_code=%s).",
+                "Sẽ tự động kết nối lại WebSocket sau %.2f giây (base=%.2fs, attempt=%d, close_code=%s).",
                 delay_sec,
+                current_backoff,
                 backoff_attempt,
                 close_code,
+            )
+            current_backoff = (
+                min(self.backoff_max_sec, current_backoff * 2.0)
+                if current_backoff > 0.0
+                else 0.0
             )
             await self._sleep_fn(delay_sec)

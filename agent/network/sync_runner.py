@@ -230,6 +230,13 @@ async def _run_live_loop(
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
 

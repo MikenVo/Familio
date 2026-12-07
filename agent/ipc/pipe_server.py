@@ -1,0 +1,2022 @@
+"""
+Module Local IPC Server qua Windows Named Pipe (`\\\\.\\pipe\\FamilioAgent`) cho Familio Agent (Bước 5).
+
+Tuân thủ 100% Hợp đồng giao tiếp nội bộ v2 (`docs/api_contract_v2.md`):
+- Kênh truyền chính thức trên Windows: Named Pipe `\\\\.\\pipe\\FamilioAgent` (cho phép tùy chỉnh khi test).
+- Đóng khung bản tin: NDJSON (Newline-Delimited JSON, UTF-8, kết thúc bằng `\\n`, tối đa 64 KB/bản tin).
+- Bảo mật DACL chuẩn Windows (`build_pipe_security_attributes`):
+  + `SYSTEM` (`WinLocalSystemSid`) & `Administrators` (`WinBuiltinAdministratorsSid`): `GENERIC_ALL`.
+  + `Authenticated Users` (`WinAuthenticatedUserSid`): chỉ `GENERIC_READ | GENERIC_WRITE`
+    (Tray UI chạy quyền User thường kết nối được tới Agent quyền Admin/SYSTEM mà không gặp Error 5,
+    nhưng không có quyền chiếm quản trị pipe).
+  + Bật cứng cờ `PIPE_REJECT_REMOTE_CLIENTS` để chặn tuyệt đối kết nối từ máy khác qua mạng LAN.
+- I/O bất đồng bộ (`FILE_FLAG_OVERLAPPED` + `win32event`) để `stop()` / `Ctrl+C` thoát ngay < 1 giây,
+  hỗ trợ nhiều phiên kết nối và tự phục hồi khi Tray UI ngắt kết nối đột ngột hoặc khởi động lại.
+- Đấu dây thực tế (Dependency Injection) với `LocalStorage`, `ScreenTimeEnforcer`, `AppController`,
+  `LocalDnsProxy` và `SyncClient`. Tuyệt đối không lộ `access_token`, `refresh_token`, `policy_secret`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+import json
+import logging
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+import uuid
+
+import pywintypes
+import win32con
+import win32event
+import win32file
+import win32pipe
+import win32security
+import winerror
+
+from agent.config import DB_PATH
+from agent.enforcer.screentime import get_schedule_slot
+from agent.storage.db import TZ_UTC7, LocalStorage
+
+logger = logging.getLogger(__name__)
+
+# Tên ống dẫn mặc định theo Hợp đồng 2 (Mục 2.1)
+DEFAULT_PIPE_NAME: str = r"\\.\pipe\FamilioAgent"
+
+# Giới hạn kích thước tối đa mỗi bản tin NDJSON theo Hợp đồng 2 (Mục 2.2): 64 KB
+MAX_MESSAGE_BYTES: int = 64 * 1024
+PIPE_BUFFER_SIZE: int = MAX_MESSAGE_BYTES
+READ_CHUNK_SIZE: int = 4096
+
+# Cờ chặn tuyệt đối kết nối từ xa qua mạng LAN (Windows Vista+)
+PIPE_REJECT_REMOTE_CLIENTS: int = getattr(
+    win32pipe, "PIPE_REJECT_REMOTE_CLIENTS", 0x00000008
+)
+
+# Chế độ mở ống dẫn chuẩn (hai chiều + I/O bất đồng bộ Overlapped)
+DEFAULT_PIPE_OPEN_MODE: int = (
+    win32pipe.PIPE_ACCESS_DUPLEX | win32file.FILE_FLAG_OVERLAPPED
+)
+
+# Chế độ truyền gói tin chuẩn (byte-stream cho NDJSON + chặn máy từ xa qua LAN)
+DEFAULT_PIPE_MODE: int = (
+    win32pipe.PIPE_TYPE_BYTE
+    | win32pipe.PIPE_READMODE_BYTE
+    | win32pipe.PIPE_WAIT
+    | PIPE_REJECT_REMOTE_CLIENTS
+)
+
+# Danh sách 4 hành động duy nhất được phép từ Tray UI (Allowlist — Mục 3.1 Hợp đồng 2)
+ALLOWED_ACTIONS: frozenset[str] = frozenset({
+    "get_status",
+    "request_extra_time",
+    "force_sync",
+    "ping",
+})
+
+# Tập các hành động đặc quyền bị nghiêm cấm từ phía Tray UI -> trả mã lỗi FORBIDDEN
+FORBIDDEN_ACTIONS: frozenset[str] = frozenset({
+    "unlock",
+    "unlock_screen",
+    "unlock_workstation",
+    "lock",
+    "lock_screen",
+    "lock_workstation",
+    "stop_service",
+    "stop_agent",
+    "stop",
+    "shutdown",
+    "kill_agent",
+    "disable",
+    "disable_protection",
+    "unblock",
+    "unblock_app",
+    "unblock_domain",
+    "set_quota",
+    "add_time",
+    "change_policy",
+    "update_policy",
+    "reload_policy",
+    "wipe_local_data",
+    "bypass",
+    "audio_mute",
+    "audio_restore",
+})
+
+# Các loại sự kiện đẩy Agent -> Tray UI (Mục 4.2 Hợp đồng 2)
+VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
+    "quota_warning",
+    "lock_countdown",
+    "group_warning",
+    "app_blocked",
+    "extra_time_result",
+})
+
+# Các lệnh ủy quyền Agent -> Tray UI (Mục 4.3 Hợp đồng 2)
+VALID_IPC_COMMAND_ACTIONS: frozenset[str] = frozenset({
+    "audio_mute",
+    "audio_restore",
+})
+
+# Ràng buộc đầu vào & giới hạn tần suất (Mục 4.1 Hợp đồng 2)
+EXTRA_TIME_MIN_MINUTES: int = 5
+EXTRA_TIME_MAX_MINUTES: int = 120
+EXTRA_TIME_MAX_REASON_LEN: int = 200
+EXTRA_TIME_RATE_LIMIT_SEC: float = 60.0
+FORCE_SYNC_RATE_LIMIT_SEC: float = 10.0
+
+# Bảng mã lỗi chuẩn theo Mục 4.4 Hợp đồng 2
+ERR_INVALID_JSON: str = "INVALID_JSON"
+ERR_UNKNOWN_ACTION: str = "UNKNOWN_ACTION"
+ERR_FORBIDDEN: str = "FORBIDDEN"
+ERR_RATE_LIMITED: str = "RATE_LIMITED"
+ERR_SERVER_UNREACHABLE: str = "SERVER_UNREACHABLE"
+ERR_AUDIO_UNAVAILABLE: str = "AUDIO_UNAVAILABLE"
+ERR_INTERNAL_ERROR: str = "INTERNAL_ERROR"
+
+# Các mã lỗi Win32 thể hiện client đã đóng kết nối bình thường hoặc đột ngột
+_DISCONNECT_WINERRORS: frozenset[int] = frozenset({
+    winerror.ERROR_BROKEN_PIPE,
+    winerror.ERROR_NO_DATA,
+    winerror.ERROR_PIPE_NOT_CONNECTED,
+    winerror.ERROR_OPERATION_ABORTED,
+    winerror.ERROR_INVALID_HANDLE,
+})
+
+# Tên nhóm ứng dụng tiếng Việt thân thiện cho thông báo sự kiện
+_GROUP_LABELS_VI: dict[str, str] = {
+    "games": "Trò chơi",
+    "creative": "Sáng tạo",
+    "study": "Học tập",
+}
+
+
+def build_pipe_security_attributes() -> Any:
+    """
+    Khởi tạo `SECURITY_ATTRIBUTES` + `SECURITY_DESCRIPTOR` + `DACL` chuẩn Windows cho Named Pipe:
+    - `SYSTEM` (`WinLocalSystemSid`, S-1-5-18): `GENERIC_ALL`
+    - `Administrators` (`WinBuiltinAdministratorsSid`, S-1-5-32-544): `GENERIC_ALL`
+    - `Authenticated Users` (`WinAuthenticatedUserSid`, S-1-5-11): `GENERIC_READ | GENERIC_WRITE`
+
+    Giải quyết bài toán lệch cấp quyền (Session 0 SYSTEM/Admin <-> Session 1 User thường):
+    Tray UI chạy quyền User thường kết nối đọc/ghi được tới `\\\\.\\pipe\\FamilioAgent`
+    mà không gặp `Access Denied (Error 5)`, đồng thời không có quyền chiếm quyền quản trị
+    hoặc thay đổi ACL của ống dẫn.
+    """
+    sd = win32security.SECURITY_DESCRIPTOR()
+    dacl = win32security.ACL()
+
+    sid_system = win32security.CreateWellKnownSid(
+        win32security.WinLocalSystemSid, None
+    )
+    sid_admins = win32security.CreateWellKnownSid(
+        win32security.WinBuiltinAdministratorsSid, None
+    )
+    sid_auth_users = win32security.CreateWellKnownSid(
+        win32security.WinAuthenticatedUserSid, None
+    )
+
+    dacl.AddAccessAllowedAce(
+        win32security.ACL_REVISION,
+        win32con.GENERIC_ALL,
+        sid_system,
+    )
+    dacl.AddAccessAllowedAce(
+        win32security.ACL_REVISION,
+        win32con.GENERIC_ALL,
+        sid_admins,
+    )
+    dacl.AddAccessAllowedAce(
+        win32security.ACL_REVISION,
+        win32con.GENERIC_READ | win32con.GENERIC_WRITE,
+        sid_auth_users,
+    )
+
+    sd.SetSecurityDescriptorDacl(1, dacl, 0)
+
+    sa = win32security.SECURITY_ATTRIBUTES()
+    sa.SECURITY_DESCRIPTOR = sd
+    sa.bInheritHandle = False
+    return sa
+
+
+def _to_utc7_datetime(value: datetime | float | int | None = None) -> datetime:
+    """Chuyển đổi mốc thời gian về `datetime` có múi giờ UTC+7."""
+    if value is None:
+        return datetime.now(TZ_UTC7)
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(float(value), tz=TZ_UTC7)
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=TZ_UTC7)
+        return value.astimezone(TZ_UTC7)
+    return datetime.now(TZ_UTC7)
+
+
+def format_iso_utc7(value: datetime | float | int | None = None) -> str:
+    """Định dạng thời gian chuẩn ISO-8601 theo múi giờ UTC+7 (không kèm microsecond)."""
+    return _to_utc7_datetime(value).replace(microsecond=0).isoformat()
+
+
+def encode_ndjson(message: dict[str, Any]) -> bytes:
+    """Mã hóa dict sang một dòng NDJSON UTF-8 chuẩn Hợp đồng 2 (kết thúc bằng `\\n`)."""
+    raw = json.dumps(
+        message,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return (raw + "\n").encode("utf-8")
+
+
+def _build_ok_response(req_id: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Tạo khung bản tin `response` thành công chuẩn Mục 4.1 Hợp đồng 2."""
+    return {
+        "kind": "response",
+        "id": req_id,
+        "ok": True,
+        "payload": payload,
+    }
+
+
+def _build_error_response(
+    req_id: Any,
+    code: str,
+    message: str,
+) -> dict[str, Any]:
+    """Tạo khung bản tin `response` lỗi chuẩn Mục 4.4 Hợp đồng 2."""
+    return {
+        "kind": "response",
+        "id": req_id,
+        "ok": False,
+        "error": {
+            "code": str(code),
+            "message": str(message),
+        },
+    }
+
+
+def _is_strict_int(value: Any) -> bool:
+    """Kiểm tra kiểu int thuần (loại trừ bool)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _normalize_lock_reason(raw_reason: str) -> str:
+    """Chuẩn hóa lý do khóa theo quy ước Mục 4.1 Hợp đồng 2."""
+    clean = str(raw_reason or "").strip()
+    if clean == "schedule_restricted":
+        return "outside_schedule"
+    return clean
+
+
+def _compute_next_allowed_time(
+    *,
+    wall_dt: datetime,
+    lock_active: bool,
+    lock_reason: str,
+    lock_remaining_sec: float,
+    schedule_7x48: list[list[int]] | None,
+) -> str | None:
+    """
+    Tính mốc thời gian dự kiến được sử dụng lại (`next_allowed_time`, ISO-8601 UTC+7 hoặc `None`)
+    khi máy đang ở trạng thái khóa cưỡng chế.
+    """
+    if not lock_active:
+        return None
+
+    if lock_remaining_sec > 0.0:
+        return format_iso_utc7(wall_dt + timedelta(seconds=float(lock_remaining_sec)))
+
+    has_valid_schedule = (
+        isinstance(schedule_7x48, list)
+        and len(schedule_7x48) == 7
+        and all(isinstance(row, list) and len(row) == 48 for row in schedule_7x48)
+    )
+
+    if lock_reason == "quota_exceeded":
+        # Hết hạn mức ngày -> tìm ô 30 phút đầu tiên được phép từ 00:00 ngày hôm sau
+        start_dt = (wall_dt + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        if not has_valid_schedule:
+            return format_iso_utc7(start_dt)
+        for step in range(7 * 48):
+            candidate = start_dt + timedelta(minutes=30 * step)
+            wd, sl = get_schedule_slot(candidate)
+            if schedule_7x48[wd][sl] == 1:  # type: ignore[index]
+                return format_iso_utc7(candidate)
+        return None
+
+    if lock_reason in ("outside_schedule", "schedule_restricted") and has_valid_schedule:
+        # Khóa ngoài khung giờ -> tìm ô 30 phút kế tiếp được phép trong lịch tuần 7x48
+        base_minute = 30 if wall_dt.minute < 30 else 0
+        base_dt = wall_dt.replace(minute=base_minute, second=0, microsecond=0)
+        if wall_dt.minute >= 30:
+            base_dt += timedelta(hours=1)
+        for step in range(7 * 48):
+            candidate = base_dt + timedelta(minutes=30 * step)
+            wd, sl = get_schedule_slot(candidate)
+            if schedule_7x48[wd][sl] == 1:  # type: ignore[index]
+                return format_iso_utc7(candidate)
+        return None
+
+    return None
+
+
+# Thời gian chờ ghi tối đa mặc định trên Named Pipe (ms) để broadcast_event không bao giờ treo
+DEFAULT_WRITE_TIMEOUT_MS: int = 2000
+
+_kernel32 = ctypes.windll.kernel32
+_kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+_kernel32.CancelIoEx.restype = wintypes.BOOL
+
+
+@dataclass
+class _ClientSession:
+    """
+    Thông tin một phiên kết nối Named Pipe Full-Duplex của Tray UI.
+    Tách biệt hoàn toàn 2 cặp `OVERLAPPED` + `hEvent` (manual-reset) cho chiều Đọc và chiều Ghi:
+    - Luồng đọc (`_handle_client_session`) chỉ dùng `read_ov` / `read_event_handle` và KHÔNG giữ khóa.
+    - Hàm ghi (`_write_session_bytes`) chỉ dùng `write_ov` / `write_event_handle` dưới `write_lock`.
+    """
+
+    session_id: str
+    pipe_handle: Any
+    close_event_handle: Any
+    read_ov: Any
+    read_event_handle: Any
+    write_ov: Any
+    write_event_handle: Any
+    write_lock: threading.Lock = field(default_factory=threading.Lock)
+    closed: threading.Event = field(default_factory=threading.Event)
+    thread: threading.Thread | None = None
+
+
+@dataclass
+class _PendingCommand:
+    """Trạng thái chờ phản hồi cho một lệnh ủy quyền Agent -> Tray UI (`command`)."""
+
+    cmd_id: str
+    event: threading.Event = field(default_factory=threading.Event)
+    response: dict[str, Any] | None = None
+
+
+class IpcPipeServer:
+    """
+    Máy chủ Local IPC qua Windows Named Pipe (`\\\\.\\pipe\\FamilioAgent`) dùng `pywin32`.
+
+    - Hỗ trợ Dependency Injection đầy đủ với `LocalStorage`, `ScreenTimeEnforcer`,
+      `AppController`, `LocalDnsProxy`, `SyncClient` (hoặc `EnforcerCoordinator`).
+    - Dùng Overlapped I/O (`FILE_FLAG_OVERLAPPED` + `win32event`) để dừng sạch trong < 1s.
+    - Bảo mật DACL chuẩn Windows (`SYSTEM`/`Administrators`: `GENERIC_ALL`,
+      `Authenticated Users`: `GENERIC_READ | GENERIC_WRITE`) và cờ `PIPE_REJECT_REMOTE_CLIENTS`.
+    """
+
+    def __init__(
+        self,
+        *,
+        pipe_name: str = DEFAULT_PIPE_NAME,
+        storage: LocalStorage | None = None,
+        screentime: Any = None,
+        app_controller: Any = None,
+        dns_proxy: Any = None,
+        sync_client: Any = None,
+        coordinator: Any = None,
+        max_message_bytes: int = MAX_MESSAGE_BYTES,
+        extra_time_cooldown_sec: float = EXTRA_TIME_RATE_LIMIT_SEC,
+        force_sync_cooldown_sec: float = FORCE_SYNC_RATE_LIMIT_SEC,
+        monotonic_fn: Callable[[], float] | None = None,
+        wall_time_fn: Callable[[], datetime | float | int] | None = None,
+        security_attributes: Any | None = None,
+        auto_wire_enforcer_callbacks: bool = True,
+    ) -> None:
+        if not isinstance(pipe_name, str) or not pipe_name.strip():
+            raise ValueError("pipe_name không được để trống.")
+
+        self.pipe_name: str = pipe_name.strip()
+        self.coordinator: Any = coordinator
+        self.storage: LocalStorage | None = (
+            storage
+            if storage is not None
+            else getattr(coordinator, "storage", None)
+        )
+        self.screentime: Any = (
+            screentime
+            if screentime is not None
+            else getattr(coordinator, "screentime", None)
+        )
+        self.app_controller: Any = (
+            app_controller
+            if app_controller is not None
+            else getattr(coordinator, "app_controller", None)
+        )
+        self.dns_proxy: Any = dns_proxy
+        self.sync_client: Any = sync_client
+
+        self.max_message_bytes: int = max(256, int(max_message_bytes))
+        self.extra_time_cooldown_sec: float = max(0.0, float(extra_time_cooldown_sec))
+        self.force_sync_cooldown_sec: float = max(0.0, float(force_sync_cooldown_sec))
+
+        self.monotonic_fn: Callable[[], float] = monotonic_fn or time.monotonic
+        self.wall_time_fn: Callable[[], datetime | float | int] = (
+            wall_time_fn or (lambda: datetime.now(TZ_UTC7))
+        )
+
+        # Cấu hình bảo mật DACL & chế độ pipe bắt buộc chặn kết nối mạng LAN
+        self.security_attributes: Any = (
+            security_attributes
+            if security_attributes is not None
+            else build_pipe_security_attributes()
+        )
+        self.pipe_open_mode: int = DEFAULT_PIPE_OPEN_MODE
+        self.pipe_mode: int = DEFAULT_PIPE_MODE | PIPE_REJECT_REMOTE_CLIENTS
+
+        # Giới hạn tần suất (Rate Limiting) cho request_extra_time (60s) và force_sync (10s)
+        self._rate_lock = threading.Lock()
+        self._last_extra_time_mono: float | None = None
+        self._last_force_sync_mono: float | None = None
+
+        # Quản lý vòng đời máy chủ, danh sách phiên client và các lệnh đang chờ phản hồi
+        self._state_lock = threading.RLock()
+        self._running: bool = False
+        self._stop_threading_event = threading.Event()
+        self._stop_event_handle: Any = None
+        self._accept_thread: threading.Thread | None = None
+        self._sessions: dict[str, _ClientSession] = {}
+        self._pending_commands: dict[str, _PendingCommand] = {}
+
+        if auto_wire_enforcer_callbacks:
+            self.attach_enforcer_callbacks()
+
+    # -------------------------------------------------------------------------
+    # Thuộc tính trạng thái & Gắn callback đẩy sự kiện từ Enforcers
+    # -------------------------------------------------------------------------
+
+    @property
+    def is_running(self) -> bool:
+        """Trả về True nếu máy chủ Named Pipe đang lắng nghe."""
+        with self._state_lock:
+            return self._running
+
+    @property
+    def active_client_count(self) -> int:
+        """Số lượng máy khách Tray UI đang kết nối hiện tại."""
+        with self._state_lock:
+            return len(self._sessions)
+
+    def attach_enforcer_callbacks(self) -> None:
+        """
+        Gắn nối tiếp (chain) các callback của `ScreenTimeEnforcer` và `AppController`
+        để tự động đẩy sự kiện `quota_warning`, `group_warning`, `app_blocked` sang Tray UI
+        mà không làm mất các callback đã đăng ký trước đó.
+        """
+        if self.screentime is not None and not getattr(
+            self.screentime, "_ipc_callbacks_attached", False
+        ):
+            orig_on_warning = getattr(self.screentime, "on_warning", None)
+
+            def _chained_on_warning(threshold_sec: int, remaining_sec: int) -> None:
+                if callable(orig_on_warning):
+                    orig_on_warning(threshold_sec, remaining_sec)
+                remaining_min = max(1, int(round(threshold_sec / 60.0)))
+                self.push_quota_warning(remaining_min=remaining_min)
+
+            self.screentime.on_warning = _chained_on_warning
+            setattr(self.screentime, "_ipc_callbacks_attached", True)
+
+        if self.app_controller is not None and not getattr(
+            self.app_controller, "_ipc_callbacks_attached", False
+        ):
+            orig_on_group_warning = getattr(
+                self.app_controller, "on_group_warning", None
+            )
+            orig_on_block = getattr(self.app_controller, "on_block", None)
+
+            def _chained_on_group_warning(
+                group_name: str,
+                grace_sec: int,
+                used_sec: int,
+                limit_sec: int,
+            ) -> None:
+                if callable(orig_on_group_warning):
+                    orig_on_group_warning(group_name, grace_sec, used_sec, limit_sec)
+                self.push_group_warning(group=group_name, grace_sec=int(grace_sec))
+
+            def _chained_on_block(block_ev: dict[str, Any]) -> None:
+                if callable(orig_on_block):
+                    orig_on_block(block_ev)
+                app_name = str(
+                    block_ev.get("app_name")
+                    or block_ev.get("process_name")
+                    or "unknown.exe"
+                )
+                reason = str(block_ev.get("reason") or "blacklist")
+                group_name = block_ev.get("group")
+                self.push_app_blocked(
+                    app_name=app_name,
+                    reason=reason,
+                    group=str(group_name) if group_name else None,
+                )
+
+            self.app_controller.on_group_warning = _chained_on_group_warning
+            self.app_controller.on_block = _chained_on_block
+            setattr(self.app_controller, "_ipc_callbacks_attached", True)
+
+    # -------------------------------------------------------------------------
+    # Vòng đời Named Pipe Server (`start` / `stop` không treo)
+    # -------------------------------------------------------------------------
+
+    def _create_pipe_instance(self) -> Any:
+        """Tạo một thực thể Windows Named Pipe mới có DACL bảo mật và `PIPE_REJECT_REMOTE_CLIENTS`."""
+        return win32pipe.CreateNamedPipe(
+            self.pipe_name,
+            self.pipe_open_mode,
+            self.pipe_mode,
+            win32pipe.PIPE_UNLIMITED_INSTANCES,
+            PIPE_BUFFER_SIZE,
+            PIPE_BUFFER_SIZE,
+            0,
+            self.security_attributes,
+        )
+
+    def start(self) -> None:
+        """
+        Khởi động máy chủ Named Pipe trên luồng nền.
+        Thực thể ống dẫn đầu tiên được tạo đồng bộ ngay trong `start()` để đảm bảo
+        ngay khi `start()` trả về, máy khách có thể kết nối tức thì mà không bị race condition.
+        """
+        with self._state_lock:
+            if self._running:
+                return
+
+            self._stop_threading_event.clear()
+            self._stop_event_handle = win32event.CreateEvent(None, True, False, None)
+            try:
+                initial_handle = self._create_pipe_instance()
+            except Exception:
+                self._safe_close_handle(self._stop_event_handle)
+                self._stop_event_handle = None
+                raise
+
+            self._running = True
+            self._accept_thread = threading.Thread(
+                target=self._accept_loop,
+                args=(initial_handle,),
+                name=f"FamilioIpcAccept-{self.pipe_name.rsplit('\\', 1)[-1]}",
+                daemon=True,
+            )
+            self._accept_thread.start()
+            logger.info(
+                "Đã khởi động IpcPipeServer tại %s (PIPE_REJECT_REMOTE_CLIENTS=True, max_msg=%dB).",
+                self.pipe_name,
+                self.max_message_bytes,
+            )
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """
+        Dừng gọn máy chủ Named Pipe và đóng toàn bộ phiên kết nối đang hoạt động.
+        Sử dụng `win32event.SetEvent` để đánh thức tức thì `ConnectNamedPipe` và `ReadFile`,
+        đảm bảo thoát sạch trong < 1 giây mà không treo vô hạn.
+        """
+        with self._state_lock:
+            if not self._running and self._accept_thread is None:
+                return
+            self._running = False
+            self._stop_threading_event.set()
+            stop_handle = self._stop_event_handle
+            accept_thread = self._accept_thread
+            sessions_snapshot = list(self._sessions.values())
+            pending_snapshot = list(self._pending_commands.values())
+
+        # Đánh thức toàn bộ pending WaitForMultipleObjects (accept + mọi client đang đọc/ghi)
+        if stop_handle is not None:
+            try:
+                win32event.SetEvent(stop_handle)
+            except pywintypes.error:
+                pass
+
+        for sess in sessions_snapshot:
+            sess.closed.set()
+            try:
+                win32event.SetEvent(sess.close_event_handle)
+            except pywintypes.error:
+                pass
+
+        for pending in pending_snapshot:
+            pending.event.set()
+
+        deadline = time.monotonic() + max(0.2, float(timeout))
+
+        if accept_thread is not None and accept_thread is not threading.current_thread():
+            remaining = max(0.05, deadline - time.monotonic())
+            accept_thread.join(timeout=remaining)
+
+        for sess in sessions_snapshot:
+            t = sess.thread
+            if t is not None and t is not threading.current_thread():
+                remaining = max(0.05, deadline - time.monotonic())
+                t.join(timeout=remaining)
+
+        with self._state_lock:
+            self._accept_thread = None
+            self._sessions.clear()
+            self._pending_commands.clear()
+            if self._stop_event_handle is not None:
+                self._safe_close_handle(self._stop_event_handle)
+                self._stop_event_handle = None
+
+        logger.info("Đã dừng gọn IpcPipeServer (%s).", self.pipe_name)
+
+    def __enter__(self) -> IpcPipeServer:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.stop()
+
+    @staticmethod
+    def _safe_close_handle(handle: Any) -> None:
+        if handle is None:
+            return
+        try:
+            win32file.CloseHandle(handle)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cancel_and_drain_overlapped(
+        pipe_handle: Any,
+        ov: Any,
+        *,
+        cancel_all_threads: bool = False,
+    ) -> None:
+        """Hủy I/O bất đồng bộ đang chờ và chờ kernel hoàn tất an toàn trước khi giải phóng OVERLAPPED."""
+        try:
+            if cancel_all_threads:
+                _kernel32.CancelIoEx(int(pipe_handle), None)
+            else:
+                win32file.CancelIo(pipe_handle)
+        except Exception:
+            try:
+                _kernel32.CancelIoEx(int(pipe_handle), None)
+            except Exception:
+                pass
+        try:
+            win32file.GetOverlappedResult(pipe_handle, ov, True)
+        except Exception:
+            pass
+
+    def _accept_loop(self, initial_pipe_handle: Any) -> None:
+        """
+        Vòng lặp chấp nhận kết nối máy khách bằng `ConnectNamedPipe` bất đồng bộ (Overlapped).
+        Mỗi khi một client kết nối xong, đẩy sang luồng phiên riêng và tạo ngay thực thể pipe mới.
+        """
+        pipe_handle: Any = initial_pipe_handle
+        stop_handle = self._stop_event_handle
+
+        while not self._stop_threading_event.is_set():
+            if pipe_handle is None:
+                try:
+                    pipe_handle = self._create_pipe_instance()
+                except pywintypes.error as exc:
+                    if self._stop_threading_event.is_set():
+                        break
+                    logger.warning(
+                        "Lỗi CreateNamedPipe(%s): winerror=%s (%s). Thử lại sau 100ms.",
+                        self.pipe_name,
+                        exc.winerror,
+                        exc.strerror,
+                    )
+                    self._stop_threading_event.wait(0.1)
+                    continue
+
+            connect_ov = pywintypes.OVERLAPPED()
+            connect_ov.hEvent = win32event.CreateEvent(None, True, False, None)
+            connected = False
+
+            try:
+                try:
+                    rc = win32pipe.ConnectNamedPipe(pipe_handle, connect_ov)
+                except pywintypes.error as exc:
+                    rc = exc.winerror
+
+                if rc == 0 or rc == winerror.ERROR_PIPE_CONNECTED:
+                    connected = True
+                elif rc == winerror.ERROR_IO_PENDING:
+                    wait_rc = win32event.WaitForMultipleObjects(
+                        [stop_handle, connect_ov.hEvent],
+                        False,
+                        win32event.INFINITE,
+                    )
+                    if wait_rc == win32event.WAIT_OBJECT_0:
+                        # Nhận tín hiệu stop() -> hủy ConnectNamedPipe và thoát ngay
+                        self._cancel_and_drain_overlapped(pipe_handle, connect_ov)
+                        self._safe_close_handle(pipe_handle)
+                        pipe_handle = None
+                        break
+                    if wait_rc == win32event.WAIT_OBJECT_0 + 1:
+                        try:
+                            win32file.GetOverlappedResult(pipe_handle, connect_ov, True)
+                            connected = True
+                        except pywintypes.error as exc:
+                            if exc.winerror not in _DISCONNECT_WINERRORS:
+                                logger.debug(
+                                    "ConnectNamedPipe GetOverlappedResult lỗi: %s", exc
+                                )
+                elif rc in _DISCONNECT_WINERRORS:
+                    connected = False
+                else:
+                    logger.warning(
+                        "ConnectNamedPipe trả mã lỗi bất thường: %s", rc
+                    )
+            finally:
+                self._safe_close_handle(connect_ov.hEvent)
+
+            if self._stop_threading_event.is_set():
+                if pipe_handle is not None:
+                    self._safe_close_handle(pipe_handle)
+                    pipe_handle = None
+                break
+
+            if connected:
+                client_handle = pipe_handle
+                pipe_handle = None
+                self._spawn_client_session(client_handle)
+            else:
+                self._safe_close_handle(pipe_handle)
+                pipe_handle = None
+
+        if pipe_handle is not None:
+            self._safe_close_handle(pipe_handle)
+
+    def _spawn_client_session(self, pipe_handle: Any) -> None:
+        """
+        Đăng ký phiên kết nối mới với 2 cặp OVERLAPPED + hEvent (manual-reset) tách biệt
+        hoàn toàn cho chiều Đọc và chiều Ghi theo chuẩn Full-Duplex Overlapped I/O của Windows.
+        """
+        session_id = f"cli-{uuid.uuid4().hex[:8]}"
+        close_ev = win32event.CreateEvent(None, True, False, None)
+        read_ev = win32event.CreateEvent(None, True, False, None)
+        write_ev = win32event.CreateEvent(None, True, False, None)
+        read_ov = pywintypes.OVERLAPPED()
+        read_ov.hEvent = read_ev
+        write_ov = pywintypes.OVERLAPPED()
+        write_ov.hEvent = write_ev
+
+        session = _ClientSession(
+            session_id=session_id,
+            pipe_handle=pipe_handle,
+            close_event_handle=close_ev,
+            read_ov=read_ov,
+            read_event_handle=read_ev,
+            write_ov=write_ov,
+            write_event_handle=write_ev,
+        )
+        worker = threading.Thread(
+            target=self._handle_client_session,
+            args=(session,),
+            name=f"FamilioIpcClient-{session_id}",
+            daemon=True,
+        )
+        session.thread = worker
+
+        with self._state_lock:
+            if not self._running:
+                self._safe_close_handle(read_ev)
+                self._safe_close_handle(write_ev)
+                self._safe_close_handle(close_ev)
+                self._safe_close_handle(pipe_handle)
+                return
+            self._sessions[session_id] = session
+
+        worker.start()
+
+    def _write_session_bytes(
+        self,
+        session: _ClientSession,
+        data: bytes,
+        *,
+        timeout_ms: int = DEFAULT_WRITE_TIMEOUT_MS,
+    ) -> bool:
+        """
+        Ghi nguyên tử một gói tin NDJSON sang phiên client theo chuẩn Full-Duplex Overlapped I/O:
+        - Chỉ giữ `session.write_lock` (không bao giờ xung đột với luồng đọc `ReadFile`).
+        - Sử dụng riêng `session.write_ov` + `session.write_event_handle` (manual-reset).
+        - Có timeout rõ ràng (`timeout_ms`, mặc định 2000ms) và hủy I/O an toàn nếu quá hạn/dừng server.
+        - TUYỆT ĐỐI KHÔNG gọi `FlushFileBuffers` (trên Windows Named Pipe, `FlushFileBuffers`
+          block đồng bộ chờ client đọc hết buffer nên gây deadlock khi server chủ động đẩy `event`).
+        """
+        if session.closed.is_set() or self._stop_threading_event.is_set():
+            return False
+
+        stop_handle = self._stop_event_handle
+        effective_timeout = max(100, int(timeout_ms))
+
+        with session.write_lock:
+            if session.closed.is_set() or self._stop_threading_event.is_set():
+                return False
+
+            write_ov = session.write_ov
+            write_ev = session.write_event_handle
+            view = memoryview(data)
+            total_written = 0
+            total_len = len(data)
+
+            while total_written < total_len:
+                win32event.ResetEvent(write_ev)
+                try:
+                    hr, written = win32file.WriteFile(
+                        session.pipe_handle,
+                        bytes(view[total_written:]),
+                        write_ov,
+                    )
+                except pywintypes.error as exc:
+                    if exc.winerror == winerror.ERROR_IO_PENDING:
+                        hr = winerror.ERROR_IO_PENDING
+                        written = 0
+                    else:
+                        return False
+
+                if hr == winerror.ERROR_IO_PENDING:
+                    wait_handles = [write_ev, session.close_event_handle]
+                    if stop_handle is not None:
+                        wait_handles.append(stop_handle)
+                    wait_rc = win32event.WaitForMultipleObjects(
+                        wait_handles,
+                        False,
+                        effective_timeout,
+                    )
+                    if wait_rc != win32event.WAIT_OBJECT_0:
+                        self._cancel_and_drain_overlapped(
+                            session.pipe_handle, write_ov
+                        )
+                        if wait_rc == win32event.WAIT_TIMEOUT:
+                            # Client bị treo/không đọc buffer quá timeout -> đóng phiên an toàn
+                            session.closed.set()
+                            try:
+                                win32event.SetEvent(session.close_event_handle)
+                            except Exception:
+                                pass
+                        return False
+                    try:
+                        written = win32file.GetOverlappedResult(
+                            session.pipe_handle, write_ov, True
+                        )
+                    except pywintypes.error:
+                        return False
+                elif written <= 0:
+                    try:
+                        written = win32file.GetOverlappedResult(
+                            session.pipe_handle, write_ov, False
+                        )
+                    except pywintypes.error:
+                        return False
+
+                if written <= 0:
+                    return False
+                total_written += int(written)
+
+            return True
+
+    def _send_json(self, session: _ClientSession, message: dict[str, Any]) -> bool:
+        """Mã hóa NDJSON và gửi sang phiên client."""
+        try:
+            encoded = encode_ndjson(message)
+        except Exception:
+            logger.exception("Lỗi mã hóa JSON phản hồi IPC.")
+            return False
+        return self._write_session_bytes(session, encoded)
+
+    def _handle_client_session(self, session: _ClientSession) -> None:
+        """
+        Vòng lặp đọc NDJSON độc lập cho một phiên client (KHÔNG giữ bất kỳ Lock nào khi chờ đọc):
+        - Sử dụng riêng `session.read_ov` + `session.read_event_handle` (manual-reset).
+        - Hỗ trợ client ngắt kết nối đột ngột (không ném lỗi ra ngoài, không treo server).
+        - Bảo vệ tràn bộ nhớ: bất kỳ dòng hoặc bộ đệm chưa có `\\n` nào vượt quá `max_message_bytes`
+          (64 KB) sẽ nhận ngay phản hồi lỗi `INVALID_JSON` và đóng phiên đó gọn gàng.
+        """
+        stop_handle = self._stop_event_handle
+        read_ov = session.read_ov
+        read_ev = session.read_event_handle
+        read_buf = win32file.AllocateReadBuffer(READ_CHUNK_SIZE)
+        recv_buf = bytearray()
+
+        try:
+            while not self._stop_threading_event.is_set() and not session.closed.is_set():
+                win32event.ResetEvent(read_ev)
+                try:
+                    hr, _data = win32file.ReadFile(
+                        session.pipe_handle, read_buf, read_ov
+                    )
+                except pywintypes.error as exc:
+                    if exc.winerror == winerror.ERROR_IO_PENDING:
+                        hr = winerror.ERROR_IO_PENDING
+                    elif exc.winerror in _DISCONNECT_WINERRORS:
+                        break
+                    else:
+                        logger.debug(
+                            "ReadFile phiên %s kết thúc với lỗi Win32 %s.",
+                            session.session_id,
+                            exc.winerror,
+                        )
+                        break
+
+                if hr == winerror.ERROR_IO_PENDING:
+                    wait_handles = [read_ev, session.close_event_handle]
+                    if stop_handle is not None:
+                        wait_handles.append(stop_handle)
+                    wait_rc = win32event.WaitForMultipleObjects(
+                        wait_handles,
+                        False,
+                        win32event.INFINITE,
+                    )
+                    if wait_rc != win32event.WAIT_OBJECT_0:
+                        self._cancel_and_drain_overlapped(
+                            session.pipe_handle, read_ov
+                        )
+                        break
+                    try:
+                        nbytes = win32file.GetOverlappedResult(
+                            session.pipe_handle, read_ov, True
+                        )
+                    except pywintypes.error as exc:
+                        if exc.winerror not in _DISCONNECT_WINERRORS:
+                            logger.debug(
+                                "GetOverlappedResult phiên %s lỗi Win32 %s.",
+                                session.session_id,
+                                exc.winerror,
+                            )
+                        break
+                    chunk = bytes(read_buf[:nbytes])
+                else:
+                    try:
+                        nbytes = win32file.GetOverlappedResult(
+                            session.pipe_handle, read_ov, False
+                        )
+                    except pywintypes.error as exc:
+                        if exc.winerror not in _DISCONNECT_WINERRORS:
+                            logger.debug(
+                                "GetOverlappedResult đồng bộ phiên %s lỗi Win32 %s.",
+                                session.session_id,
+                                exc.winerror,
+                            )
+                        break
+                    chunk = bytes(read_buf[:nbytes])
+
+                if not chunk:
+                    break
+
+                recv_buf.extend(chunk)
+                should_close_session = False
+
+                while True:
+                    nl_pos = recv_buf.find(b"\n")
+                    if nl_pos == -1:
+                        break
+
+                    # Độ dài thực tế của dòng NDJSON (bao gồm cả ký tự `\n`)
+                    line_total_bytes = nl_pos + 1
+                    raw_line = bytes(recv_buf[:nl_pos])
+                    del recv_buf[:line_total_bytes]
+
+                    if line_total_bytes > self.max_message_bytes:
+                        err_resp = _build_error_response(
+                            None,
+                            ERR_INVALID_JSON,
+                            f"Bản tin vượt quá giới hạn tối đa {self.max_message_bytes} byte (64 KB).",
+                        )
+                        self._send_json(session, err_resp)
+                        should_close_session = True
+                        break
+
+                    if raw_line.endswith(b"\r"):
+                        raw_line = raw_line[:-1]
+                    if not raw_line.strip():
+                        continue
+
+                    response_obj = self._process_raw_line(raw_line)
+                    if response_obj is not None:
+                        if not self._send_json(session, response_obj):
+                            should_close_session = True
+                            break
+
+                if should_close_session:
+                    break
+
+                # Chống tấn công tràn bộ nhớ khi client bơm > 64 KB mà không gửi '\n'
+                if len(recv_buf) > self.max_message_bytes:
+                    err_resp = _build_error_response(
+                        None,
+                        ERR_INVALID_JSON,
+                        f"Bản tin vượt quá giới hạn tối đa {self.max_message_bytes} byte (64 KB).",
+                    )
+                    self._send_json(session, err_resp)
+                    recv_buf.clear()
+                    break
+        finally:
+            session.closed.set()
+            try:
+                win32event.SetEvent(session.close_event_handle)
+            except Exception:
+                pass
+            with self._state_lock:
+                self._sessions.pop(session.session_id, None)
+            # Chờ mọi thao tác ghi đang dở (nếu có) thoát xong rồi mới đóng handle an toàn
+            with session.write_lock:
+                try:
+                    _kernel32.CancelIoEx(int(session.pipe_handle), None)
+                except Exception:
+                    pass
+                try:
+                    win32pipe.DisconnectNamedPipe(session.pipe_handle)
+                except Exception:
+                    pass
+                self._safe_close_handle(session.pipe_handle)
+                self._safe_close_handle(session.write_event_handle)
+            self._safe_close_handle(session.read_event_handle)
+            self._safe_close_handle(session.close_event_handle)
+
+    # -------------------------------------------------------------------------
+    # Phân tích & Điều phối bản tin NDJSON theo Hợp đồng 2
+    # -------------------------------------------------------------------------
+
+    def _process_raw_line(self, raw_line: bytes) -> dict[str, Any] | None:
+        """Giải mã UTF-8 + JSON một dòng NDJSON và điều phối xử lý."""
+        if len(raw_line) > self.max_message_bytes:
+            return _build_error_response(
+                None,
+                ERR_INVALID_JSON,
+                f"Bản tin vượt quá giới hạn tối đa {self.max_message_bytes} byte (64 KB).",
+            )
+
+        try:
+            text = raw_line.decode("utf-8")
+        except UnicodeDecodeError:
+            return _build_error_response(
+                None,
+                ERR_INVALID_JSON,
+                "Bản tin không đúng mã hóa UTF-8.",
+            )
+
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return _build_error_response(
+                None,
+                ERR_INVALID_JSON,
+                "Bản tin sai cú pháp JSON.",
+            )
+
+        return self.handle_message_dict(parsed)
+
+    def handle_message_dict(self, message: Any) -> dict[str, Any] | None:
+        """
+        Xử lý một bản tin JSON đã giải mã từ Tray UI theo Hợp đồng 2:
+        - `kind == "response"`: phản hồi của Tray UI cho lệnh `command` từ Agent (`audio_mute`, `audio_restore`).
+        - `kind == "request"`: kiểm tra Allowlist 4 hành động (`get_status`, `request_extra_time`,
+          `force_sync`, `ping`); từ chối mọi lệnh đặc quyền bằng `FORBIDDEN` và lệnh lạ bằng `UNKNOWN_ACTION`.
+        - `kind` giả mạo (`command`, `event`): từ chối bằng `FORBIDDEN`.
+        """
+        if not isinstance(message, dict):
+            return _build_error_response(
+                None,
+                ERR_INVALID_JSON,
+                "Bản tin phải là một đối tượng JSON (JSON object).",
+            )
+
+        req_id = message.get("id")
+        kind = message.get("kind")
+
+        if not isinstance(kind, str) or not kind.strip():
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Thiếu trường bắt buộc 'kind'.",
+            )
+
+        kind_clean = kind.strip()
+
+        # Tray UI phản hồi lại lệnh ủy quyền (audio_mute / audio_restore) từ Agent
+        if kind_clean == "response":
+            self._resolve_command_response(message)
+            return None
+
+        # Chống Tray UI giả mạo bản tin chiều Agent -> Tray UI
+        if kind_clean in ("command", "event"):
+            return _build_error_response(
+                req_id,
+                ERR_FORBIDDEN,
+                f"Tray UI không được phép gửi bản tin loại '{kind_clean}'.",
+            )
+
+        if kind_clean != "request":
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                f"Giá trị 'kind' không hợp lệ: {kind_clean!r}.",
+            )
+
+        if not isinstance(req_id, str) or not req_id.strip():
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Thiếu trường bắt buộc 'id' dạng chuỗi không rỗng.",
+            )
+
+        action = message.get("action")
+        if not isinstance(action, str) or not action.strip():
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Thiếu trường bắt buộc 'action'.",
+            )
+
+        action_clean = action.strip()
+        payload = message.get("payload", {})
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Trường 'payload' phải là một đối tượng JSON.",
+            )
+
+        if action_clean not in ALLOWED_ACTIONS:
+            if action_clean.lower() in FORBIDDEN_ACTIONS:
+                return _build_error_response(
+                    req_id,
+                    ERR_FORBIDDEN,
+                    f"Hành động '{action_clean}' không được phép thực hiện từ phía Tray UI.",
+                )
+            return _build_error_response(
+                req_id,
+                ERR_UNKNOWN_ACTION,
+                f"Hành động '{action_clean}' không tồn tại trong Hợp đồng giao tiếp v2.",
+            )
+
+        try:
+            if action_clean == "ping":
+                return self._handle_ping(req_id)
+            if action_clean == "get_status":
+                return self._handle_get_status(req_id)
+            if action_clean == "request_extra_time":
+                return self._handle_request_extra_time(req_id, payload)
+            if action_clean == "force_sync":
+                return self._handle_force_sync(req_id)
+        except Exception as exc:
+            logger.exception("Lỗi nội bộ khi xử lý hành động IPC '%s': %s", action_clean, exc)
+            return _build_error_response(
+                req_id,
+                ERR_INTERNAL_ERROR,
+                "Lỗi nội bộ không mong muốn khi xử lý yêu cầu.",
+            )
+
+        return _build_error_response(
+            req_id,
+            ERR_UNKNOWN_ACTION,
+            f"Hành động '{action_clean}' không được hỗ trợ.",
+        )
+
+    # -------------------------------------------------------------------------
+    # Xử lý chi tiết 4 hành động chuẩn Hợp đồng 2 (đấu dây thực tế)
+    # -------------------------------------------------------------------------
+
+    def _handle_ping(self, req_id: str) -> dict[str, Any]:
+        """Xử lý `ping` (Mục 4.1.D Hợp đồng 2)."""
+        return _build_ok_response(req_id, {"status": "alive"})
+
+    def _resolve_live_status_payload(self) -> dict[str, Any]:
+        """
+        Thu thập trạng thái tổng hợp thực tế từ `ScreenTimeEnforcer`, `AppController`,
+        `LocalDnsProxy` và `LocalStorage` theo đúng 14 trường của Mục 4.1.A Hợp đồng 2.
+        Tuyệt đối không bao gồm bất kỳ trường bí mật nào.
+        """
+        wall_dt = _to_utc7_datetime(self.wall_time_fn())
+        sync_state: dict[str, Any] = (
+            self.storage.get_sync_state() if self.storage is not None else {}
+        )
+        cached_policy_rec: dict[str, Any] | None = (
+            self.storage.get_policy() if self.storage is not None else None
+        )
+        cached_policy: dict[str, Any] = (
+            dict(cached_policy_rec["policy"])
+            if cached_policy_rec and isinstance(cached_policy_rec.get("policy"), dict)
+            else {}
+        )
+
+        # 1. Dữ liệu từ ScreenTimeEnforcer (hoặc fallback từ LocalStorage)
+        if self.screentime is not None:
+            quota_date = str(
+                getattr(self.screentime, "quota_date", None)
+                or sync_state.get("quota_date")
+                or wall_dt.strftime("%Y-%m-%d")
+            )
+            daily_quota_sec = int(self.screentime.daily_quota_sec)
+            raw_used = getattr(
+                self.screentime,
+                "_quota_used_float",
+                float(getattr(self.screentime, "quota_used_sec", 0)),
+            )
+            quota_used_sec = round(max(0.0, float(raw_used)), 2)
+            quota_remaining_sec = round(max(0.0, float(daily_quota_sec) - quota_used_sec), 2)
+            fail_open_active = bool(getattr(self.screentime, "fail_open_active", False))
+            lock_active = bool(getattr(self.screentime, "lock_active", False))
+            lock_remaining_sec = round(
+                max(0.0, float(getattr(self.screentime, "lock_remaining_sec", 0.0))), 2
+            )
+            lock_reason = _normalize_lock_reason(
+                str(getattr(self.screentime, "lock_reason", ""))
+            )
+            schedule_7x48 = getattr(self.screentime, "schedule_7x48", None)
+
+            # Đọc trạng thái Idle & khóa màn hình thực tế từ Enforcer / Coordinator
+            is_idle = False
+            is_locked_screen = False
+            try:
+                idle_fn = getattr(self.screentime, "idle_sec_fn", None)
+                if callable(idle_fn):
+                    idle_limit = float(getattr(self.screentime, "idle_timeout_sec", 300))
+                    is_idle = float(idle_fn()) >= idle_limit
+            except Exception:
+                is_idle = bool(getattr(self.coordinator, "_last_is_idle", False))
+
+            try:
+                locked_fn = getattr(self.screentime, "is_locked_fn", None)
+                if callable(locked_fn):
+                    is_locked_screen = bool(locked_fn())
+            except Exception:
+                is_locked_screen = bool(
+                    getattr(self.coordinator, "_last_is_locked_screen", False)
+                )
+
+            is_counting = bool(
+                not lock_active and not is_locked_screen and not is_idle
+            )
+        else:
+            quota_date = str(
+                sync_state.get("quota_date") or wall_dt.strftime("%Y-%m-%d")
+            )
+            raw_quota_min = cached_policy.get("daily_quota_min", 120)
+            if isinstance(raw_quota_min, dict):
+                day_key = "weekend" if wall_dt.weekday() >= 5 else "weekday"
+                base_min = float(raw_quota_min.get(day_key, 120))
+            else:
+                base_min = float(raw_quota_min)
+            bonus_sec = max(0, int(sync_state.get("bonus_quota_sec") or 0))
+            daily_quota_sec = max(0, int(round(base_min * 60.0))) + bonus_sec
+            quota_used_sec = round(max(0.0, float(sync_state.get("quota_used_sec") or 0)), 2)
+            quota_remaining_sec = round(max(0.0, float(daily_quota_sec) - quota_used_sec), 2)
+            fail_open_active = bool(sync_state.get("fail_open_active", False))
+            lock_active = bool(sync_state.get("lock_active", False))
+            lock_remaining_sec = round(
+                max(0.0, float(sync_state.get("lock_remaining_sec") or 0.0)), 2
+            )
+            lock_reason = _normalize_lock_reason(str(sync_state.get("lock_reason") or ""))
+            schedule_7x48 = cached_policy.get("schedule_7x48") or cached_policy.get(
+                "weekly_schedule"
+            )
+            is_idle = False
+            is_locked_screen = lock_active
+            is_counting = not lock_active
+
+        # Phản ánh đồng bộ trạng thái Fail-Open từ DnsProxy / AppController / SyncState
+        if not fail_open_active:
+            if self.dns_proxy is not None and bool(
+                getattr(self.dns_proxy, "fail_open_active", False)
+            ):
+                fail_open_active = True
+            elif self.app_controller is not None and bool(
+                getattr(self.app_controller, "fail_open_active", False)
+            ):
+                fail_open_active = True
+            elif bool(sync_state.get("fail_open_active", False)):
+                fail_open_active = True
+
+        # 2. Dữ liệu nhóm ứng dụng & tiến trình giám sát từ AppController (hoặc LocalStorage)
+        group_usage: dict[str, dict[str, Any]] = {}
+        active_monitored_apps: list[str] = []
+
+        if self.app_controller is not None:
+            for g_name, g_cfg in self.app_controller.group_budgets.items():
+                raw_g_used = getattr(self.app_controller, "_group_used_float", {}).get(
+                    g_name,
+                    float(self.app_controller.get_group_used_sec(g_name)),
+                )
+                used_s = round(max(0.0, float(raw_g_used)), 2)
+                limit_s = int(g_cfg.limit_sec)
+                rem_s = round(max(0.0, float(limit_s) - used_s), 2)
+                exhausted = g_name in getattr(
+                    self.app_controller, "_group_exhausted_today", set()
+                )
+                group_usage[str(g_name)] = {
+                    "used_sec": used_s,
+                    "limit_sec": limit_s,
+                    "remaining_sec": rem_s,
+                    "exceeded": bool(used_s >= limit_s or exhausted),
+                    "kill_on_lock": bool(g_cfg.kill_on_lock),
+                }
+
+            seen_apps: set[str] = set()
+            for app_info in getattr(
+                self.app_controller, "_last_monitored_apps_summary", []
+            ):
+                app_name = str(
+                    app_info.get("app_name") or app_info.get("process_name") or ""
+                ).strip()
+                if app_name and app_name not in seen_apps:
+                    seen_apps.add(app_name)
+                    active_monitored_apps.append(app_name)
+        else:
+            saved_groups = sync_state.get("group_used_sec")
+            if isinstance(saved_groups, dict):
+                for g_name, g_used in saved_groups.items():
+                    used_s = round(max(0.0, float(g_used)), 2)
+                    group_usage[str(g_name)] = {
+                        "used_sec": used_s,
+                        "limit_sec": 0,
+                        "remaining_sec": 0.0,
+                        "exceeded": False,
+                        "kill_on_lock": str(g_name).lower() in ("games", "game", "gaming"),
+                    }
+
+        next_allowed_time = _compute_next_allowed_time(
+            wall_dt=wall_dt,
+            lock_active=lock_active,
+            lock_reason=lock_reason,
+            lock_remaining_sec=lock_remaining_sec,
+            schedule_7x48=schedule_7x48,
+        )
+
+        return {
+            "quota_date": quota_date,
+            "daily_quota_sec": daily_quota_sec,
+            "quota_used_sec": quota_used_sec,
+            "quota_remaining_sec": quota_remaining_sec,
+            "is_counting": is_counting,
+            "is_idle": is_idle,
+            "is_locked_screen": is_locked_screen,
+            "fail_open_active": fail_open_active,
+            "lock_active": lock_active,
+            "lock_remaining_sec": lock_remaining_sec,
+            "lock_reason": lock_reason,
+            "next_allowed_time": next_allowed_time,
+            "group_usage": group_usage,
+            "active_monitored_apps": active_monitored_apps,
+        }
+
+    def _handle_get_status(self, req_id: str) -> dict[str, Any]:
+        """Xử lý `get_status` (Mục 4.1.A Hợp đồng 2)."""
+        payload = self._resolve_live_status_payload()
+        return _build_ok_response(req_id, payload)
+
+    def _resolve_device_identity_safe(self) -> tuple[str, int, int]:
+        """Lấy `(device_id, child_id, policy_id)` không nhạy cảm từ `LocalStorage` / `ScreenTime`."""
+        device_id = "0-00000000-0000-0000-0000-000000000000"
+        child_id = 1
+        policy_id = 0
+
+        if self.storage is not None:
+            try:
+                cfg = self.storage.get_device_config()
+                if cfg is not None:
+                    device_id = str(cfg.get("device_id") or device_id)
+                    child_id = max(1, int(cfg.get("child_id") or child_id))
+            except Exception:
+                pass
+            try:
+                pol = self.storage.get_policy()
+                if pol is not None and pol.get("policy_id") is not None:
+                    policy_id = max(0, int(pol["policy_id"]))
+            except Exception:
+                pass
+
+        if policy_id == 0 and self.screentime is not None:
+            policy_id = max(0, int(getattr(self.screentime, "policy_id", 0)))
+
+        return device_id, child_id, policy_id
+
+    def _handle_request_extra_time(
+        self,
+        req_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Xử lý `request_extra_time` (Mục 4.1.B Hợp đồng 2):
+        - Kiểm tra `requested_minutes` nguyên trong `[5, 120]` và `reason` chuỗi `<= 200` ký tự.
+        - Giới hạn tần suất: tối đa 1 yêu cầu mỗi 60 giây (`RATE_LIMITED`).
+        - Ghi sự kiện `unlock_request` vào `LocalStorage.event_queue` và chuyển tiếp qua `SyncClient`
+          nếu đang gắn kết nối mạng.
+        """
+        requested_minutes = payload.get("requested_minutes")
+        if not _is_strict_int(requested_minutes) or not (
+            EXTRA_TIME_MIN_MINUTES <= requested_minutes <= EXTRA_TIME_MAX_MINUTES
+        ):
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                f"Trường 'requested_minutes' phải là số nguyên trong khoảng "
+                f"{EXTRA_TIME_MIN_MINUTES}..{EXTRA_TIME_MAX_MINUTES}.",
+            )
+
+        reason = payload.get("reason", "")
+        if not isinstance(reason, str):
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Trường 'reason' phải là chuỗi ký tự.",
+            )
+        reason_clean = reason.strip()
+        if len(reason_clean) > EXTRA_TIME_MAX_REASON_LEN:
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                f"Trường 'reason' không được vượt quá {EXTRA_TIME_MAX_REASON_LEN} ký tự.",
+            )
+
+        now_mono = float(self.monotonic_fn())
+        with self._rate_lock:
+            if (
+                self._last_extra_time_mono is not None
+                and (now_mono - self._last_extra_time_mono)
+                < (self.extra_time_cooldown_sec - 1e-9)
+            ):
+                wait_sec = max(
+                    1,
+                    int(
+                        round(
+                            self.extra_time_cooldown_sec
+                            - (now_mono - self._last_extra_time_mono)
+                        )
+                    ),
+                )
+                return _build_error_response(
+                    req_id,
+                    ERR_RATE_LIMITED,
+                    f"Vui lòng chờ {wait_sec} giây trước khi gửi yêu cầu xin thêm giờ mới.",
+                )
+
+        request_id = f"ext-{uuid.uuid4().hex[:8]}"
+        now_ts = (
+            int(self.sync_client.get_trusted_time())
+            if self.sync_client is not None
+            and hasattr(self.sync_client, "get_trusted_time")
+            else int(_to_utc7_datetime(self.wall_time_fn()).timestamp())
+        )
+
+        # Ghi nhận sự kiện unlock_request vào hàng đợi SQLite cục bộ
+        if self.storage is not None:
+            device_id, child_id, policy_id = self._resolve_device_identity_safe()
+            self.storage.enqueue_event(
+                ts=max(0, now_ts),
+                device_id=device_id,
+                child_id=child_id,
+                event_type="unlock_request",
+                subject=f"{request_id}:{requested_minutes}m",
+                duration_sec=int(requested_minutes) * 60,
+                policy_id=policy_id,
+            )
+
+        # Chuyển tiếp lên Server thông qua SyncClient nếu được cấu hình
+        if self.sync_client is not None:
+            try:
+                if hasattr(self.sync_client, "request_extra_time") and callable(
+                    self.sync_client.request_extra_time
+                ):
+                    sync_res = self.sync_client.request_extra_time(
+                        requested_minutes=requested_minutes,
+                        reason=reason_clean,
+                        request_id=request_id,
+                    )
+                else:
+                    sync_res = self.sync_client.flush_events(max_batches=1)
+            except Exception as exc:
+                logger.warning(
+                    "Không thể chuyển tiếp yêu cầu xin thêm giờ tới Server: %s", exc
+                )
+                return _build_error_response(
+                    req_id,
+                    ERR_SERVER_UNREACHABLE,
+                    "Không thể kết nối tới máy chủ để gửi yêu cầu xin thêm giờ.",
+                )
+
+            if isinstance(sync_res, dict) and not sync_res.get("ok", False):
+                return _build_error_response(
+                    req_id,
+                    ERR_SERVER_UNREACHABLE,
+                    "Không thể kết nối tới máy chủ để gửi yêu cầu xin thêm giờ.",
+                )
+
+        with self._rate_lock:
+            self._last_extra_time_mono = now_mono
+
+        return _build_ok_response(
+            req_id,
+            {
+                "request_id": request_id,
+                "status": "pending",
+                "message": "Đã gửi yêu cầu tới phụ huynh. Vui lòng chờ phê duyệt.",
+            },
+        )
+
+    def _handle_force_sync(self, req_id: str) -> dict[str, Any]:
+        """
+        Xử lý `force_sync` (Mục 4.1.C Hợp đồng 2):
+        - Giới hạn tần suất: tối đa 1 lần mỗi 10 giây (`RATE_LIMITED`).
+        - Gọi `SyncClient.sync_policy_if_needed(force=True)` để kéo chính sách mới,
+          xác thực HMAC-SHA256 và nạp nóng thẳng vào 3 Enforcer; ở chế độ ngoại tuyến
+          cục bộ (`sync_client is None`) thì nạp lại từ `LocalStorage`.
+        """
+        now_mono = float(self.monotonic_fn())
+        with self._rate_lock:
+            if (
+                self._last_force_sync_mono is not None
+                and (now_mono - self._last_force_sync_mono)
+                < (self.force_sync_cooldown_sec - 1e-9)
+            ):
+                return _build_error_response(
+                    req_id,
+                    ERR_RATE_LIMITED,
+                    "Vui lòng chờ 10 giây trước khi đồng bộ lại.",
+                )
+
+        if self.sync_client is not None:
+            try:
+                res = self.sync_client.sync_policy_if_needed(force=True)
+            except Exception as exc:
+                logger.warning("force_sync gặp lỗi khi gọi SyncClient: %s", exc)
+                return _build_error_response(
+                    req_id,
+                    ERR_SERVER_UNREACHABLE,
+                    "Không thể kết nối tới máy chủ để đồng bộ chính sách.",
+                )
+
+            if not isinstance(res, dict) or not res.get("ok", False):
+                if isinstance(res, dict) and res.get("offline"):
+                    return _build_error_response(
+                        req_id,
+                        ERR_SERVER_UNREACHABLE,
+                        "Không thể kết nối tới máy chủ để đồng bộ chính sách.",
+                    )
+                return _build_error_response(
+                    req_id,
+                    ERR_INTERNAL_ERROR,
+                    "Đồng bộ chính sách từ máy chủ thất bại.",
+                )
+
+            policy_obj = res.get("policy")
+            if isinstance(policy_obj, dict):
+                # Đảm bảo cả 3 Enforcer gắn với IpcPipeServer đều được nạp nóng nếu chưa gắn trên SyncClient
+                if (
+                    self.dns_proxy is not None
+                    and self.dns_proxy is not getattr(self.sync_client, "dns_proxy", None)
+                    and hasattr(self.dns_proxy, "reload_policy")
+                ):
+                    self.dns_proxy.reload_policy(policy_obj)
+                if (
+                    self.app_controller is not None
+                    and self.app_controller
+                    is not getattr(self.sync_client, "app_controller", None)
+                    and hasattr(self.app_controller, "reload_policy")
+                ):
+                    self.app_controller.reload_policy(policy_obj)
+                if (
+                    self.screentime is not None
+                    and self.screentime
+                    is not getattr(self.sync_client, "screentime", None)
+                    and hasattr(self.screentime, "reload_policy")
+                ):
+                    self.screentime.reload_policy(policy_obj)
+
+            with self._rate_lock:
+                self._last_force_sync_mono = now_mono
+
+            return _build_ok_response(
+                req_id,
+                {
+                    "synced": bool(res.get("synced", True)),
+                    "policy_version": int(res.get("policy_version", 0)),
+                    "message": "Đã cập nhật chính sách mới nhất.",
+                },
+            )
+
+        # Chế độ cục bộ (chưa đấu nối SyncClient tới Server): nạp lại policy từ LocalStorage
+        local_version = 0
+        local_policy_obj: dict[str, Any] | None = None
+        if self.storage is not None:
+            cached = self.storage.get_policy()
+            if cached is not None:
+                local_version = int(cached.get("policy_version") or 0)
+                if isinstance(cached.get("policy"), dict):
+                    local_policy_obj = dict(cached["policy"])
+
+        for enf in (self.dns_proxy, self.app_controller, self.screentime):
+            if enf is not None and hasattr(enf, "reload_policy"):
+                enf.reload_policy(local_policy_obj)
+
+        with self._rate_lock:
+            self._last_force_sync_mono = now_mono
+
+        return _build_ok_response(
+            req_id,
+            {
+                "synced": False,
+                "policy_version": local_version,
+                "message": "Đã nạp lại chính sách cục bộ (chưa kết nối máy chủ).",
+            },
+        )
+
+    # -------------------------------------------------------------------------
+    # Đẩy sự kiện cảnh báo tức thời Agent -> Tray UI (`event`, Mục 4.2)
+    # -------------------------------------------------------------------------
+
+    def broadcast_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        """
+        Chủ động đẩy một bản tin `event` chuẩn Mục 4.2 Hợp đồng 2 tới tất cả
+        các phiên Tray UI đang kết nối. Trả về số phiên gửi thành công.
+        """
+        clean_type = str(event_type).strip()
+        if clean_type not in VALID_IPC_EVENT_TYPES:
+            raise ValueError(
+                f"Loại sự kiện IPC không hợp lệ: {clean_type!r}. "
+                f"Chỉ chấp nhận: {sorted(VALID_IPC_EVENT_TYPES)}"
+            )
+
+        frame = {
+            "kind": "event",
+            "type": clean_type,
+            "timestamp": format_iso_utc7(self.wall_time_fn()),
+            "payload": dict(payload),
+        }
+        encoded = encode_ndjson(frame)
+
+        with self._state_lock:
+            sessions = list(self._sessions.values())
+
+        delivered = 0
+        for sess in sessions:
+            if self._write_session_bytes(sess, encoded):
+                delivered += 1
+        return delivered
+
+    def push_quota_warning(
+        self,
+        remaining_min: int,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `quota_warning` (Mục 4.2.A Hợp đồng 2)."""
+        mins = max(1, int(remaining_min))
+        msg = (
+            message
+            if message is not None
+            else f"Bạn chỉ còn {mins} phút sử dụng máy tính hôm nay. Hãy lưu lại bài làm."
+        )
+        return self.broadcast_event(
+            "quota_warning",
+            {"remaining_min": mins, "message": msg},
+        )
+
+    def push_lock_countdown(
+        self,
+        grace_sec: int,
+        reason: str = "quota_exceeded",
+        next_allowed_time: str | None = None,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `lock_countdown` (Mục 4.2.B Hợp đồng 2)."""
+        clean_reason = _normalize_lock_reason(reason) or "quota_exceeded"
+        sec = max(0, int(grace_sec))
+        msg = (
+            message
+            if message is not None
+            else f"Đã hết thời gian sử dụng hôm nay. Máy sẽ tự động khóa sau {sec} giây."
+        )
+        return self.broadcast_event(
+            "lock_countdown",
+            {
+                "grace_sec": sec,
+                "reason": clean_reason,
+                "next_allowed_time": next_allowed_time,
+                "message": msg,
+            },
+        )
+
+    def push_group_warning(
+        self,
+        group: str,
+        grace_sec: int,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `group_warning` (Mục 4.2.C Hợp đồng 2)."""
+        clean_group = str(group).strip()
+        sec = max(0, int(grace_sec))
+        group_label = _GROUP_LABELS_VI.get(clean_group.lower(), clean_group)
+        msg = (
+            message
+            if message is not None
+            else f"Nhóm ứng dụng {group_label} đã hết hạn mức hôm nay và sẽ tự đóng sau {sec} giây."
+        )
+        return self.broadcast_event(
+            "group_warning",
+            {"group": clean_group, "grace_sec": sec, "message": msg},
+        )
+
+    def push_app_blocked(
+        self,
+        app_name: str,
+        reason: str = "group_budget_exceeded",
+        *,
+        group: str | None = None,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `app_blocked` (Mục 4.2.D Hợp đồng 2)."""
+        clean_app = str(app_name).strip()
+        clean_reason = str(reason).strip() or "blacklist"
+        if message is not None:
+            msg = message
+        elif clean_reason == "group_budget_exceeded":
+            group_label = _GROUP_LABELS_VI.get(
+                str(group or "").lower(), str(group or "")
+            )
+            suffix = f" nhóm {group_label}" if group_label else ""
+            msg = f"Ứng dụng {clean_app} đã bị đóng do vượt hạn mức thời gian{suffix}."
+        else:
+            msg = f"Ứng dụng {clean_app} đã bị đóng theo chính sách bảo vệ của phụ huynh."
+        return self.broadcast_event(
+            "app_blocked",
+            {"app_name": clean_app, "reason": clean_reason, "message": msg},
+        )
+
+    def push_extra_time_result(
+        self,
+        request_id: str,
+        approved: bool,
+        granted_minutes: int = 0,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `extra_time_result` (Mục 4.2.E Hợp đồng 2)."""
+        is_ok = bool(approved)
+        mins = max(0, int(granted_minutes)) if is_ok else 0
+        if message is not None:
+            msg = message
+        elif is_ok:
+            msg = f"Phụ huynh đã đồng ý cấp thêm {mins} phút sử dụng."
+        else:
+            msg = "Phụ huynh chưa chấp thuận yêu cầu xin thêm giờ lần này."
+        return self.broadcast_event(
+            "extra_time_result",
+            {
+                "request_id": str(request_id).strip(),
+                "approved": is_ok,
+                "granted_minutes": mins,
+                "message": msg,
+            },
+        )
+
+    # -------------------------------------------------------------------------
+    # Ủy quyền điều khiển âm thanh Agent -> Tray UI (`command` -> `response`, Mục 4.3)
+    # -------------------------------------------------------------------------
+
+    def _resolve_command_response(self, message: dict[str, Any]) -> None:
+        """Khớp bản tin `response` từ Tray UI với lệnh `command` đang chờ theo `id`."""
+        cmd_id = message.get("id")
+        if not isinstance(cmd_id, str) or not cmd_id.strip():
+            return
+        with self._state_lock:
+            pending = self._pending_commands.get(cmd_id)
+        if pending is not None:
+            pending.response = dict(message)
+            pending.event.set()
+
+    def send_command(
+        self,
+        action: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """
+        Gửi lệnh ủy quyền (`audio_mute` hoặc `audio_restore`) tới phiên Tray UI đang kết nối
+        và chờ bản tin `response` khớp trường `id` trong thời gian `timeout`.
+        """
+        clean_action = str(action).strip()
+        if clean_action not in VALID_IPC_COMMAND_ACTIONS:
+            raise ValueError(
+                f"Lệnh ủy quyền IPC không hợp lệ: {clean_action!r}. "
+                f"Chỉ chấp nhận: {sorted(VALID_IPC_COMMAND_ACTIONS)}"
+            )
+
+        with self._state_lock:
+            sessions = list(self._sessions.values())
+            if not sessions:
+                return _build_error_response(
+                    None,
+                    ERR_AUDIO_UNAVAILABLE,
+                    "Chưa có phiên Tray UI nào đang kết nối để điều khiển âm thanh.",
+                )
+            target_session = sessions[-1]
+            cmd_id = f"cmd-{uuid.uuid4().hex[:8]}"
+            pending = _PendingCommand(cmd_id=cmd_id)
+            self._pending_commands[cmd_id] = pending
+
+        frame = {
+            "kind": "command",
+            "id": cmd_id,
+            "action": clean_action,
+            "timestamp": format_iso_utc7(self.wall_time_fn()),
+            "payload": dict(payload or {}),
+        }
+
+        try:
+            if not self._send_json(target_session, frame):
+                return _build_error_response(
+                    cmd_id,
+                    ERR_AUDIO_UNAVAILABLE,
+                    "Không thể gửi lệnh điều khiển âm thanh tới Tray UI.",
+                )
+
+            if not pending.event.wait(timeout=max(0.1, float(timeout))):
+                return _build_error_response(
+                    cmd_id,
+                    ERR_AUDIO_UNAVAILABLE,
+                    "Hết thời gian chờ phản hồi điều khiển âm thanh từ Tray UI.",
+                )
+
+            resp = pending.response
+            if not isinstance(resp, dict):
+                return _build_error_response(
+                    cmd_id,
+                    ERR_AUDIO_UNAVAILABLE,
+                    "Phản hồi điều khiển âm thanh từ Tray UI không hợp lệ.",
+                )
+
+            # Lưu ngay trạng thái was_muted xuống SQLite để chống mất trạng thái khi Reboot
+            if (
+                clean_action == "audio_mute"
+                and resp.get("ok") is True
+                and isinstance(resp.get("payload"), dict)
+                and "was_muted" in resp["payload"]
+            ):
+                was_muted = bool(resp["payload"]["was_muted"])
+                if self.storage is not None:
+                    self.storage.update_sync_state(was_muted_before_lock=was_muted)
+                if self.screentime is not None:
+                    self.screentime.was_muted_before_lock = was_muted
+
+            return resp
+        finally:
+            with self._state_lock:
+                self._pending_commands.pop(cmd_id, None)
+
+    def send_audio_mute(
+        self,
+        *,
+        send_media_stop: bool = True,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Ủy quyền Tray UI dừng phát media (`VK_MEDIA_STOP`) và tắt tiếng loa hệ thống."""
+        return self.send_command(
+            "audio_mute",
+            {"send_media_stop": bool(send_media_stop)},
+            timeout=timeout,
+        )
+
+    def send_audio_restore(
+        self,
+        was_muted: bool,
+        *,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Ủy quyền Tray UI khôi phục trạng thái âm thanh trước khi khóa."""
+        return self.send_command(
+            "audio_restore",
+            {"was_muted": bool(was_muted)},
+            timeout=timeout,
+        )
+
+
+# -----------------------------------------------------------------------------
+# Giao diện dòng lệnh CLI chạy thử trực tiếp: `python -m agent.ipc.pipe_server`
+# -----------------------------------------------------------------------------
+
+
+def _configure_console_logging(verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m agent.ipc.pipe_server",
+        description=(
+            "Chạy Windows Named Pipe Local IPC Server (\\\\.\\pipe\\FamilioAgent) "
+            "đấu dây thực tế với LocalStorage + Enforcers theo Hợp đồng 2."
+        ),
+    )
+    parser.add_argument(
+        "--pipe-name",
+        type=str,
+        default=DEFAULT_PIPE_NAME,
+        help=f"Tên Windows Named Pipe (mặc định: {DEFAULT_PIPE_NAME}).",
+    )
+    parser.add_argument(
+        "--db-path",
+        type=str,
+        default=str(DB_PATH),
+        help="Đường dẫn tệp SQLite LocalStorage (mặc định: C:\\ProgramData\\Familio\\ogk_agent.db).",
+    )
+    parser.add_argument(
+        "--safe-mode",
+        action="store_true",
+        help="Chế độ an toàn: bật dry_run cho Enforcers (không khóa màn hình / không tắt ứng dụng / không sửa DNS).",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Bật nhật ký chi tiết mức DEBUG.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Điểm khởi chạy CLI `python -m agent.ipc.pipe_server` hỗ trợ `Ctrl+C` thoát sạch."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+    _configure_console_logging(verbose=bool(args.verbose))
+
+    from agent.enforcer.app_controller import AppController, EnforcerCoordinator
+    from agent.enforcer.dns_proxy import LocalDnsProxy
+    from agent.enforcer.screentime import ScreenTimeEnforcer
+
+    safe_mode = bool(args.safe_mode)
+    storage = LocalStorage(db_path=Path(args.db_path))
+    screentime = ScreenTimeEnforcer(storage=storage, dry_run=safe_mode)
+    app_controller = AppController(storage=storage, dry_run=safe_mode)
+    coordinator = EnforcerCoordinator(
+        storage=storage,
+        screentime=screentime,
+        app_controller=app_controller,
+        dry_run_lock=safe_mode,
+        dry_run_apps=safe_mode,
+    )
+    dns_proxy = LocalDnsProxy(storage=storage, host="127.0.0.1", port=0)
+
+    server = IpcPipeServer(
+        pipe_name=args.pipe_name,
+        storage=storage,
+        screentime=screentime,
+        app_controller=app_controller,
+        dns_proxy=dns_proxy,
+        coordinator=coordinator,
+    )
+
+    try:
+        server.start()
+        print("=" * 78)
+        print("FAMILIO AGENT — WINDOWS NAMED PIPE IPC SERVER (HỢP ĐỒNG 2)")
+        print(f"- Named Pipe : {server.pipe_name}")
+        print(f"- SQLite DB  : {storage.db_path}")
+        print(f"- Safe Mode  : {safe_mode}")
+        print(
+            "- Security   : DACL (SYSTEM & Administrators=GENERIC_ALL; "
+            "Authenticated Users=GENERIC_READ|GENERIC_WRITE) + PIPE_REJECT_REMOTE_CLIENTS"
+        )
+        print("- Nhấn Ctrl+C để dừng máy chủ gọn gàng.")
+        print("=" * 78)
+
+        while server.is_running:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        print("\n[DỪNG] Nhận tín hiệu Ctrl+C -> Đang đóng Named Pipe Server...")
+    finally:
+        server.stop(timeout=2.0)
+        screentime.stop()
+        app_controller.stop()
+        print("[HOÀN TẤT] Đã dừng gọn IpcPipeServer.")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

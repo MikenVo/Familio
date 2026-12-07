@@ -40,6 +40,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -61,6 +62,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from agent.enforcer.app_controller import AppController
 from agent.enforcer.dns_proxy import LocalDnsProxy
 from agent.enforcer.screentime import FAIL_OPEN_THRESHOLD_SEC, ScreenTimeEnforcer
+import agent.network as agent_network_pkg
 from agent.network.auth_manager import (
     AuthManager,
     DeviceRevokedError,
@@ -72,6 +74,7 @@ from agent.network.ws_client import (
     WS_CLOSE_DEVICE_REVOKED,
     WS_CLOSE_TOKEN_EXPIRED,
     WsClient,
+    compute_backoff_delay,
     compute_exponential_backoff,
 )
 from agent.storage.crypto import compute_policy_hmac
@@ -1495,3 +1498,71 @@ def test_08_unlock_wipe_local_data_and_sync_runner_cli_once(
     assert wipe_res.status == "EXECUTED"
     assert storage.get_unsynced_batch() is None
     assert not dpapi_path.exists()
+
+
+# ==============================================================================
+# Kịch bản 9: Biên độ & Tính ngẫu nhiên của Random Jitter ±20% (Chống Thundering Herd)
+# ==============================================================================
+def test_09_backoff_jitter_range_and_randomness() -> None:
+    samples = [compute_backoff_delay(4.0, max_delay=30.0) for _ in range(200)]
+
+    # 100% mẫu ở mức nền 4.0s (jitter ±20%) bắt buộc nằm trong đoạn [3.2, 4.8]
+    assert all(3.2 <= val <= 4.8 for val in samples)
+
+    # Chứng minh phân phối ngẫu nhiên thực sự (không hardcode hằng số)
+    distinct_values = set(samples)
+    assert len(distinct_values) >= 150
+
+
+# ==============================================================================
+# Kịch bản 10: Tuân thủ trần tối đa (max_delay=30.0s) & Giá trị biên (0.0s / âm)
+# ==============================================================================
+def test_10_backoff_jitter_max_delay_ceiling_and_boundary_values() -> None:
+    # Tại mốc trần 30.0s và khi base_delay vượt trần (60.0s), mọi mẫu phải nằm trong [24.0, 30.0]
+    samples_at_cap = [compute_backoff_delay(30.0, max_delay=30.0) for _ in range(200)]
+    samples_over_cap = [compute_backoff_delay(60.0, max_delay=30.0) for _ in range(200)]
+
+    assert all(24.0 <= val <= 30.0 for val in samples_at_cap)
+    assert all(24.0 <= val <= 30.0 for val in samples_over_cap)
+    assert len(set(samples_at_cap)) >= 50
+    assert len(set(samples_over_cap)) >= 50
+
+    # Giá trị biên <= 0 trả về đúng 0.0
+    assert compute_backoff_delay(0.0, max_delay=30.0) == 0.0
+    assert compute_backoff_delay(-5.0, max_delay=30.0) == 0.0
+    assert compute_backoff_delay(4.0, max_delay=0.0) == 0.0
+
+
+# ==============================================================================
+# Kịch bản 11: Chặn hồi quy RuntimeWarning cho CLI (PEP 562 Lazy Import)
+# ==============================================================================
+def test_11_cli_modules_no_runtime_warning_and_pep562_lazy_exports() -> None:
+    for mod_name in ("agent.network.auth_manager", "agent.network.sync_runner"):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-W",
+                "error::RuntimeWarning",
+                "-m",
+                mod_name,
+                "--help",
+            ],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"Lệnh python -m {mod_name} --help thất bại (code={proc.returncode}):\n"
+            f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+        )
+        assert "RuntimeWarning" not in proc.stderr
+
+    # Kiểm tra toàn bộ symbol trong agent.network.__all__ đều truy cập được qua PEP 562 __getattr__
+    for symbol_name in agent_network_pkg.__all__:
+        resolved = getattr(agent_network_pkg, symbol_name)
+        assert resolved is not None
+
