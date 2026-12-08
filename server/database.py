@@ -107,8 +107,61 @@ def init_db() -> None:
                 detail TEXT,
                 FOREIGN KEY (device_id) REFERENCES devices(device_id)
             );
+
+            CREATE TABLE IF NOT EXISTS parents (
+                parent_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                full_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'parent',
+                linked_child_id INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS children (
+                child_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                parent_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                age_group TEXT NOT NULL DEFAULT '6-11',
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (parent_id) REFERENCES parents(parent_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS web_sessions (
+                session_id TEXT PRIMARY KEY,
+                parent_id INTEGER NOT NULL,
+                csrf_token TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (parent_id) REFERENCES parents(parent_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                key TEXT PRIMARY KEY,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                locked_until INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER NOT NULL,
+                actor_role TEXT NOT NULL,
+                child_id INTEGER,
+                action TEXT NOT NULL,
+                ip_address TEXT NOT NULL,
+                old_value_json TEXT,
+                new_value_json TEXT,
+                created_at INTEGER NOT NULL
+            );
             """
         )
+
+        # Migration an toàn cho DB cũ: bổ sung cột linked_child_id nếu chưa có
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(parents)").fetchall()}
+        if "linked_child_id" not in cols:
+            conn.execute("ALTER TABLE parents ADD COLUMN linked_child_id INTEGER")
 
         # Seed mã enroll mẫu & policy mặc định cho child_id = 3 nếu bảng policies đang trống
         row = conn.execute("SELECT COUNT(*) AS cnt FROM policies").fetchone()

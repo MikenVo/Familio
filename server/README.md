@@ -1,0 +1,79 @@
+# OGK-Server (Phân hệ Máy chủ — Familio / OpenGuard Kids)
+
+Phụ trách: **Đ (nhánh `server`)**.  
+Tuân thủ **Hợp đồng 1 (`docs/api_contract_v1.md`)** với `OGK-Agent` (bạn **N**) và cung cấp bộ **Web API `/api/v1/web/*`** cho Giao diện Phụ huynh (bạn **V**).
+
+---
+
+## 1. Cài đặt & Khởi chạy nhanh (< 5 phút)
+
+```powershell
+# 1. Tạo và kích hoạt môi trường ảo Python 3.11+
+python -m venv .server-venv
+.\.server-venv\Scripts\Activate.ps1
+
+# 2. Cài thư viện
+pip install -r server\requirements.txt
+
+# 3. Sinh chứng chỉ TLS nội bộ (Root CA + Server cert gắn SAN IP LAN)
+python server\gen_certs.py
+
+# 4. Khởi tạo DB (SQLite WAL) và tạo dữ liệu demo
+python server\seed.py
+
+# 5. Chạy Server HTTPS/WSS cổng 8443
+python server\main.py
+```
+
+- **Swagger UI (tài liệu API tương tác):** `https://<SERVER_LAN_IP>:8443/docs`
+- **Cấu hình CORS cho Frontend của V:** mặc định cho phép `localhost:5173`, `127.0.0.1:5173`, `localhost:3000`, `localhost:8443`. Có thể tùy chỉnh qua biến môi trường `OGK_CORS_ORIGINS` (phân tách bằng dấu phẩy).
+
+---
+
+## 2. Tài khoản Demo (tạo bởi `server/seed.py`)
+
+| Vai trò (`role`) | Email | Mật khẩu | Quyền hạn |
+|---|---|---|---|
+| `parent` | `parent@familio.local` | `Familio@2026!` | Quản lý toàn bộ trẻ thuộc phụ huynh (mặc định có `Bé Minh`, `child_id=3`) |
+| `child-view` | `child@familio.local` | `FamilioChild@2026!` | Chỉ xem báo cáo, chính sách và nhật ký kiểm toán của chính mình (`child_id=3`), bị chặn mọi thao tác sửa/xóa |
+| `admin` | `admin@familio.local` | `FamilioAdmin@2026!` | Quản trị toàn bộ hệ thống |
+
+---
+
+## 3. Tài liệu nhanh Web API cho Giao diện Phụ huynh (Bàn giao cho V)
+
+- **Cơ chế phiên (Mục F5):** Đăng nhập thành công nhận Cookie `ogk_session` (`HttpOnly`, `Secure`, `SameSite=Lax`, hạn 12 giờ) và `csrf_token` trong JSON trả về.
+- **Yêu cầu bắt buộc phía Frontend:**
+  - Gửi kèm cookie (`credentials: "include"` / `withCredentials: true`).
+  - Mọi request ghi (`POST`, `PUT`, `PATCH`, `DELETE`) trừ `/api/v1/web/auth/login` bắt buộc gửi header `X-CSRF-Token: <csrf_token>`.
+- **Bảo vệ đăng nhập:** Nhập sai mật khẩu 5 lần liên tiếp bị khóa tạm **15 phút** (`HTTP 429`).
+
+| Method | Endpoint | Vai trò | Mô tả |
+|---|---|---|---|
+| `POST` | `/api/v1/web/auth/login` | Public | Đăng nhập (`{email, password}` ≥ 10 ký tự), trả `csrf_token` + set cookie |
+| `POST` | `/api/v1/web/auth/logout` | Tất cả | Hủy phiên phía server + xóa cookie |
+| `GET` | `/api/v1/web/auth/me` | Tất cả | Lấy thông tin người dùng hiện tại & `csrf_token` |
+| `GET` | `/api/v1/web/children` | Tất cả | Danh sách trẻ thuộc quyền xem |
+| `POST` | `/api/v1/web/children` | `parent`, `admin` | Thêm hồ sơ trẻ mới (`{name, age_group}`), tự tạo Policy v1 |
+| `POST` | `/api/v1/web/children/{child_id}/enroll-code` | `parent`, `admin` | Tạo mã ghép đôi 8 ký tự (`XXXX-XXXX`), hạn 10 phút |
+| `GET` | `/api/v1/web/children/{child_id}/devices` | Tất cả | Danh sách thiết bị của trẻ (ẩn `policy_secret`) |
+| `POST` | `/api/v1/web/devices/{device_id}/revoke` | `parent`, `admin` | Thu hồi thiết bị (`REVOKED`) + hủy toàn bộ `refresh_tokens` |
+| `GET` | `/api/v1/web/children/{child_id}/policy` | Tất cả | Xem chính sách hiện hành của trẻ |
+| `PUT` | `/api/v1/web/children/{child_id}/policy` | `parent`, `admin` | Cập nhật chính sách từ xa → tự tăng `policy_version` |
+| `POST` | `/api/v1/web/devices/{device_id}/command` | `parent`, `admin` | Gửi lệnh khẩn (`LOCK`, `UNLOCK`, `ADD_TIME`, `SYNC_POLICY`, `WIPE_LOCAL_DATA`) qua Dual Delivery |
+| `GET` | `/api/v1/web/children/{child_id}/reports?days=7` | Tất cả | Thống kê thời lượng ngày/tuần, Top 10 app/domain, số lần bị chặn, yêu cầu `unlock_request` |
+| `GET` | `/api/v1/web/children/{child_id}/reports/export?days=7` | Tất cả | Tải báo cáo hoạt động định dạng CSV (UTF-8 BOM) |
+| `GET` | `/api/v1/web/children/{child_id}/audit-logs?limit=50&offset=0` | Tất cả | Nhật ký kiểm toán minh bạch (ai sửa, lúc nào, IP nào, giá trị cũ/mới) |
+| `DELETE` | `/api/v1/web/children/{child_id}/data` | `parent`, `admin` | Xóa toàn bộ dữ liệu sự kiện của trẻ trên Server + gửi lệnh `WIPE_LOCAL_DATA` xuống thiết bị `ACTIVE` |
+
+---
+
+## 4. Chạy bộ kiểm thử tự động (19/19 PASS)
+
+```powershell
+# 1. Kiểm thử hợp đồng Agent ↔ Server (5/5 PASS)
+.\.server-venv\Scripts\python.exe server\test_contract.py
+
+# 2. Kiểm thử xác thực Web, RBAC 3 vai trò, chống IDOR/CSRF, quản trị & báo cáo (14/14 PASS)
+.\.server-venv\Scripts\python.exe server\test_web_auth.py
+```

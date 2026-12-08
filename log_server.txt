@@ -113,3 +113,59 @@ Hợp đồng tuân thủ: docs/api_contract_v1.md
 - Ly do: N muon behavior chuan; se cap nhat contract de ro rang sau
 - Note: Agent hien dang gui native WS PONG thay vi JSON PONG text
   -> Agent se reconnect moi ~40s cho den khi N sua Agent gui JSON PONG
+
+---
+[2026-12-08 08:38] MO RONG SCHEMA & XAC THUC WEB PHU HUYNH (Muc F5)
+- Cap nhat `server/database.py`: them 5 bang `parents`, `children`, `web_sessions`, `login_attempts`, `audit_logs` (ho tro mo hinh 1 phu huynh : n tre : m thiet bi).
+- Tao `server/seed.py`: tao tai khoan phu huynh demo (`parent@familio.local` / `Familio@2026!`, bam bang `scrypt`) va tre mau `child_id=3`.
+- Tich hop xac thuc Web Phu huynh trong `server/main.py` (`POST /api/v1/web/auth/login`, `POST /api/v1/web/auth/logout`, `GET /api/v1/web/auth/me`):
+  + Khoa tam 15 phut sau 5 lan dang nhap sai (`login_attempts`).
+  + Cookie phien `HttpOnly`, `Secure`, `SameSite=Lax`, han 12 gio (`web_sessions`).
+  + Chong CSRF bang header `X-CSRF-Token` va huy phien phia server khi logout.
+- Tao `server/test_web_auth.py`: kiem thu tu dong 4 kich ban xac thuc Web (4/4 PASS).
+- Ket qua chay lai `server/test_contract.py`: 5/5 PASS (giu nguyen 100% tuan thu `docs/api_contract_v1.md`).
+
+---
+[2026-12-08 09:06] HOÀN THIỆN BỘ API QUẢN TRỊ PHỤ HUYNH, BÁO CÁO, AUDIT LOGS & XÓA DỮ LIỆU 90 NGÀY (Mục F3, F4, F5)
+- Dọn dẹp file trùng lặp `server/web_auth.py` (giữ `server/auth_web.py` và `server/rate_limit.py` đang dùng trong `server/main.py`).
+- Bổ sung đầy đủ các API quản trị Web trong `server/main.py` (tất cả đều tách riêng dưới `/api/v1/web/...`, giữ nguyên 100% hợp đồng Agent `docs/api_contract_v1.md`, có bảo vệ Cookie HttpOnly/Secure/SameSite=Lax, chống CSRF và chống IDOR):
+  + Nhóm 1 (Quản lý trẻ & ghép đôi): `GET /api/v1/web/children`, `POST /api/v1/web/children/{child_id}/enroll-code` (sinh mã 8 ký tự `XXXX-XXXX` hạn 10 phút).
+  + Nhóm 2 (Quản lý thiết bị): `GET /api/v1/web/children/{child_id}/devices`, `POST /api/v1/web/devices/{device_id}/revoke` (đổi trạng thái `REVOKED` + hủy toàn bộ `refresh_tokens`).
+  + Nhóm 3 (Chính sách từ xa): `GET /api/v1/web/children/{child_id}/policy`, `PUT /api/v1/web/children/{child_id}/policy` (tự tăng `policy_version` để Agent đồng bộ qua Heartbeat trong 60s).
+  + Nhóm 4 (Lệnh khẩn có xác thực): `POST /api/v1/web/devices/{device_id}/command` (gửi `LOCK`, `UNLOCK`, `ADD_TIME`, `SYNC_POLICY`, `WIPE_LOCAL_DATA` qua Dual Delivery).
+  + Nhóm 5 (Báo cáo, Minh bạch & Quyền riêng tư):
+    * `GET /api/v1/web/children/{child_id}/reports` (thời lượng ngày/tuần, Top 10 ứng dụng, Top 10 tên miền, số lần bị chặn, danh sách `unlock_request`).
+    * `GET /api/v1/web/children/{child_id}/audit-logs` (nhật ký kiểm toán có phân trang cho phụ huynh và trẻ xem minh bạch theo NT5).
+    * `DELETE /api/v1/web/children/{child_id}/data` (xóa toàn bộ sự kiện trên Server + phát lệnh `WIPE_LOCAL_DATA` xuống các thiết bị `ACTIVE`).
+    * `cleanup_old_events_90d()` tự động xóa `events` và `event_batches` quá 90 ngày khi khởi động Server.
+- Cập nhật `server/test_web_auth.py` lên 11 kịch bản kiểm thử tự động bao phủ toàn bộ xác thực Web, chống IDOR, CSRF, quản lý thiết bị, Policy, lệnh khẩn, báo cáo, audit logs, xóa 90 ngày và wipe dữ liệu.
+
+---
+[2026-12-08 09:16] HOÀN TẤT PHÂN QUYỀN 3 VAI TRÒ, THÊM TRẺ, XUẤT CSV, CORS & TÀI LIỆU BÀN GIAO SERVER
+- Mở rộng phân quyền 3 vai trò (`parent`, `child-view`, `admin`) theo Mục F5 (giữ nguyên phạm vi Server, không động vào phần Agent của N và UI của V):
+  + `server/database.py`: thêm cột `linked_child_id` vào bảng `parents` kèm migration tự động (`ALTER TABLE`) cho DB cũ.
+  + `server/auth_web.py`: thêm `require_parent_or_admin()` chặn `child-view` thực hiện các thao tác ghi/sửa/xóa, và mở rộng `verify_child_ownership()` chống IDOR cho cả 3 vai trò.
+  + `server/seed.py`: bổ sung tài khoản mẫu `child@familio.local` (`child-view`, gắn `child_id=3`) và `admin@familio.local` (`admin`).
+- Bổ sung vào `server/main.py`:
+  + `CORSMiddleware` (hỗ trợ `allow_credentials=True`, tùy chỉnh qua `OGK_CORS_ORIGINS`) để Frontend của V gọi API thuận tiện.
+  + `POST /api/v1/web/children`: thêm hồ sơ trẻ mới (mô hình 1 phụ huynh : n trẻ : m thiết bị) và tự tạo Policy v1 + ghi `audit_logs`.
+  + `GET /api/v1/web/children/{child_id}/reports/export`: xuất báo cáo hoạt động ra file CSV (UTF-8 BOM tiếng Việt có dấu — Mục F3 NÊN CÓ).
+  + Sửa tên cột `id AS event_id` trong câu truy vấn `unlock_requests` của `GET /api/v1/web/children/{child_id}/reports`.
+- Tạo `server/README.md`: hướng dẫn cài đặt/chạy Server, bảng tài khoản demo và đặc tả nhanh bộ Web API `/api/v1/web/*` bàn giao cho V.
+- Kết quả chạy tự động toàn bộ 19 bài kiểm thử Server:
+  + `server/test_contract.py`: 5/5 PASS (100% tuân thủ `docs/api_contract_v1.md`).
+  + `server/test_web_auth.py`: 14/14 PASS (bao gồm phân quyền 3 vai trò, chống IDOR/CSRF, thêm trẻ, xuất CSV, báo cáo, audit logs, xóa 90 ngày & wipe dữ liệu).
+
+---
+[2026-12-08 09:22] RÀ SOÁT TOÀN BỘ HỢP ĐỒNG LẦN CUỐI & CHỐT KIỂM THỬ 19/19 PASS
+- Đối chiếu từng mục trong `docs/api_contract_v1.md` và chỉnh khớp 100% 2 chi tiết schema trong `server/main.py`:
+  + Chuẩn hóa trường lọc DNS trong `WebPolicyUpdateRequest` và `web_create_child` thành `dns_control` (đủ 6 nhóm `category_domains` đúng Mục 2.4).
+  + Chuẩn hóa payload lệnh `WIPE_LOCAL_DATA` trong `DELETE /api/v1/web/children/{child_id}/data` thành `{"wipe_before_ts": now}` (đúng Mục 3.1).
+- Chạy lại toàn bộ 19 bài kiểm thử tự động: `test_contract.py` 5/5 PASS & `test_web_auth.py` 14/14 PASS.
+
+---
+[2026-12-08 09:25] RÀ SOÁT BẢO MẬT & CÀI ĐẶT MÁY SẠCH LẦN CUỐI
+- `server/main.py` (`POST /api/v1/heartbeat`): bổ sung ghi sự kiện `CLOCK_SKEW_DETECTED` trực tiếp vào bảng `audit_logs` khi phát hiện lệch đồng hồ > 120s (đúng Mục 1.5 hợp đồng & F1/M6).
+- `server/main.py` (`POST /api/v1/events/batch`): bổ sung kiểm tra `item.child_id == current_device["child_id"]` (trả 403 `CHILD_ID_MISMATCH`) để bịt triệt để lỗ hổng IDOR giả mạo `child_id`.
+- `server/requirements.txt`: bổ sung `httpx>=0.27.0` để chạy `test_contract.py` và `test_web_auth.py` ngay lập tức trên máy Windows sạch.
+- Chạy lại toàn bộ kiểm thử: `test_contract.py` 5/5 PASS & `test_web_auth.py` 14/14 PASS.
