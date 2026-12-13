@@ -2,6 +2,7 @@ import argparse
 import logging
 import os
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QLockFile, QStandardPaths
 from PySide6.QtGui import QFont, QIcon
