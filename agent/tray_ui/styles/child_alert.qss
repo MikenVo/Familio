@@ -1,0 +1,29 @@
+#childAlert { background: white; border: 1px solid #e2e8f0; border-radius: 16px; }
+#childAlert QWidget {
+    font-family: "Be Vietnam Pro", "Segoe UI", Arial;
+    font-size: 12px; color: #1e293b;
+}
+#childAlert #brand { font-size: 14px; font-weight: 700; }
+#childAlert #title { font-size: 21px; font-weight: 700; }
+#childAlert #body { color: #64748b; }
+#childAlert #hint { font-size: 10px; color: #64748b; }
+#childAlert #caption { font-size: 11px; font-weight: 600; }
+#childAlert #divider { background: #e2e8f0; }
+#childAlert #tag { background: #eef2ff; color: #6366f1; font-size: 11px; font-weight: 600; border-radius: 8px; }
+#childAlert #tag[tone="success"] { background: #f0fdf4; color: #15803d; }
+#childAlert #tag[tone="warning"] { background: #fffbeb; color: #b45309; }
+#childAlert #tag[tone="danger"] { background: #fef2f2; color: #b91c1c; }
+#childAlert #highlight { background: #f8fafc; padding-left: 14px; font-size: 14px; font-weight: 600; border-radius: 10px; }
+#childAlert QLineEdit, #childAlert QPushButton {
+    background: white; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0 14px;
+}
+#childAlert QLineEdit { placeholder-text-color: #94a3b8; }
+#childAlert QLineEdit:focus { border-color: #818cf8; }
+#childAlert QPushButton { font-weight: 600; }
+#childAlert QPushButton:hover { background: #eef2ff; }
+#childAlert #close { background: transparent; border: none; padding: 0; color: #94a3b8; font-size: 16px; }
+#childAlert #primary { background: #6366f1; color: white; border: none; }
+#childAlert #primary:hover { background: #5558e6; }
+#childAlert #visibility { border: none; padding: 0; color: #6366f1; font-size: 11px; }
+#childAlert #primary[destructive="true"] { background: #b91c1c; }
+#childAlert #primary[destructive="true"]:hover { background: #991b1b; }

@@ -1,0 +1,341 @@
+2026-12-13 — Giai đoạn 1 · Child Dashboard và System Tray
+
+Chạy từ thư mục gốc trên macOS
+    source .venv/bin/activate
+    python -m agent.tray_ui.main
+
+Khi chạy mã nguồn với môi trường mặc định, ứng dụng dùng DashboardSample cục bộ.
+Nếu đã đặt FAMILIO_IPC_MODE, chạy unset FAMILIO_IPC_MODE trước khi xem bản mock.
+--agent, --background, --preview-schedule, FAMILIO_IPC_MODE hoặc bản đóng gói
+vẫn đi theo giao diện tích hợp cũ. Không sửa giao thức IPC hoặc logic Agent.
+
+Figma Familio 5:2 và 5:7. Dashboard 960 × 680, sidebar 224 px, ba thẻ.
+Dùng 15 SVG và avatar PNG từ dữ liệu Figma MCP, Be Vietnam Pro từ Google Fonts
+kèm OFL. QSS được giới hạn theo vùng giao diện. QPainter vẽ vòng thời gian,
+QTimer cập nhật mỗi giây dựa vào monotonic. Đồng hồ hiển thị giờ và phút,
+làm tròn lên theo phút còn lại. Tooltip khay cho biết cả giây.
+Mẫu ban đầu có 2 giờ, đã dùng 45 phút, còn 1 giờ 15 phút. Trạng thái kết nối,
+lịch và tên đều là dữ liệu minh họa. Đóng cửa sổ ẩn về khay nếu có khay.
+Mở Familio và Xem thời gian còn lại cùng mở trang chủ. Thoát chỉ đóng bản mock.
+Các mục ngoài trang chủ và nút xin thêm giờ chưa kích hoạt.
+
+Kiểm tra trên macOS với Python 3.11.18 và PySide6 6.12.1
+    QT_QPA_PLATFORM=offscreen python -m agent.tray_ui.main --check-startup
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_dashboard.py
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_tray_ui.py
+Khởi tạo thành công. 3 test dashboard và 5 test hồi quy đạt. Test hồi quy
+cần mở socket loopback, đã chạy lại ngoài sandbox. Đã kiểm tra ảnh render
+và khay macOS thật với đồng hồ, ẩn, mở lại và thoát qua QAction.
+Chưa kiểm tra Windows 10/11 x64, DPI hay đóng gói giao diện mới. Menu native
+có thể khác Figma. Chưa triển khai popup khay và các trang chức năng khác.
+
+2026-12-13 — Review giai đoạn 1
+
+Tái hiện lỗi ở QT_SCALE_FACTOR=2. QIcon.pixmap(size * 2, size * 2) đã tính
+DPR của màn hình. Việc gán lại DPR=2 khiến kích thước logic vượt QLabel và
+bị cắt ở giữa. SVG gốc có viewBox hợp lệ, một số có kích thước lẻ.
+Picture dùng QSvgRenderer trên QPainter với tọa độ logic, giữ tỷ lệ viewBox
+và căn giữa trong ô sidebar 18 px. Logo ghép hai lớp SVG, avatar dùng PNG
+gốc. QIcon vẫn phục vụ menu và khay. Không thay asset hoặc bố cục Figma.
+Cửa sổ thay đổi kích thước, khung nội dung 960 × 680 căn giữa hoặc cuộn.
+Đồng hồ, quota, thanh tiến trình và tooltip dùng cùng thời gian còn lại.
+Font ưu tiên Be Vietnam Pro, sau đó Segoe UI, Arial. Thiếu font ghi cảnh báo.
+
+Các chế độ chạy từ thư mục gốc
+    python -m agent.tray_ui.main --demo
+        Mô phỏng tại chỗ, bỏ qua FAMILIO_IPC_MODE, không kết nối Agent.
+    python -m agent.tray_ui.mock_agent
+    FAMILIO_IPC_MODE=tcp python -m agent.tray_ui.main --agent
+        Chạy hai lệnh ở hai terminal để thử Mock Agent trên macOS.
+    python -m agent.tray_ui.main --agent
+        Trên Windows mặc định dùng Named Pipe nếu không đặt FAMILIO_IPC_MODE.
+Giữ nguyên hành vi lệnh mặc định. Tiêu đề phân biệt chế độ, không xác nhận
+trạng thái kết nối thực. Không sửa Agent, IPC hoặc backend.
+
+Kiểm tra trên macOS
+- 6/6 test_dashboard.py đạt ở từng QT_SCALE_FACTOR 1, 1.25, 1.5, 1.75, 2, 3
+  với QT_QPA_PLATFORM=offscreen. Resize 740×510, 1150×800 và 960×680.
+- 5/5 test_tray_ui.py đạt với loopback. --demo --check-startup đạt khi
+  FAMILIO_IPC_MODE=pipe. git diff --check đạt.
+- Khay macOS thật hoạt động, đếm 4500 xuống 4499, ẩn, mở lại và thoát.
+  Có hai dòng “getApplicationProperty: called with invalid property” khi
+  mở lại, chưa xác định nguồn. Không thấy gián đoạn trong lần kiểm tra.
+- Khi bỏ nạp Be Vietnam Pro, Qt chọn Arial và có đủ glyph tiếng Việt mẫu.
+  Chưa thử trực tiếp Segoe UI, Windows hoặc chuyển giữa hai màn hình vật lý.
+
+2026-12-13 — Giai đoạn 2 · Hạn mức, lịch tuần, ngân sách riêng
+
+Chạy từ thư mục gốc
+    source .venv/bin/activate
+    python -m agent.tray_ui.main --demo
+
+Figma MCP đã trả ảnh và Design Context 5:355, 5:452 và 5:1507. Lượt đọc
+Design Context 5:258 bị giới hạn Starter. Đối chiếu metadata 5:258 với
+ảnh hạn mức có toast 5:1507. Bổ sung 8 SVG gốc. Giữ sidebar 7 mục.
+Mục Lịch sử dụng mở lịch tuần. Ngân sách thời gian mở menu con chọn
+Hạn mức hằng ngày hoặc Ngân sách thời gian. Thẻ Ngân sách hôm nay
+cũng mở hạn mức. Menu con là lựa chọn triển khai vì Figma đánh dấu
+cùng một mục sidebar cho cả hai trang. Đã sửa lỗi chữ chồng icon khi
+dùng QPushButton.setMenu bằng cách mở menu riêng với popup.
+
+MockAgentClient trong mock_dashboard.py chỉ mô phỏng cục bộ, không IPC.
+Trang chủ, đồng hồ, khay, quota và các trang mới dùng chung một client.
+Giờ máy xác định lịch, ngày thường 2 giờ, cuối tuần 3 giờ. Khi đổi ngày
+giá trị đã dùng về 0. Timer tiếp tục cập nhật lịch sau khi hết quota.
+Mẫu mô phỏng đang dùng Học tập, sắp hết khi còn tối đa 5 phút, hết ở 0.
+Danh mục bình thường hiện Chỉ xem theo Figma. Ngân sách riêng không cộng
+vào quota thiết bị. Lịch dùng 7 × 48 ô nửa giờ và cuộn theo cửa sổ.
+Thẻ dữ liệu, lịch và nút Chỉ xem hiển thị “Em không có quyền chỉnh sửa”
+trong 2500 ms. Không có thao tác ghi hoặc thay đổi chính sách.
+
+Kiểm tra trên macOS
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_dashboard.py
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_tray_ui.py
+    QT_QPA_PLATFORM=offscreen python -m agent.tray_ui.main --demo --check-startup
+9/9 bài Dashboard tại từng QT_SCALE_FACTOR 1, 1.25, 1.5, 1.75, 2 và 3.
+5/5 bài hồi quy Tray UI với loopback. Khởi tạo và git diff --check đạt.
+Đã xem ảnh render cả ba trang, thử menu và toast tự ẩn. Qt offscreen
+cảnh báo về raise, propagateSizeHints và keyboard grab. Chưa thử menu
+trên Windows thật. Không sửa IPC, Agent, enforcer, security hoặc backend.
+
+2026-12-13 — Giai đoạn 3 · Hoạt động, thông báo và nhật ký thay đổi
+
+Chạy từ thư mục gốc
+    source .venv/bin/activate
+    python -m agent.tray_ui.main --demo
+    FAMILIO_DEMO_STATE=offline python -m agent.tray_ui.main --demo
+Đổi offline thành loading, empty hoặc error để xem trạng thái tương ứng
+của ba trang mới. Loading và empty được giữ để kiểm tra giao diện. Nút
+Thử lại ở trạng thái offline/error khôi phục dữ liệu mock trong phiên.
+
+Figma MCP đã hết lượt Starter khi yêu cầu Design Context 5:549, 5:646,
+5:743 và 32:1791. Đã đọc lại metadata MCP của bốn frame lấy từ Page 1
+trước đó, gồm tên layer, kích thước, vị trí và nội dung. Không có ảnh mới
+để so khớp từng pixel. Dùng lại tài nguyên Figma sẵn có và 8 SVG Lucide
+trong assets/lucide, kèm LICENSE. Giữ nguyên theme.qss và submenu dọc.
+Chỉ thêm styles/records.qss cho các trang mới.
+
+Hoạt động lấy tổng, ứng dụng, website và phân bổ từ MockAgentClient.
+Thời gian dùng thiết bị sau khi hết ngân sách danh mục được mô phỏng
+trong nhóm Khác. Website là cách trình bày khác của cùng hoạt động.
+Thông báo có 2 mục chưa đọc ban đầu. Nhấn một hàng hoặc Đánh dấu tất cả
+đã đọc để đồng bộ badge. Trạng thái chỉ lưu trong bộ nhớ đến khi thoát.
+Nhật ký chỉ đọc dùng bản ghi bất biến. Nhấn hàng để mở/đóng chi tiết.
+Tìm không dấu theo nội dung, người thực hiện, IP, giá trị cũ và mới.
+Lọc theo loại và ngày có dữ liệu, mặc định 7 ngày qua. Đã sửa lỗi tra
+ngày trong QComboBox bằng khóa ISO. Thao tác sửa/xóa trên nhật ký và
+nhấn vùng chi tiết hiện toast 2500 ms. Chưa tích hợp dữ liệu Agent thật.
+
+Thay đổi trong agent/tray_ui
+    Mới: mock_records.py, pages/records.py, pages/activity.py,
+         pages/notifications.py, pages/history.py, styles/records.qss,
+         assets/lucide/ (globe, check, shield, search, list-filter, pause,
+         chevron-down, chevron-up và LICENSE).
+    Sửa: dashboard_window.py, mock_dashboard.py, components/dashboard.py,
+         components/sidebar.py.
+Ngoài UI đã cập nhật tests/test_dashboard.py và docs/TRAY_UI_DEV_LOG.txt.
+Không chỉnh Agent, backend, security hoặc IPC.
+
+Kiểm thử macOS, Python 3.11, PySide6, QT_QPA_PLATFORM=offscreen
+    python -m unittest discover -s tests -p test_dashboard.py
+    python -m unittest discover -s tests -p test_tray_ui.py
+    python -m agent.tray_ui.main --demo --check-startup
+13/13 bài Dashboard đạt tại mỗi QT_SCALE_FACTOR 1, 1.25, 1.5, 1.75, 2, 3.
+5/5 bài Tray UI cũ đạt với socket loopback. Đã xem ảnh render, thử đóng
+toast tự động, nhập và xóa ký tự tìm kiếm, khởi tạo app và git diff --check.
+Qt offscreen có cảnh báo về font alias, raise và propagateSizeHints.
+Chưa kiểm thử trực tiếp Windows. Nhật ký mô phỏng gồm bốn bản ghi.
+
+2026-12-13 — Giai đoạn 4 · Xin thêm 15 phút và cảnh báo của trẻ
+
+Chạy từ thư mục gốc sau khi source .venv/bin/activate
+    python -m agent.tray_ui.main --demo
+    python -m agent.tray_ui.main --demo --demo-result approved
+    python -m agent.tray_ui.main --demo --demo-result rejected
+    python -m agent.tray_ui.main --demo --demo-result error
+    python -m agent.tray_ui.main --demo --demo-remaining 600
+    python -m agent.tray_ui.main --demo --demo-remaining 65 --demo-result approved
+    python -m agent.tray_ui.main --demo --demo-restriction emergency
+
+--demo-remaining tính bằng giây. Dùng 600, 300, 60, 0 để thử tức thì.
+Dùng 65 rồi đóng Dashboard về khay để chờ cảnh báo sau 5 giây.
+--demo-restriction hỗ trợ outside, emergency và break. Tạm nghỉ nghĩa
+là tạm ngưng các giới hạn theo nội dung Figma. Đây là mô phỏng trạng
+thái hiển thị. Khi đang mô phỏng tạm nghỉ hoặc khóa khẩn cấp, ưu tiên
+thông báo đó thay vì nhắc hết giờ. Không điều khiển máy hoặc chính sách.
+Khi khởi động ngoài lịch, Trang chủ hiển thị trạng thái. Popup xuất hiện
+khi chuyển ra ngoài lịch hoặc khi dùng --demo-restriction outside.
+
+Nhấn Xin thêm 15 phút, nhập lời nhắn tối đa 200 ký tự, gửi hoặc hủy.
+Mặc định pending chờ trong phiên cho tới khi có phản hồi hoặc sang ngày.
+Kịch bản approved/rejected phản hồi sau khoảng 3–4 giây. Error mô phỏng
+mất kết nối liên tục. Thử lại giữ nội dung đã nhập. Không tự gửi lại.
+Dùng QTimer sẵn có của MockAgentClient. Duyệt thêm 900 giây chỉ trong
+dữ liệu mẫu hôm nay. Đổi ngày xóa phần thêm, không đổi hạn mức tuần.
+Trang chủ, quota, progress, đồng hồ, tooltip và thông báo lấy dữ liệu từ
+client. Popup 460 × 390 độc lập, đóng popup không thoát ứng dụng ở khay.
+Khi trễ nhiều ngưỡng cùng lúc chỉ hiện cảnh báo cấp thiết nhất.
+
+Figma MCP hết lượt Starter khi đọc lại 18:126 và 18:54. Dùng metadata MCP
+đã lấy cho 18:54/72/86/100/112/126/140/154/182/198/228/585, 32:1687
+và các biến thể Trang chủ. Đã xem lại ảnh gốc 18:54. Một số nội dung
+bị rút gọn trong metadata được diễn đạt lại. Chưa có frame con riêng cho
+tạm nghỉ. Không triển khai nút xác thực hoặc cài đặt của phụ huynh.
+
+Tạo agent/tray_ui/dialogs/child_alert.py và styles/child_alert.qss.
+Sửa main.py, dashboard_window.py, mock_dashboard.py, pages/home_page.py,
+pages/notifications.py trong agent/tray_ui, tests/test_dashboard.py và
+docs/TRAY_UI_DEV_LOG.txt. Giữ nguyên IPC, backend, Agent và các lớp bảo vệ.
+
+Kiểm tra trên macOS với Python 3.11 và PySide6
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_dashboard.py
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_tray_ui.py
+    QT_QPA_PLATFORM=offscreen python -m agent.tray_ui.main --demo --check-startup
+18/18 bài Dashboard đạt tại từng mức QT_SCALE_FACTOR 1, 1.25, 1.5, 1.75,
+2 và 3. 5/5 bài hồi quy đạt với socket loopback. git diff --check đạt.
+Thử khay macOS thật với 62 giây, đóng cửa sổ, xác nhận popup đã hiện ở
+60 giây, gửi yêu cầu, nhận duyệt, badge tăng lên 3, mở lại và thoát.
+macOS ghi getApplicationProperty: called with invalid property trong
+lúc chuyển cửa sổ, chưa rõ nguồn. Không ảnh hưởng kết quả kiểm tra.
+Windows 10/11 và các chính sách hiển thị cửa sổ của Windows chưa thử.
+
+2026-12-13 — Điều chỉnh popup Desktop giai đoạn 4
+Tách TimeWarning khỏi ChildAlert. Dùng một QWidget top-level 360 × 180,
+bo góc 16 px và lề 16 px theo availableGeometry của màn hình có con trỏ.
+WindowDoesNotAcceptFocus, WA_ShowWithoutActivating và NoFocus giữ focus
+khi cảnh báo hiện. Nút xin thêm giờ mở dialog riêng theo thao tác của trẻ.
+Mỗi ngưỡng thêm một mục chưa đọc vào trang Thông báo của Familio trong
+phiên demo. Không gửi thêm banner hệ điều hành. Không đổi Agent thật.
+Cảnh báo 10/5 phút tự ẩn sau 8/12 giây. Cảnh báo 1 phút được thay bởi
+thông báo hết giờ nếu chưa đóng. Khi được cộng thời gian, ẩn cảnh báo cũ.
+Thử nhanh bằng python -m agent.tray_ui.main --demo --demo-remaining 65
+rồi đóng Dashboard về khay. macOS thật đã hiện đủ 4 mốc với Dashboard ẩn,
+ô nhập thử giữ focus, ghi 4 thông báo và mở được dialog xin giờ.
+Lần thử tự đóng trên desktop bị gián đoạn bởi dialog xin giờ. Đo riêng
+offscreen được 8,02 và 12,02 giây. 20/20 test_dashboard.py đạt ở 100%
+và 200%. Chưa kiểm chứng trực tiếp Windows 10/11.
+
+2026-12-13 — Giai đoạn 5 · Cài đặt và xác thực phụ huynh trong bản mô phỏng
+
+Chạy từ thư mục gốc
+    source .venv/bin/activate
+    python -m agent.tray_ui.main --demo
+    FAMILIO_DEMO_UNINSTALL=failure python -m agent.tray_ui.main --demo
+    FAMILIO_DEMO_STATE=offline python -m agent.tray_ui.main --demo
+
+Figma MCP báo hết lượt Starter khi gọi Design Context cho 18:366, 18:240,
+18:326. Đọc lại metadata MCP đã lấy cho 18:366, 18:240, 18:258, 18:276,
+18:294, 18:308, 18:764, 18:326, 18:340 và 18:352. Giữ dialog 460×390,
+bổ sung dòng đồng bộ và phiên bản chính sách vào thẻ thiết bị. Thời gian
+khóa 15 phút theo yêu cầu, thay cho số 05:00 trong frame mẫu.
+
+Cài đặt mở từ sidebar và menu khay bản demo. Hệ điều hành lấy từ máy,
+tên thiết bị, phiên bản, kết nối, lần đồng bộ và chính sách là dữ liệu mẫu.
+MockAgentClient sở hữu MockParentAccess. Dùng chung đồng hồ monotonic
+và timer hiện có. Sau 5 lần sai, hai luồng cùng bị khóa 900 giây kể cả khi
+đóng/mở dialog. Trạng thái chỉ tồn tại trong phiên. UI nhận kết quả qua
+Qt Signals, xóa nội dung và lịch sử undo khi gửi, hủy, ẩn hoặc mất kết nối.
+Không ghi log đầu vào. Chỉ dùng dữ liệu thử, không nhập mật khẩu thật.
+Client thử nghiệm chỉ so sánh với vector mẫu, không dùng cho production.
+Bản đóng gói không cho chạy --demo. Luồng Agent cũ giữ nguyên.
+
+Xác thực quản lý chỉ hiển thị kết quả. Gỡ cài đặt yêu cầu xác thực riêng,
+xác nhận hậu quả rồi phát sự kiện mô phỏng success, failure hoặc cancelled.
+Thử lại sau lỗi phải xác thực lại. Không thực thi lệnh hệ thống, gỡ phần mềm,
+sửa backend, security, enforcer, IPC hay triển khai ứng dụng phụ huynh.
+
+Tạo trong agent/tray_ui: mock_parent_access.py, pages/settings.py,
+dialogs/parent_access.py và styles/settings.qss. Chỉnh main.py, tray_icon.py,
+components/sidebar.py, dashboard_window.py, mock_dashboard.py và
+styles/child_alert.qss. Cập nhật tests/test_dashboard.py và nhật ký này.
+
+Kiểm thử macOS, Python 3.11, PySide6 Qt Widgets
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_dashboard.py
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_tray_ui.py
+    QT_QPA_PLATFORM=offscreen python -m agent.tray_ui.main --demo --check-startup
+25/25 bài Dashboard đạt ở từng mức 100%, 125%, 150%, 175%, 200%, 300%.
+300% lần đầu gặp màn hình ảo rộng 267 px logic, nhỏ hơn popup 360 px.
+Đã kiểm tra cả neo trái khi quá hẹp và lề phải trên màn hình 2880×2040.
+Không thay đổi popup. 5/5 bài hồi quy Tray UI đạt với socket loopback.
+Đã kiểm tra ảnh render, đếm ngược bằng đồng hồ giả lập, mất kết nối,
+hủy, thất bại và thành công. --check-startup và git diff --check đạt.
+Chưa kiểm thử trực tiếp Windows 10/11 hoặc tích hợp xác thực Agent thật.
+
+2026-12-13 | Giai đoạn 6A — Tổng kiểm tra Child Dashboard & Tray UI
+=================================================================
+Đối chiếu thiết kế
+- File AupMQhns1dAsKmC1Uq5uC0, trang 0:1. MCP báo hết hạn mức Starter
+  khi đọc lại. Dùng metadata và ảnh MCP đã lấy ở các giai đoạn trước.
+  Có ảnh Dashboard, lịch, ngân sách, toast hạn mức, menu khay, xin giờ
+  và các trạng thái khay. Các frame khác chỉ đối chiếu theo metadata.
+- Render 8 trang từ widget thật. Canvas 960×680, sidebar 224, nội dung
+  736, lề 32, khoảng cách thẻ 16, bo thẻ 16, nút chính 10 px.
+  Be Vietnam Pro 4 độ đậm, màu chính #6366F1, nền active #EEF2FF.
+  Giữ submenu dọc, badge, popup Desktop 360×180, khóa thử lại 15 phút
+  và thông tin đồng bộ theo yêu cầu trước. Trang chủ dùng “Khung giờ
+  hiện tại” thay cho “Đang trong khung giờ” trong frame cảnh báo.
+  Không xác nhận khớp từng pixel với phiên bản Figma mới nhất.
+
+Lỗi phát hiện và thay đổi
+- Mục Thông báo bị vô hiệu hóa, Xem thời gian còn lại chỉ mở cửa sổ.
+  Dùng chung xử lý khôi phục cửa sổ và điều hướng đúng trang từ khay.
+- Timer tiếp tục chạy sau đóng hẳn. Dừng khi đóng, khởi động lại khi
+  hiện, tiếp tục chạy nếu chỉ ẩn vào khay. Dừng toast khi chuyển trang.
+- Bổ sung màu active cho SVG thiếu biến thể, giữ nguyên hình gốc.
+  Bỏ nhãn tiêu đề rỗng, căn tiêu đề thẻ nhỏ, chỉ đăng ký font một lần.
+- Ngân sách mẫu có thể vượt thời gian dùng ban đầu. Chuẩn hóa khi
+  tạo, đổi ngày và tua giờ. Dùng chung cách tính quota và định dạng
+  giờ phút. Loại bỏ import thừa và dữ liệu nhắc lại trong thông báo.
+- Khi có thông báo mới, giữ các hàng cũ và cập nhật chỉ số đánh dấu
+  đã đọc. Chỉ cập nhật kiểu khi trạng thái đọc thay đổi.
+- Tập trung đường dẫn và cache QSS theo vị trí package. Trước đây
+  build.ps1 chỉ đóng gói một PNG và một QSS, nay gồm assets và styles.
+  Giữ nguyên cách chọn giao diện khi chạy bản đóng gói.
+
+Bảng kiểm sau sửa
+Trạng thái       | Hạng mục                  | Kết quả
+PASS             | 8 trang, sidebar, submenu | Active đúng, căn giữa hoặc cuộn khi resize
+PASS             | Font, icon, DPI           | 31 SVG hợp lệ, thử 100/125/150/175/200/300%
+PASS             | Đồng hồ và tiến trình     | Một timer 1 giây, đồng bộ hạn mức, lịch và hoạt động
+PASS             | Khay macOS và popup       | Ẩn, mở đúng trang, giữ focus, 10/5/1/0 phút
+PASS             | Thông báo và nhật ký      | Badge, đọc, tìm, lọc, chi tiết và toast
+PASS             | Loading/empty/offline/error | Hoạt động, thông báo, nhật ký và chuyển về ready
+PASS             | Vòng đời Qt               | Không tăng widget hoặc kết nối trong phép thử dưới đây
+MOCK             | Dữ liệu và xin 15 phút    | Chờ, chống gửi trùng, duyệt, từ chối, lỗi và cập nhật quota
+MOCK             | Cài đặt và phụ huynh      | Sai 5 lần, khóa 15 phút, xác thực lại, hủy, gỡ thành công/lỗi
+MOCK             | Trạng thái hạn chế        | Chỉ mô phỏng hiển thị, không khóa hoặc gỡ thật
+FAIL             | Hồi quy còn lỗi           | 0/34 bài lỗi. Các lỗi phát hiện ban đầu đã sửa như trên
+NOT IMPLEMENTED  | Cửa sổ chi tiết khay      | 5:6, 18:485/503/521/539. Hiện có menu và tooltip
+NOT IMPLEMENTED  | Dialog riêng bản demo     | Chuẩn bị 18:168/557/571 và chặn app/web 18:214
+NOT IMPLEMENTED  | Dashboard mới với Agent   | --agent và bản đóng gói vẫn dùng giao diện tích hợp cũ
+
+Kiểm thử trên macOS, Python 3.11.18, PySide6 6.12.1
+- PYTHONPATH=tests QT_QPA_PLATFORM=offscreen python -m unittest test_dashboard test_tray_ui
+  34/34 đạt gồm 29 bài Dashboard và 5 bài Tray UI với mock cục bộ.
+  29/29 đạt ở mỗi mức QT_SCALE_FACTOR nêu trên. Kiểm tra thêm độ rộng
+  nhãn một dòng ở 4.500 và 60 giây, cùng 8 trạng thái ChildAlert.
+- --demo và --agent với --check-startup chạy được từ ngoài repo khi
+  PYTHONPATH trỏ tới repo. Kiểm tra import bằng AST và git diff --check đạt.
+- Thử khay thật macOS, kích hoạt QAction bằng Qt. Ô nhập thử trong
+  cùng ứng dụng giữ focus khi Dashboard ẩn. Popup trong availableGeometry,
+  10/5 phút tự ẩn với timer 8/12 giây, 1 phút chuyển sang hết giờ,
+  tạo 4 thông báo và mở được form xin giờ. Qt cảnh báo fallback Segoe UI
+  trên macOS. Font chính Be Vietnam Pro nạp được.
+- Sau 20 vòng qua 8 trang, đổi trạng thái và mở/hủy xin giờ, số widget
+  giữ ở 484, số receiver của 7 signal client và timeout không đổi.
+  Sau deleteLater, xử lý DeferredDelete và GC còn 0 widget. Thử thêm
+  4 vòng tạo/hủy không còn tham chiếu yếu sống. Chưa đo bộ nhớ dài hạn.
+  Mock giữ lịch sử thông báo suốt phiên, số hàng tăng theo số bản ghi.
+- Chưa chạy Windows 10/11 x64, build EXE, kiểm tra taskbar, fallback font
+  hoặc nhiều màn hình trên Windows. Không sửa Agent, IPC, backend,
+  security, enforcer hoặc storage. Dừng ở giai đoạn 6A.
+
+Tệp trong agent/tray_ui/ đã tác động ở 6A
+  main.py, resources.py, formatting.py, dashboard_window.py, tray_icon.py,
+  mock_dashboard.py, mock_records.py, components/dashboard.py,
+  components/sidebar.py, pages/home_page.py, pages/activity.py,
+  pages/limits.py, pages/notifications.py, pages/records.py, pages/settings.py,
+  dialogs/child_alert.py, dialogs/parent_access.py, dialogs/time_warning.py,
+  windows/build.ps1
+Kiểm thử và báo cáo
+  tests/test_dashboard.py, docs/TRAY_UI_DEV_LOG.txt

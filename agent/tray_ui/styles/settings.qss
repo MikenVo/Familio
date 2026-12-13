@@ -1,0 +1,8 @@
+#settingsPage #authenticate, #settingsPage #uninstall {
+    font-family: "Be Vietnam Pro", "Segoe UI", Arial;
+    font-size: 12px; font-weight: 600; border-radius: 10px; padding: 0;
+}
+#settingsPage #authenticate { color: white; background: #6366f1; border: none; }
+#settingsPage #authenticate:hover { background: #5558e6; }
+#settingsPage #uninstall { color: #b91c1c; background: white; border: 1px solid #fecaca; }
+#settingsPage #uninstall:hover { background: #fef2f2; }
