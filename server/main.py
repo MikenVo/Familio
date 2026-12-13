@@ -3,7 +3,6 @@ OGK-Server (v1.0)
 Chạy HTTPS/WSS trên cổng 8443.
 """
 
-import asyncio
 from contextlib import asynccontextmanager
 import csv
 import hashlib
@@ -86,7 +85,12 @@ app.add_middleware(RateLimitMiddleware)
 @app.exception_handler(HTTPException)
 async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
     detail = exc.detail if isinstance(exc.detail, dict) else {"error_code": "HTTP_ERROR", "message": str(exc.detail)}
-    return JSONResponse(status_code=exc.status_code, content=detail)
+    return JSONResponse(status_code=exc.status_code, content=detail, headers=exc.headers)
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    return {"status": "ok"}
 
 
 @app.exception_handler(RequestValidationError)
@@ -247,15 +251,15 @@ async def refresh(body: RefreshRequest) -> dict[str, Any]:
             (token_hash, body.device_id),
         ).fetchone()
 
+    if row is not None and row["device_status"] == "REVOKED":
+        raise HTTPException(
+            status_code=403,
+            detail={"error_code": "DEVICE_REVOKED", "message": "Device has been revoked"},
+        )
     if row is None or row["revoked"] != 0 or row["expires_at"] < now:
         raise HTTPException(
             status_code=401,
             detail={"error_code": "REFRESH_TOKEN_INVALID", "message": "Refresh token is invalid or expired"},
-        )
-    if row["device_status"] == "REVOKED":
-        raise HTTPException(
-            status_code=403,
-            detail={"error_code": "DEVICE_REVOKED", "message": "Device has been revoked"},
         )
 
     access_token, access_expires_at = create_access_token(body.device_id, int(row["child_id"]))
@@ -1123,7 +1127,7 @@ async def web_wipe_child_data(
     }
 
 
-# --- Admin Endpoint: Dispatch lệnh khẩn (Dual Delivery đường 1 — nội bộ nhóm) ---
+# --- Admin Endpoint: Dispatch lệnh khẩn (đã gắn xác thực Phụ huynh/Admin & chống CSRF/IDOR) ---
 class AdminDispatchRequest(BaseModel):
     device_id: str
     type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA"]
@@ -1131,22 +1135,62 @@ class AdminDispatchRequest(BaseModel):
 
 
 @app.post("/admin/dispatch")
-async def admin_dispatch(body: AdminDispatchRequest) -> dict[str, Any]:
+async def admin_dispatch(
+    body: AdminDispatchRequest,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
     """
-    Endpoint nội bộ: bắn lệnh vào đúng tiến trình Server đang chạy
-    để test Dual Delivery đường 1 (WebSocket < 5 giây).
-    KHÔNG yêu cầu JWT — chỉ dùng trong LAN nội bộ nhóm.
+    Endpoint điều phối lệnh khẩn qua Dual Delivery (WebSocket < 5 giây + Heartbeat fallback).
+    Đã gắn bắt buộc xác thực phiên Web (parent/admin), chống CSRF và chống IDOR.
     """
+    require_parent_or_admin(current_parent)
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT d.device_id, d.child_id, c.parent_id
+            FROM devices d
+            JOIN children c ON d.child_id = c.child_id
+            WHERE d.device_id = ?
+            """,
+            (body.device_id,),
+        ).fetchone()
+    if row is None or (current_parent["role"] != "admin" and row["parent_id"] != current_parent["parent_id"]):
+        raise HTTPException(
+            status_code=403,
+            detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
+        )
+
     result = await dispatch_command(body.device_id, body.type, body.payload)
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'ADMIN_DISPATCH', ?, NULL, ?, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                int(row["child_id"]),
+                client_ip,
+                json.dumps({"device_id": body.device_id, "type": body.type, "payload": body.payload}, ensure_ascii=False),
+                now,
+            ),
+        )
     return result
 
 
-# --- 1 WebSocket Endpoint (mục 3) ---
+# --- 1 WebSocket Endpoint (mục 3 - chuẩn RFC 6455 PING/PONG qua Uvicorn) ---
 @app.websocket("/api/v1/ws/agent")
 async def ws_agent(websocket: WebSocket) -> None:
     auth_header = websocket.headers.get("authorization", "")
     device, close_code = verify_ws_token(auth_header)
     if device is None:
+        # Theo chuẩn ASGI/Uvicorn: phải accept() trước rồi mới close(code=4001/4003)
+        # để gửi đúng WebSocket close code thay vì từ chối handshake bằng HTTP 403.
+        await websocket.accept()
         await websocket.close(code=close_code or 4001)
         return
 
@@ -1155,46 +1199,22 @@ async def ws_agent(websocket: WebSocket) -> None:
     ws_manager.register(device_id, websocket)
     try:
         while True:
+            raw_text = await websocket.receive_text()
             try:
-                raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
                 msg = json.loads(raw_text)
-                if msg.get("msg_type") == "ACK" and "command_id" in msg:
-                    ack_status = msg.get("status", "EXECUTED")
-                    if ack_status in ("EXECUTED", "FAILED"):
-                        mark_command_ack(
-                            device_id=device_id,
-                            command_id=int(msg["command_id"]),
-                            status=ack_status,
-                            executed_at=int(msg.get("executed_at", time.time())),
-                            detail=str(msg.get("detail", "")),
-                        )
-            except asyncio.TimeoutError:
-                # Gửi PING theo đúng mục 3 hợp đồng (30 giây/lần)
-                await websocket.send_json({"msg_type": "PING", "ts": int(time.time())})
-                # Chờ PONG trong 10 giây — nếu timeout KHÔNG đóng kết nối,
-                # chỉ log warning và tiếp tục vòng lặp (hợp đồng không yêu cầu Server đóng kết nối)
-                try:
-                    pong_text = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
-                    pong_msg = json.loads(pong_text)
-                    if pong_msg.get("msg_type") == "ACK" and "command_id" in pong_msg:
-                        ack_status = pong_msg.get("status", "EXECUTED")
-                        if ack_status in ("EXECUTED", "FAILED"):
-                            mark_command_ack(
-                                device_id=device_id,
-                                command_id=int(pong_msg["command_id"]),
-                                status=ack_status,
-                                executed_at=int(pong_msg.get("executed_at", time.time())),
-                                detail=str(pong_msg.get("detail", "")),
-                            )
-                except asyncio.TimeoutError:
-                    # Không nhận PONG trong 10s → Agent không hồi đáp → đóng kết nối
-                    # Agent sẽ tự reconnect theo Exponential Backoff (mục 3 contract)
-                    logger.warning("WS PING/PONG timeout device=%s — đóng kết nối", device_id)
-                    await websocket.close(code=1001)
-                    break
-                except json.JSONDecodeError:
-                    pass  # Bỏ qua gói PONG sai định dạng
-    except (WebSocketDisconnect, asyncio.TimeoutError, json.JSONDecodeError):
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("msg_type") == "ACK" and "command_id" in msg:
+                ack_status = msg.get("status", "EXECUTED")
+                if ack_status in ("EXECUTED", "FAILED"):
+                    mark_command_ack(
+                        device_id=device_id,
+                        command_id=int(msg["command_id"]),
+                        status=ack_status,
+                        executed_at=int(msg.get("executed_at", time.time())),
+                        detail=str(msg.get("detail", "")),
+                    )
+    except WebSocketDisconnect:
         pass
     finally:
         ws_manager.unregister(device_id, websocket)
@@ -1208,5 +1228,7 @@ if __name__ == "__main__":
         port=8443,
         ssl_keyfile=str(certs_dir / "server.key"),
         ssl_certfile=str(certs_dir / "server.crt"),
+        ws_ping_interval=30.0,
+        ws_ping_timeout=10.0,
         reload=False,
     )

@@ -18,6 +18,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 # Đảm bảo import được các module trong server/
 SERVER_DIR = Path(__file__).parent
@@ -201,8 +202,45 @@ def run_api_tests() -> None:
             assert ack_resp.status_code == 200 and ack_resp.json() == {"ok": True}
             print("[PASS] Test 5: Dual Delivery (WebSocket < 5s + Heartbeat fallback & REST ACK)")
 
+            # --- Test 6: GET /health + WebSocket Close Code 4001/4003 + Refresh REVOKED (403) ---
+            health_resp = client.get("/health")
+            assert health_resp.status_code == 200 and health_resp.json() == {"status": "ok"}
+
+            # Token sai/hết hạn phải nhận đúng WS close code 4001 (không phải HTTP 403)
+            with client.websocket_connect(
+                "/api/v1/ws/agent",
+                headers={"Authorization": "Bearer invalid-expired-token"},
+            ) as ws_bad:
+                try:
+                    ws_bad.receive_text()
+                    raise AssertionError("Kỳ vọng WS đóng với code 4001")
+                except WebSocketDisconnect as exc:
+                    assert exc.code == 4001, f"Kỳ vọng close code 4001, nhận {exc.code}"
+
+            # Thu hồi thiết bị (REVOKED + refresh_token revoked=1)
+            with database.get_connection() as conn:
+                conn.execute("UPDATE devices SET status = 'REVOKED' WHERE device_id = ?", (device_id,))
+                conn.execute("UPDATE refresh_tokens SET revoked = 1 WHERE device_id = ?", (device_id,))
+
+            # Thiết bị REVOKED kết nối WS phải nhận đúng close code 4003
+            with client.websocket_connect("/api/v1/ws/agent", headers=headers) as ws_revoked:
+                try:
+                    ws_revoked.receive_text()
+                    raise AssertionError("Kỳ vọng WS đóng với code 4003")
+                except WebSocketDisconnect as exc:
+                    assert exc.code == 4003, f"Kỳ vọng close code 4003, nhận {exc.code}"
+
+            # Thiết bị REVOKED gọi /api/v1/auth/refresh phải trả HTTP 403 DEVICE_REVOKED (không phải 401)
+            revoked_refresh = client.post(
+                "/api/v1/auth/refresh",
+                json={"device_id": device_id, "refresh_token": refresh_token},
+            )
+            assert revoked_refresh.status_code == 403, f"Kỳ vọng 403, nhận {revoked_refresh.status_code}: {revoked_refresh.text}"
+            assert revoked_refresh.json()["error_code"] == "DEVICE_REVOKED"
+            print("[PASS] Test 6: GET /health, WebSocket close code 4001/4003 & Refresh REVOKED trả 403")
+
 
 if __name__ == "__main__":
     test_1_tls_certs()
     run_api_tests()
-    print("\n=== TẤT CẢ 5 BÀI KIỂM THỬ HỢP ĐỒNG ĐỀU ĐẠT (100% PASS) ===")
+    print("\n=== TẤT CẢ 6 BÀI KIỂM THỬ HỢP ĐỒNG ĐỀU ĐẠT (100% PASS) ===")

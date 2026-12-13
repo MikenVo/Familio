@@ -42,7 +42,9 @@ def run_web_auth_tests() -> None:
                 json={"email": "parent@familio.local", "password": "Familio@2026!"},
             )
             assert locked.status_code == 429, f"Kỳ vọng 429 khi bị khóa, nhận {locked.status_code}: {locked.text}"
-            print("[PASS] Test 1: Khóa tạm 15 phút sau 5 lần đăng nhập sai")
+            retry_after = locked.headers.get("retry-after")
+            assert retry_after is not None and int(retry_after) > 0, f"Thiếu header Retry-After: {locked.headers}"
+            print("[PASS] Test 1: Khóa tạm 15 phút sau 5 lần đăng nhập sai (kèm header Retry-After)")
 
         # Dùng IP khác (hoặc DB mới) để test đăng nhập thành công + CSRF + logout
         database.DB_PATH = Path(tmp_dir) / "test_web_auth_2.db"
@@ -102,6 +104,7 @@ def run_web_auth_tests() -> None:
             )
             assert enroll_dev.status_code == 200, enroll_dev.text
             dev_id = enroll_dev.json()["device_id"]
+            dev_refresh_token = enroll_dev.json()["refresh_token"]
 
             devs_resp = client.get("/api/v1/web/children/3/devices")
             assert devs_resp.status_code == 200, devs_resp.text
@@ -112,7 +115,13 @@ def run_web_auth_tests() -> None:
                 headers={"X-CSRF-Token": csrf_token},
             )
             assert revoke_resp.status_code == 200 and revoke_resp.json()["status"] == "REVOKED"
-            print("[PASS] Test 5: Liệt kê thiết bị & thu hồi thiết bị (REVOKED)")
+            # Kiểm tra sau khi thu hồi, /api/v1/auth/refresh trả đúng 403 DEVICE_REVOKED
+            ref_revoked = client.post(
+                "/api/v1/auth/refresh",
+                json={"device_id": dev_id, "refresh_token": dev_refresh_token},
+            )
+            assert ref_revoked.status_code == 403 and ref_revoked.json()["error_code"] == "DEVICE_REVOKED", ref_revoked.text
+            print("[PASS] Test 5: Liệt kê thiết bị, thu hồi thiết bị (REVOKED) & refresh trả 403")
 
             # Lấy và cập nhật Policy từ xa -> kiểm tra tăng policy_version
             pol_get = client.get("/api/v1/web/children/3/policy")
@@ -209,12 +218,17 @@ def run_web_auth_tests() -> None:
             assert rep_after_wipe["period_duration_sec"] == 0
             print("[PASS] Test 12: Xóa toàn bộ dữ liệu trẻ trên Server + gửi lệnh WIPE_LOCAL_DATA")
 
-            # Test 13: Logout có CSRF -> 200, sau đó /me bị 401
+            # Test 13: Logout có CSRF -> 200, sau đó /me và /admin/dispatch đều bị 401
             logout_ok = client.post("/api/v1/web/auth/logout", headers={"X-CSRF-Token": csrf_token})
             assert logout_ok.status_code == 200, logout_ok.text
             me_after = client.get("/api/v1/web/auth/me")
             assert me_after.status_code == 401, me_after.text
-            print("[PASS] Test 13: Logout hủy phiên phía server")
+            unauth_admin = client.post(
+                "/admin/dispatch",
+                json={"device_id": dev_id, "type": "LOCK", "payload": {}},
+            )
+            assert unauth_admin.status_code == 401, unauth_admin.text
+            print("[PASS] Test 13: Logout hủy phiên phía server & chặn /admin/dispatch không xác thực")
 
             # Test 14: Phân quyền 3 vai trò (child-view & admin) + chống IDOR
             child_login = client.post(

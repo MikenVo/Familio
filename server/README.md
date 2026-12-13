@@ -25,6 +25,8 @@ python server\seed.py
 python server\main.py
 ```
 
+- **Health check:** `GET https://<SERVER_LAN_IP>:8443/health` → `{"status": "ok"}`
+- **Biến môi trường mẫu:** xem tệp `.env.example` ở thư mục gốc (`OGK_JWT_SECRET`, `OGK_CORS_ORIGINS`).
 - **Swagger UI (tài liệu API tương tác):** `https://<SERVER_LAN_IP>:8443/docs`
 - **Cấu hình CORS cho Frontend của V:** mặc định cho phép `localhost:5173`, `127.0.0.1:5173`, `localhost:3000`, `localhost:8443`. Có thể tùy chỉnh qua biến môi trường `OGK_CORS_ORIGINS` (phân tách bằng dấu phẩy).
 
@@ -68,12 +70,12 @@ python server\main.py
 
 ---
 
-## 4. Chạy bộ kiểm thử tự động (19/19 PASS)
+## 4. Chạy bộ kiểm thử tự động (20/20 PASS)
 
 ```powershell
-# 1. Kiểm thử hợp đồng Agent ↔ Server (5/5 PASS)
+# 1. Kiểm thử hợp đồng Agent ↔ Server (6/6 PASS, gồm WS close code 4001/4003, /health, Refresh REVOKED 403)
 .\.server-venv\Scripts\python.exe server\test_contract.py
 
-# 2. Kiểm thử xác thực Web, RBAC 3 vai trò, chống IDOR/CSRF, quản trị & báo cáo (14/14 PASS)
+# 2. Kiểm thử xác thực Web, RBAC 3 vai trò, chống IDOR/CSRF, Retry-After, quản trị & báo cáo (14/14 PASS)
 .\.server-venv\Scripts\python.exe server\test_web_auth.py
 ```

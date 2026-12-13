@@ -169,3 +169,24 @@ Hợp đồng tuân thủ: docs/api_contract_v1.md
 - `server/main.py` (`POST /api/v1/events/batch`): bổ sung kiểm tra `item.child_id == current_device["child_id"]` (trả 403 `CHILD_ID_MISMATCH`) để bịt triệt để lỗ hổng IDOR giả mạo `child_id`.
 - `server/requirements.txt`: bổ sung `httpx>=0.27.0` để chạy `test_contract.py` và `test_web_auth.py` ngay lập tức trên máy Windows sạch.
 - Chạy lại toàn bộ kiểm thử: `test_contract.py` 5/5 PASS & `test_web_auth.py` 14/14 PASS.
+
+--------------------------------------------------------------------------------
+[2026-12-13 14:19] [SERVER] Sửa 2 lỗi Blocker WebSocket và 3 điểm tinh chỉnh ghép nối Agent ↔ Server
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Cập nhật `server/main.py` (`ws_agent()` và `uvicorn.run()`):
+     + Gọi `await websocket.accept()` trước `await websocket.close(code=close_code or 4001)` để trả chính xác WebSocket close code `4001` / `4003` thay vì từ chối handshake bằng HTTP `403`.
+     + Gỡ bỏ vòng gửi JSON text `{"msg_type": "PING"}` tự chế; cấu hình WebSocket control frame PING/PONG chuẩn RFC 6455 qua `ws_ping_interval=30.0`, `ws_ping_timeout=10.0`.
+   - Cập nhật `server/main.py` (`refresh()`, `http_exception_handler()`, `health_check()`, `admin_dispatch()`):
+     + Đảo kiểm tra `row["device_status"] == "REVOKED"` lên trước trong `POST /api/v1/auth/refresh` để luôn trả `HTTP 403 (DEVICE_REVOKED)`.
+     + Truyền `headers=exc.headers` trong `http_exception_handler()` để bảo toàn header `Retry-After` khi trả `HTTP 429`.
+     + Thêm endpoint `GET /health` trả `{"status": "ok"}`, tạo tệp `.env.example` (`OGK_JWT_SECRET`, `OGK_CORS_ORIGINS`), và gắn xác thực `parent`/`admin` + chống CSRF/IDOR + `audit_logs` cho `POST /admin/dispatch`.
+   - Bổ sung kiểm thử hồi quy trong `server/test_contract.py` (Test 6) và `server/test_web_auth.py` (Test 1, 5, 13); cập nhật `server/README.md`.
+   - Kiểm chứng toàn bộ 10 tệp Python bằng `py_compile` (0 lỗi) và chạy bộ test tự động:
+     + `.\.server-venv\Scripts\python.exe server\test_contract.py`: PASS 6/6.
+     + `.\.server-venv\Scripts\python.exe server\test_web_auth.py`: PASS 14/14.
+
+2. Lý do thực hiện:
+   - Theo chuẩn ASGI/Uvicorn, đóng WebSocket trước khi `accept()` khiến Agent nhận HTTP `403` (`close_code=None`) thay vì `4001`, làm Agent hiểu nhầm token hết hạn là bị thu hồi thiết bị (`REVOKED`) và tự xóa DPAPI.
+   - Chuyển sang control frame `PING`/`PONG` chuẩn RFC 6455 trên Uvicorn đáp ứng đúng Mục 3 của Hợp đồng 1 (`docs/api_contract_v1.md`) và khắc phục hiện tượng rớt WebSocket mỗi 40 giây.
+   - Đảo thứ tự kiểm tra `REVOKED`, bảo toàn header `Retry-After`, bổ sung `/health`, `.env.example` và khóa xác thực `/admin/dispatch` giúp đáp ứng đầy đủ Mục 4 của Hợp đồng 1 và tiêu chuẩn bảo mật Mục F5 của Familio trước khi ghép nối liên phân hệ.
