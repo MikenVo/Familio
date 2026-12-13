@@ -15,8 +15,13 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from agent.network.auth_manager import (
+        CRYPTPROTECT_LOCAL_MACHINE,
+        CRYPTPROTECT_UI_FORBIDDEN,
         DEFAULT_AGENT_VERSION,
         DEFAULT_DPAPI_CREDENTIALS_PATH,
+        DPAPI_SCOPE_CURRENT_USER,
+        DPAPI_SCOPE_LOCAL_MACHINE,
+        VALID_DPAPI_SCOPES,
         AuthError,
         AuthManager,
         CredentialStorageError,
@@ -24,6 +29,9 @@ if TYPE_CHECKING:
         DpapiSecretStore,
         ReEnrollmentRequiredError,
         get_device_fingerprint,
+        get_dpapi_metadata_path,
+        normalize_dpapi_scope,
+        read_dpapi_scope_metadata,
     )
     from agent.network.command_dispatcher import (
         VALID_COMMAND_TYPES,
@@ -84,13 +92,21 @@ _TLS_CLIENT_EXPORTS: frozenset[str] = frozenset({
 _AUTH_MANAGER_EXPORTS: frozenset[str] = frozenset({
     "AuthError",
     "AuthManager",
+    "CRYPTPROTECT_LOCAL_MACHINE",
+    "CRYPTPROTECT_UI_FORBIDDEN",
     "CredentialStorageError",
     "DEFAULT_AGENT_VERSION",
     "DEFAULT_DPAPI_CREDENTIALS_PATH",
+    "DPAPI_SCOPE_CURRENT_USER",
+    "DPAPI_SCOPE_LOCAL_MACHINE",
     "DeviceRevokedError",
     "DpapiSecretStore",
     "ReEnrollmentRequiredError",
+    "VALID_DPAPI_SCOPES",
     "get_device_fingerprint",
+    "get_dpapi_metadata_path",
+    "normalize_dpapi_scope",
+    "read_dpapi_scope_metadata",
 })
 
 _COMMAND_DISPATCHER_EXPORTS: frozenset[str] = frozenset({

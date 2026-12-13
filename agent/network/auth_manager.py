@@ -54,9 +54,56 @@ from agent.network.tls_client import (
 
 logger = logging.getLogger(__name__)
 
-# Cờ chuẩn Windows DPAPI: chỉ bật CRYPTPROTECT_UI_FORBIDDEN (0x1),
-# TUYỆT ĐỐI KHÔNG dùng CRYPTPROTECT_LOCAL_MACHINE (0x4) để giữ phạm vi CURRENT_USER.
+# Cờ chuẩn Windows DPAPI:
+# - Mặc định giữ phạm vi CURRENT_USER (CRYPTPROTECT_UI_FORBIDDEN = 0x1) để bảo toàn 100% tương thích ngược.
+# - Khi chạy dưới Windows Service (LocalSystem) kết hợp khóa cứng NTFS ACL trên C:\ProgramData\Familio,
+#   cho phép chọn dpapi_scope="local_machine" (bật thêm CRYPTPROTECT_LOCAL_MACHINE = 0x4) kèm entropy ổn định
+#   để Admin chạy `--enroll --dpapi-scope local_machine` và LocalSystem giải mã đồng nhất.
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
+CRYPTPROTECT_LOCAL_MACHINE = 0x4
+
+DPAPI_SCOPE_CURRENT_USER = "current_user"
+DPAPI_SCOPE_LOCAL_MACHINE = "local_machine"
+VALID_DPAPI_SCOPES: frozenset[str] = frozenset({
+    DPAPI_SCOPE_CURRENT_USER,
+    DPAPI_SCOPE_LOCAL_MACHINE,
+})
+
+
+def normalize_dpapi_scope(dpapi_scope: str | None) -> str:
+    """Chuẩn hóa và kiểm tra hợp lệ tham số `dpapi_scope` (`current_user` | `local_machine`)."""
+    clean = (dpapi_scope or DPAPI_SCOPE_CURRENT_USER).strip().lower()
+    if clean not in VALID_DPAPI_SCOPES:
+        raise ValueError(
+            f"dpapi_scope không hợp lệ: {dpapi_scope!r}. "
+            "Chỉ chấp nhận 'current_user' hoặc 'local_machine'."
+        )
+    return clean
+
+
+def get_dpapi_metadata_path(file_path: Path | str) -> Path:
+    """Trả về đường dẫn tệp metadata phạm vi không chứa bí mật đi kèm tệp DPAPI."""
+    target = Path(file_path)
+    return target.with_name(f"{target.name}.meta.json")
+
+
+def read_dpapi_scope_metadata(file_path: Path | str) -> str | None:
+    """
+    Đọc metadata phạm vi DPAPI không chứa bí mật (`<dpapi_path>.meta.json`) nếu tồn tại.
+    Trả về `'current_user'`, `'local_machine'` hoặc `None` nếu không có / không hợp lệ.
+    """
+    meta_path = get_dpapi_metadata_path(file_path)
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            scope = raw.get("dpapi_scope")
+            if isinstance(scope, str) and scope.strip().lower() in VALID_DPAPI_SCOPES:
+                return scope.strip().lower()
+    except Exception:
+        return None
+    return None
 
 # Đường dẫn mặc định lưu tệp bí mật DPAPI của tầng mạng
 DEFAULT_DPAPI_CREDENTIALS_PATH: Path = DATA_DIR / "auth_credentials.dpapi"
@@ -169,11 +216,17 @@ def _default_device_name() -> str:
 
 class DpapiSecretStore:
     """
-    Kho lưu trữ thông tin xác thực nhạy cảm trên đĩa bằng Windows DPAPI
-    ở phạm vi `CURRENT_USER` (`CRYPTPROTECT_UI_FORBIDDEN = 0x1`).
+    Kho lưu trữ thông tin xác thực nhạy cảm trên đĩa bằng Windows DPAPI.
 
-    - Không bao giờ bật `CRYPTPROTECT_LOCAL_MACHINE` (`0x4`).
-    - Sử dụng `pOptionalEntropy` dẫn xuất từ `device_fingerprint` (`SHA-256(MachineGuid)`).
+    Hỗ trợ 2 phạm vi (`dpapi_scope`):
+    - `"current_user"` (mặc định — tương thích ngược 100%): dùng `CRYPTPROTECT_UI_FORBIDDEN (0x1)`
+      và entropy dẫn xuất từ `device_fingerprint`.
+    - `"local_machine"` (dành cho Windows Service `LocalSystem` kết hợp NTFS Protected DACL):
+      dùng `CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE (0x5)` kèm additional entropy
+      ổn định của ứng dụng + `device_fingerprint` để Admin đăng ký (`--enroll --dpapi-scope local_machine`)
+      và Service `LocalSystem` giải mã trơn tru.
+
+    Đảm bảo chung:
     - Luôn giải phóng `pbData` bằng `kernel32.LocalFree` trong `try...finally`.
     - Ghi file nguyên tử thông qua tệp tạm `.tmp` cùng thư mục rồi `os.replace`.
     - Chỉ lưu `device_id`, `refresh_token`, `policy_secret` (và metadata như
@@ -196,15 +249,22 @@ class DpapiSecretStore:
         file_path: Path | str = DEFAULT_DPAPI_CREDENTIALS_PATH,
         *,
         entropy: bytes | str | None = None,
+        dpapi_scope: str = DPAPI_SCOPE_CURRENT_USER,
     ) -> None:
         self.file_path: Path = Path(file_path)
+        self._dpapi_scope: str = normalize_dpapi_scope(dpapi_scope)
         self._lock = threading.RLock()
 
         if entropy is None:
             fp_hex = get_device_fingerprint()
-            self._entropy_bytes: bytes = hashlib.sha256(
-                f"Familio-DPAPI-CurrentUser-v1|{fp_hex}".encode("utf-8")
-            ).digest()
+            if self._dpapi_scope == DPAPI_SCOPE_LOCAL_MACHINE:
+                self._entropy_bytes: bytes = hashlib.sha256(
+                    f"Familio-DPAPI-LocalMachine-v1|{fp_hex}".encode("utf-8")
+                ).digest()
+            else:
+                self._entropy_bytes = hashlib.sha256(
+                    f"Familio-DPAPI-CurrentUser-v1|{fp_hex}".encode("utf-8")
+                ).digest()
         elif isinstance(entropy, str):
             self._entropy_bytes = entropy.encode("utf-8")
         elif isinstance(entropy, bytes):
@@ -214,8 +274,27 @@ class DpapiSecretStore:
         else:
             raise TypeError("entropy phải là bytes, str hoặc None.")
 
+    @property
+    def dpapi_scope(self) -> str:
+        """Phạm vi DPAPI hiện tại (`'current_user'` hoặc `'local_machine'`)."""
+        return self._dpapi_scope
+
+    @property
+    def _dpapi_flags(self) -> int:
+        if self._dpapi_scope == DPAPI_SCOPE_LOCAL_MACHINE:
+            return CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE
+        return CRYPTPROTECT_UI_FORBIDDEN
+
+    @property
+    def _scope_label(self) -> str:
+        return (
+            "LOCAL_MACHINE"
+            if self._dpapi_scope == DPAPI_SCOPE_LOCAL_MACHINE
+            else "CURRENT_USER"
+        )
+
     def __repr__(self) -> str:
-        return f"<DpapiSecretStore path={str(self.file_path)!r} scope='CURRENT_USER'>"
+        return f"<DpapiSecretStore path={str(self.file_path)!r} scope={self._scope_label!r}>"
 
     def exists(self) -> bool:
         """Kiểm tra tệp lưu trữ DPAPI có tồn tại trên đĩa hay không."""
@@ -223,8 +302,8 @@ class DpapiSecretStore:
 
     def encrypt_bytes(self, plaintext_bytes: bytes) -> bytes:
         """
-        Mã hóa `plaintext_bytes` bằng `CryptProtectData` với cờ
-        `CRYPTPROTECT_UI_FORBIDDEN = 0x1` (phạm vi `CURRENT_USER`) và `pOptionalEntropy`.
+        Mã hóa `plaintext_bytes` bằng `CryptProtectData` theo phạm vi `dpapi_scope`
+        (`CURRENT_USER` mặc định hoặc `LOCAL_MACHINE`) và `pOptionalEntropy`.
         """
         if not isinstance(plaintext_bytes, (bytes, bytearray)) or not plaintext_bytes:
             raise CredentialStorageError("Dữ liệu cần mã hóa DPAPI không được rỗng.")
@@ -234,8 +313,7 @@ class DpapiSecretStore:
         blob_entropy, _buf_entropy = _make_blob(self._entropy_bytes)
         blob_out = _DATA_BLOB()
 
-        # Chỉ dùng CRYPTPROTECT_UI_FORBIDDEN (0x1), tuyệt đối không dùng CRYPTPROTECT_LOCAL_MACHINE (0x4)
-        flags = CRYPTPROTECT_UI_FORBIDDEN
+        flags = self._dpapi_flags
         success = _crypt32.CryptProtectData(
             ctypes.byref(blob_in),
             "FamilioAgentCredentials",
@@ -248,7 +326,7 @@ class DpapiSecretStore:
         if not success:
             err_code = ctypes.GetLastError()
             raise CredentialStorageError(
-                f"Mã hóa Windows DPAPI (CURRENT_USER) thất bại (win32 error={err_code})."
+                f"Mã hóa Windows DPAPI ({self._scope_label}) thất bại (win32 error={err_code})."
             )
 
         try:
@@ -259,9 +337,8 @@ class DpapiSecretStore:
 
     def decrypt_bytes(self, ciphertext_bytes: bytes) -> bytes:
         """
-        Giải mã `ciphertext_bytes` bằng `CryptUnprotectData` với cờ
-        `CRYPTPROTECT_UI_FORBIDDEN = 0x1` và `pOptionalEntropy`.
-        Nếu dữ liệu bị sửa đổi hoặc hỏng -> ném `CredentialStorageError`.
+        Giải mã `ciphertext_bytes` bằng `CryptUnprotectData` theo phạm vi `dpapi_scope`
+        và `pOptionalEntropy`. Nếu dữ liệu bị sửa đổi hoặc hỏng -> ném `CredentialStorageError`.
         """
         if not isinstance(ciphertext_bytes, (bytes, bytearray)) or not ciphertext_bytes:
             raise CredentialStorageError("Dữ liệu mã hóa DPAPI bị rỗng hoặc không hợp lệ.")
@@ -271,7 +348,7 @@ class DpapiSecretStore:
         blob_entropy, _buf_entropy = _make_blob(self._entropy_bytes)
         blob_out = _DATA_BLOB()
 
-        flags = CRYPTPROTECT_UI_FORBIDDEN
+        flags = self._dpapi_flags
         success = _crypt32.CryptUnprotectData(
             ctypes.byref(blob_in),
             None,
@@ -284,8 +361,8 @@ class DpapiSecretStore:
         if not success:
             err_code = ctypes.GetLastError()
             raise CredentialStorageError(
-                "Giải mã Windows DPAPI (CURRENT_USER) thất bại: tệp tin đã bị chỉnh sửa, "
-                f"bị hỏng hoặc không thuộc người dùng/thiết bị này (win32 error={err_code})."
+                f"Giải mã Windows DPAPI ({self._scope_label}) thất bại: tệp tin đã bị chỉnh sửa, "
+                f"bị hỏng hoặc không khớp phạm vi/thiết bị này (win32 error={err_code})."
             )
 
         try:
@@ -387,6 +464,35 @@ class DpapiSecretStore:
                     f"Không thể ghi nguyên tử tệp DPAPI ({self.file_path}): {exc}"
                 ) from exc
 
+            # Ghi metadata phạm vi không chứa bí mật cho chế độ local_machine (hoặc dọn metadata cũ)
+            meta_path = get_dpapi_metadata_path(self.file_path)
+            if self._dpapi_scope == DPAPI_SCOPE_LOCAL_MACHINE:
+                meta_tmp = meta_path.with_name(
+                    f"{meta_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
+                try:
+                    meta_bytes = json.dumps(
+                        {"dpapi_scope": self._dpapi_scope, "version": 1},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    with open(meta_tmp, "wb") as mf:
+                        mf.write(meta_bytes)
+                        mf.flush()
+                        os.fsync(mf.fileno())
+                    os.replace(meta_tmp, meta_path)
+                except OSError:
+                    try:
+                        if meta_tmp.exists():
+                            meta_tmp.unlink()
+                    except OSError:
+                        pass
+            elif meta_path.exists():
+                try:
+                    meta_path.unlink()
+                except OSError:
+                    pass
+
     # Bí danh tương thích
     save_credentials = save
 
@@ -476,6 +582,13 @@ class DpapiSecretStore:
         Trả về True nếu đã xóa tệp, False nếu tệp không tồn tại.
         """
         with self._lock:
+            meta_path = get_dpapi_metadata_path(self.file_path)
+            if meta_path.exists():
+                try:
+                    meta_path.unlink()
+                except OSError:
+                    pass
+
             if not self.file_path.exists():
                 return False
             try:
@@ -529,6 +642,7 @@ class AuthManager:
         *,
         secret_store: DpapiSecretStore | None = None,
         dpapi_path: Path | str = DEFAULT_DPAPI_CREDENTIALS_PATH,
+        dpapi_scope: str = DPAPI_SCOPE_CURRENT_USER,
         cert_path: Path | str = DEFAULT_ROOT_CA_CERT_PATH,
         pin_path: Path | str | None = DEFAULT_ROOT_CA_PIN_PATH,
         expected_sha256: str | None = None,
@@ -540,7 +654,7 @@ class AuthManager:
         self._store: DpapiSecretStore = (
             secret_store
             if secret_store is not None
-            else DpapiSecretStore(file_path=dpapi_path)
+            else DpapiSecretStore(file_path=dpapi_path, dpapi_scope=dpapi_scope)
         )
         self._cert_path = Path(cert_path)
         self._pin_path = Path(pin_path) if pin_path is not None else None
@@ -608,6 +722,11 @@ class AuthManager:
     def secret_store(self) -> DpapiSecretStore:
         """Trả về đối tượng `DpapiSecretStore` đang sử dụng."""
         return self._store
+
+    @property
+    def dpapi_scope(self) -> str:
+        """Trả về phạm vi DPAPI đang sử dụng (`'current_user'` hoặc `'local_machine'`)."""
+        return self._store.dpapi_scope
 
     @property
     def is_enrolled(self) -> bool:
@@ -1142,6 +1261,15 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_DPAPI_CREDENTIALS_PATH),
         help="Đường dẫn tệp lưu trữ DPAPI (mặc định: C:\\ProgramData\\Familio\\auth_credentials.dpapi).",
     )
+    parser.add_argument(
+        "--dpapi-scope",
+        choices=(DPAPI_SCOPE_CURRENT_USER, DPAPI_SCOPE_LOCAL_MACHINE),
+        default=None,
+        help=(
+            "Phạm vi mã hóa Windows DPAPI: 'current_user' (mặc định) hoặc 'local_machine' "
+            "(dành cho Windows Service chạy dưới LocalSystem)."
+        ),
+    )
     return parser
 
 
@@ -1176,22 +1304,27 @@ def main(argv: list[str] | None = None) -> int:
             if not args.server:
                 print("[LỖI] Vui lòng chỉ định --server <URL> khi dùng --enroll.", file=sys.stderr)
                 return 2
+            enroll_scope = normalize_dpapi_scope(args.dpapi_scope)
             with AuthManager(
                 server_url=args.server,
                 dpapi_path=args.dpapi_path,
+                dpapi_scope=enroll_scope,
             ) as mgr:
                 result = mgr.enroll(
                     server_url=args.server,
                     enroll_code=args.enroll,
                     device_name=args.device_name,
                 )
+                scope_label = enroll_scope.upper()
                 print(
                     f"[ENROLL OK] Ghép đôi thành công | device_id={result['device_id']} | "
-                    f"child_id={result['child_id']} | Đã lưu DPAPI (CURRENT_USER) an toàn."
+                    f"child_id={result['child_id']} | Đã lưu DPAPI ({scope_label}) an toàn."
                 )
 
         if args.status:
-            store = DpapiSecretStore(file_path=args.dpapi_path)
+            detected_scope = args.dpapi_scope or read_dpapi_scope_metadata(args.dpapi_path)
+            status_scope = normalize_dpapi_scope(detected_scope)
+            store = DpapiSecretStore(file_path=args.dpapi_path, dpapi_scope=status_scope)
             if not store.exists():
                 print("[STATUS] Chưa ghép đôi (không tìm thấy tệp credential DPAPI).")
                 return 0
@@ -1202,6 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[STATUS] Đã ghép đôi hợp lệ | device_id={loaded.get('device_id')} | "
                 f"server_url={loaded.get('server_url', 'N/A')} | "
+                f"dpapi_scope={status_scope} | "
                 "Credential DPAPI: HỢP LỆ (token đã được ẩn bảo mật)."
             )
 

@@ -38,6 +38,7 @@ _SUBMODULES: frozenset[str] = frozenset({
     "main",
     "network",
     "security",
+    "service",
     "storage",
 })
 

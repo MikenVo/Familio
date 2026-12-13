@@ -43,11 +43,14 @@ from agent.enforcer.screentime import ScreenTimeEnforcer
 from agent.ipc.pipe_server import DEFAULT_PIPE_NAME, IpcPipeServer
 from agent.network.auth_manager import (
     DEFAULT_DPAPI_CREDENTIALS_PATH,
+    DPAPI_SCOPE_CURRENT_USER,
+    DPAPI_SCOPE_LOCAL_MACHINE,
     AuthError,
     AuthManager,
     CredentialStorageError,
     DeviceRevokedError,
     ReEnrollmentRequiredError,
+    normalize_dpapi_scope,
 )
 from agent.network.command_dispatcher import CommandDispatcher
 from agent.network.sync_client import SyncClient
@@ -135,6 +138,7 @@ class FamilioAgentDaemon:
         pipe_name: str = DEFAULT_PIPE_NAME,
         db_path: Path | str = DB_PATH,
         dpapi_path: Path | str = DEFAULT_DPAPI_CREDENTIALS_PATH,
+        dpapi_scope: str = DPAPI_SCOPE_CURRENT_USER,
         cert_path: Path | str = DEFAULT_ROOT_CA_CERT_PATH,
         pin_path: Path | str | None = DEFAULT_ROOT_CA_PIN_PATH,
         dns_host: str = "127.0.0.1",
@@ -169,6 +173,7 @@ class FamilioAgentDaemon:
         self.pipe_name: str = str(pipe_name).strip() or DEFAULT_PIPE_NAME
         self.db_path: Path = Path(db_path)
         self.dpapi_path: Path = Path(dpapi_path)
+        self.dpapi_scope: str = normalize_dpapi_scope(dpapi_scope)
         self.cert_path: Path = Path(cert_path)
         self.pin_path: Path | None = Path(pin_path) if pin_path is not None else None
         self.dns_host: str = str(dns_host).strip() or "127.0.0.1"
@@ -529,6 +534,7 @@ class FamilioAgentDaemon:
                 self.auth_manager = AuthManager(
                     server_url=self.server_url,
                     dpapi_path=self.dpapi_path,
+                    dpapi_scope=self.dpapi_scope,
                     cert_path=self.cert_path,
                     pin_path=self.pin_path,
                 )
@@ -1169,6 +1175,15 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help=f"Đường dẫn tệp lưu trữ DPAPI (mặc định: {DEFAULT_DPAPI_CREDENTIALS_PATH}).",
     )
     parser.add_argument(
+        "--dpapi-scope",
+        choices=(DPAPI_SCOPE_CURRENT_USER, DPAPI_SCOPE_LOCAL_MACHINE),
+        default=DPAPI_SCOPE_CURRENT_USER,
+        help=(
+            "Phạm vi mã hóa Windows DPAPI: 'current_user' (mặc định) hoặc "
+            "'local_machine' (dùng chung cho Windows Service LocalSystem)."
+        ),
+    )
+    parser.add_argument(
         "--cert-path",
         metavar="PATH",
         type=str,
@@ -1218,6 +1233,7 @@ def main(argv: list[str] | None = None) -> int:
         pipe_name=str(args.pipe_name),
         db_path=Path(args.db_path),
         dpapi_path=Path(args.dpapi_path),
+        dpapi_scope=str(args.dpapi_scope),
         cert_path=Path(args.cert_path),
         pin_path=Path(args.pin_path),
         dns_port=args.dns_port,
