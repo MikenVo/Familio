@@ -22,11 +22,13 @@ và vòng đời xác thực Token theo Hợp đồng 1 (`docs/api_contract_v1.m
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import platform
@@ -34,6 +36,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 from typing import Any
 import winreg
 
@@ -111,9 +114,78 @@ DEFAULT_DPAPI_CREDENTIALS_PATH: Path = DATA_DIR / "auth_credentials.dpapi"
 # Phiên bản Agent mặc định gửi trong /api/v1/enroll
 DEFAULT_AGENT_VERSION = "1.0.0"
 
+# Cấu hình xử lý HTTP 429 (Retry-After) theo Mục 4 Hợp đồng 1
+DEFAULT_RATE_LIMIT_BACKOFF_SEC: float = 5.0
+MAX_RETRY_AFTER_SEC: float = 300.0
+
+
+def parse_retry_after(
+    headers: Any,
+    *,
+    default_sec: float = DEFAULT_RATE_LIMIT_BACKOFF_SEC,
+    max_sec: float = MAX_RETRY_AFTER_SEC,
+) -> float:
+    """
+    Đọc và phân tích header `Retry-After` (không phân biệt chữ hoa/thường) khi gặp HTTP 429:
+    - Chấp nhận số giây dương hợp lệ (`> 0`, hữu hạn), giới hạn trần an toàn tối đa `max_sec` (`300.0s`).
+    - Nếu thiếu header, rỗng, <= 0, NaN/Inf hoặc sai định dạng -> trả về `default_sec` (cũng giới hạn trần `max_sec`).
+    """
+    cap = max(0.0, float(max_sec))
+    fallback = min(max(0.0, float(default_sec)), cap) if cap > 0.0 else 0.0
+    if headers is None:
+        return fallback
+
+    raw_val: Any = None
+    try:
+        if hasattr(headers, "items") and callable(headers.items):
+            for k, v in headers.items():
+                if str(k).strip().lower() == "retry-after":
+                    raw_val = v
+                    break
+        elif isinstance(headers, dict):
+            for k, v in headers.items():
+                if str(k).strip().lower() == "retry-after":
+                    raw_val = v
+                    break
+    except Exception:
+        return fallback
+
+    if raw_val is None:
+        return fallback
+
+    raw_str = str(raw_val).strip()
+    if not raw_str:
+        return fallback
+
+    try:
+        parsed = float(raw_str)
+    except (TypeError, ValueError):
+        return fallback
+
+    if math.isnan(parsed) or math.isinf(parsed) or parsed <= 0.0:
+        return fallback
+
+    return min(parsed, cap) if cap > 0.0 else parsed
+
 
 class AuthError(Exception):
     """Ngoại lệ cơ sở cho các lỗi xác thực và phiên làm việc của Agent."""
+
+
+class RateLimitedError(AuthError):
+    """
+    Ngoại lệ ném ra khi Server trả về HTTP 429 (`Too Many Requests`).
+    Mang kèm thời gian cần tạm hoãn `retry_after_sec` đã parse an toàn từ header `Retry-After`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_sec: float = DEFAULT_RATE_LIMIT_BACKOFF_SEC,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_sec: float = float(retry_after_sec)
 
 
 class CredentialStorageError(AuthError):
@@ -650,6 +722,11 @@ class AuthManager:
         http_client: PinnedHttpxClient | None = None,
         timeout: httpx.Timeout | float | None = DEFAULT_HTTPX_TIMEOUT,
         device_fingerprint_fn: Any = get_device_fingerprint,
+        rate_limit_default_sec: float = DEFAULT_RATE_LIMIT_BACKOFF_SEC,
+        rate_limit_max_sec: float = MAX_RETRY_AFTER_SEC,
+        retry_on_429: bool = False,
+        sleep_fn: Callable[[float], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self._store: DpapiSecretStore = (
             secret_store
@@ -662,6 +739,12 @@ class AuthManager:
         self._ssl_context = ssl_context
         self._timeout = timeout
         self._device_fingerprint_fn = device_fingerprint_fn
+        self.rate_limit_default_sec: float = max(0.0, float(rate_limit_default_sec))
+        self.rate_limit_max_sec: float = max(0.0, float(rate_limit_max_sec))
+        self.retry_on_429: bool = bool(retry_on_429)
+        self._sleep_fn: Callable[[float], None] | None = sleep_fn
+        self._stop_event: threading.Event | None = stop_event
+        self.last_retry_after_sec: float | None = None
 
         # Lock đồng bộ cho luồng refresh token (Double-Checked Locking)
         self._refresh_lock = threading.Lock()
@@ -894,6 +977,23 @@ class AuthManager:
                 f"Ghép đôi thất bại (HTTP 403 - {err_code or 'FORBIDDEN'}): {msg}"
             )
 
+        if response.status_code == 429:
+            retry_after = parse_retry_after(
+                response.headers,
+                default_sec=self.rate_limit_default_sec,
+                max_sec=self.rate_limit_max_sec,
+            )
+            self.last_retry_after_sec = retry_after
+            err_code, msg = self._parse_error_payload(response)
+            logger.warning(
+                "[RATE LIMIT 429] /api/v1/enroll bị giới hạn tần suất (Retry-After=%.1fs).",
+                retry_after,
+            )
+            raise RateLimitedError(
+                f"Ghép đôi bị giới hạn tần suất (HTTP 429 {err_code}, chờ {retry_after:.1f}s): {msg}",
+                retry_after_sec=retry_after,
+            )
+
         if response.status_code != 200:
             err_code, msg = self._parse_error_payload(response)
             raise AuthError(
@@ -1022,6 +1122,24 @@ class AuthManager:
                 f"Thiết bị đã bị thu hồi khi làm mới token (HTTP 403 {err_code}): {msg}"
             )
 
+        if response.status_code == 429:
+            retry_after = parse_retry_after(
+                response.headers,
+                default_sec=self.rate_limit_default_sec,
+                max_sec=self.rate_limit_max_sec,
+            )
+            self.last_retry_after_sec = retry_after
+            err_code, msg = self._parse_error_payload(response)
+            logger.warning(
+                "[RATE LIMIT 429] /api/v1/auth/refresh bị giới hạn tần suất (Retry-After=%.1fs).",
+                retry_after,
+            )
+            # Lưu ý: HTTP 429 tuyệt đối KHÔNG được xóa DPAPI
+            raise RateLimitedError(
+                f"Làm mới token bị giới hạn tần suất (HTTP 429 {err_code}, chờ {retry_after:.1f}s): {msg}",
+                retry_after_sec=retry_after,
+            )
+
         if response.status_code != 200:
             err_code, msg = self._parse_error_payload(response)
             # Lưu ý: Lỗi 5xx không được xóa DPAPI
@@ -1134,10 +1252,54 @@ class AuthManager:
             return "ws://" + http_url[len("http://") :]
         return f"wss://{http_url}"
 
+    def _wait_interruptible(
+        self,
+        delay_sec: float,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """
+        Chờ trong `delay_sec` giây mà vẫn tôn trọng `stop_event` (trả về `False` nếu bị hủy sớm).
+        """
+        wait_s = max(0.0, float(delay_sec))
+        ev = stop_event if stop_event is not None else self._stop_event
+        if wait_s <= 0.0:
+            return not (ev is not None and ev.is_set())
+        if self._sleep_fn is not None:
+            if ev is not None and ev.is_set():
+                return False
+            self._sleep_fn(wait_s)
+            return not (ev is not None and ev.is_set())
+        if ev is not None:
+            interrupted = ev.wait(timeout=wait_s)
+            return not interrupted
+        time.sleep(wait_s)
+        return True
+
+    def _annotate_429_response(self, response: httpx.Response) -> float:
+        """Parse header `Retry-After` cho phản hồi HTTP 429 và gắn `retry_after_sec` lên response."""
+        retry_after = parse_retry_after(
+            response.headers,
+            default_sec=self.rate_limit_default_sec,
+            max_sec=self.rate_limit_max_sec,
+        )
+        self.last_retry_after_sec = retry_after
+        try:
+            setattr(response, "retry_after_sec", retry_after)
+        except Exception:
+            pass
+        logger.warning(
+            "[RATE LIMIT 429] Máy chủ giới hạn tần suất (Retry-After=%.1fs).",
+            retry_after,
+        )
+        return retry_after
+
     def request(
         self,
         method: str,
         path: str,
+        *,
+        retry_on_429: bool | None = None,
+        stop_event: threading.Event | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
         """
@@ -1153,7 +1315,11 @@ class AuthManager:
            - Nếu sau khi thử lại 1 lần vẫn nhận `401`, không lặp tiếp mà trả về response / ném lỗi.
         2. **HTTP 403 (`REVOKED` theo Hợp đồng 1):**
            - Dừng hẳn retry, xóa sạch tệp DPAPI và token trên RAM, ném `DeviceRevokedError`.
-        3. **Lỗi mạng tạm thời (`Timeout`, `ConnectError`, HTTP `5xx`):**
+        3. **HTTP 429 (`Too Many Requests` theo Hợp đồng 1):**
+           - Đọc header `Retry-After` (không phân biệt hoa/thường, giới hạn trần `300.0s`, fallback
+             về `rate_limit_default_sec` nếu thiếu/sai định dạng) và gắn `response.retry_after_sec`.
+           - Nếu `retry_on_429=True`, chờ tạm hoãn an toàn (tôn trọng `stop_event`) rồi thử lại 1 lần.
+        4. **Lỗi mạng tạm thời (`Timeout`, `ConnectError`, HTTP `5xx`):**
            - Tuyệt đối KHÔNG xóa tệp DPAPI cục bộ.
         """
         self._ensure_credentials_loaded()
@@ -1213,7 +1379,34 @@ class AuthManager:
                     f"Thiết bị đã bị thu hồi quyền ghép đôi (HTTP 403 {err_code or 'REVOKED'}): {msg}"
                 )
 
+            if retry_response.status_code == 429:
+                self._annotate_429_response(retry_response)
+
             return retry_response
+
+        # Trường hợp 3: Vượt giới hạn tần suất (HTTP 429 Too Many Requests)
+        if response.status_code == 429:
+            retry_after = self._annotate_429_response(response)
+            should_retry = (
+                self.retry_on_429 if retry_on_429 is None else bool(retry_on_429)
+            )
+            if should_retry and self._wait_interruptible(
+                retry_after, stop_event=stop_event
+            ):
+                retry_response = client.request(
+                    method.upper(), url, headers=headers, **kwargs
+                )
+                if retry_response.status_code == 403 and self._is_revoked_403(
+                    retry_response
+                ):
+                    err_code, msg = self._parse_error_payload(retry_response)
+                    self.clear_session()
+                    raise DeviceRevokedError(
+                        f"Thiết bị đã bị thu hồi quyền ghép đôi (HTTP 403 {err_code or 'REVOKED'}): {msg}"
+                    )
+                if retry_response.status_code == 429:
+                    self._annotate_429_response(retry_response)
+                return retry_response
 
         return response
 

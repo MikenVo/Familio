@@ -461,6 +461,7 @@ class IpcPipeServer:
         self._last_tray_seen_mono: float | None = None
         self._last_reported_idle_sec: float | None = None
         self._last_idle_report_mono: float | None = None
+        self._last_extra_time_request_id: str | None = None
 
         if auto_wire_enforcer_callbacks:
             self.attach_enforcer_callbacks()
@@ -1417,8 +1418,12 @@ class IpcPipeServer:
                     float(self.app_controller.get_group_used_sec(g_name)),
                 )
                 used_s = round(max(0.0, float(raw_g_used)), 2)
-                limit_s = int(g_cfg.limit_sec)
-                rem_s = round(max(0.0, float(limit_s) - used_s), 2)
+                limit_s = int(g_cfg.limit_sec) if g_cfg.limit_sec is not None else None
+                rem_s = (
+                    round(max(0.0, float(limit_s) - used_s), 2)
+                    if limit_s is not None
+                    else None
+                )
                 exhausted = g_name in getattr(
                     self.app_controller, "_group_exhausted_today", set()
                 )
@@ -1426,7 +1431,9 @@ class IpcPipeServer:
                     "used_sec": used_s,
                     "limit_sec": limit_s,
                     "remaining_sec": rem_s,
-                    "exceeded": bool(used_s >= limit_s or exhausted),
+                    "exceeded": bool(
+                        (limit_s is not None and used_s >= limit_s) or exhausted
+                    ),
                     "kill_on_lock": bool(g_cfg.kill_on_lock),
                 }
 
@@ -1509,6 +1516,36 @@ class IpcPipeServer:
 
         return device_id, child_id, policy_id
 
+    def consume_last_extra_time_request_id(self) -> str | None:
+        """Lấy và xóa `request_id` xin thêm giờ gần nhất để gắn vào sự kiện `extra_time_result`."""
+        with self._state_lock:
+            req_id = self._last_extra_time_request_id
+            self._last_extra_time_request_id = None
+            return req_id
+
+    @staticmethod
+    def _format_unlock_request_subject(
+        request_id: str,
+        requested_minutes: int,
+        reason_clean: str,
+        *,
+        max_len: int = 120,
+    ) -> str:
+        """
+        Định dạng trường `subject` của sự kiện `unlock_request` (giữ đúng 7 trường chuẩn F3):
+        - Nếu có lý do (`reason_clean` không rỗng): `{request_id}:{requested_minutes}m:{clean_reason}`,
+          loại bỏ ký tự xuống dòng/khoảng trắng thừa, khử `://` và cắt gọn tối đa `max_len` (~120) ký tự.
+        - Nếu lý do rỗng: `{request_id}:{requested_minutes}m`.
+        """
+        prefix = f"{request_id}:{int(requested_minutes)}m"
+        single_line_reason = " ".join(reason_clean.split()).replace("://", "_")
+        if not single_line_reason:
+            return prefix[:max_len]
+        combined = f"{prefix}:{single_line_reason}"
+        if len(combined) > max_len:
+            return combined[:max_len].rstrip()
+        return combined
+
     def _handle_request_extra_time(
         self,
         req_id: str,
@@ -1577,7 +1614,12 @@ class IpcPipeServer:
             else int(_to_utc7_datetime(self.wall_time_fn()).timestamp())
         )
 
-        # Ghi nhận sự kiện unlock_request vào hàng đợi SQLite cục bộ
+        # Ghi nhận sự kiện unlock_request vào hàng đợi SQLite cục bộ (giữ đúng 7 trường chuẩn F3)
+        subject_str = self._format_unlock_request_subject(
+            request_id=request_id,
+            requested_minutes=requested_minutes,
+            reason_clean=reason_clean,
+        )
         if self.storage is not None:
             device_id, child_id, policy_id = self._resolve_device_identity_safe()
             self.storage.enqueue_event(
@@ -1585,7 +1627,7 @@ class IpcPipeServer:
                 device_id=device_id,
                 child_id=child_id,
                 event_type="unlock_request",
-                subject=f"{request_id}:{requested_minutes}m",
+                subject=subject_str,
                 duration_sec=int(requested_minutes) * 60,
                 policy_id=policy_id,
             )
@@ -1622,6 +1664,8 @@ class IpcPipeServer:
 
         with self._rate_lock:
             self._last_extra_time_mono = now_mono
+        with self._state_lock:
+            self._last_extra_time_request_id = request_id
 
         return _build_ok_response(
             req_id,
@@ -1857,6 +1901,8 @@ class IpcPipeServer:
             )
             suffix = f" nhóm {group_label}" if group_label else ""
             msg = f"Ứng dụng {clean_app} đã bị đóng do vượt hạn mức thời gian{suffix}."
+        elif clean_reason == "allowlist_not_permitted":
+            msg = f"Ứng dụng {clean_app} đã bị đóng vì không nằm trong danh sách cho phép (Allowlist)."
         else:
             msg = f"Ứng dụng {clean_app} đã bị đóng theo chính sách bảo vệ của phụ huynh."
         return self.broadcast_event(

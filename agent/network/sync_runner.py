@@ -175,6 +175,30 @@ def _print_cycle_summary(
     print("-" * 76)
 
 
+def _sync_device_identity_to_storage(
+    storage: LocalStorage,
+    auth_mgr: AuthManager,
+) -> bool:
+    """
+    Đồng bộ thông tin định danh thiết bị (`device_id`, `child_id`, `refresh_token`,
+    `policy_secret`) từ `AuthManager` sang bảng `device_config` của `LocalStorage`,
+    khớp hành vi với `agent/main.py` để tránh lỗi 403 `DEVICE_MISMATCH / CHILD_ID_MISMATCH`.
+    """
+    dev_id = auth_mgr.device_id
+    child_id = auth_mgr.child_id
+    pol_secret = auth_mgr.policy_secret
+    ref_tok = getattr(auth_mgr, "_refresh_token", None)
+    if dev_id and child_id and int(child_id) > 0 and ref_tok and pol_secret:
+        storage.save_device_config(
+            device_id=str(dev_id),
+            child_id=int(child_id),
+            refresh_token=str(ref_tok),
+            policy_secret=str(pol_secret),
+        )
+        return True
+    return False
+
+
 async def _run_live_loop(
     sync_client: SyncClient,
     ws_client: WsClient,
@@ -194,10 +218,13 @@ async def _run_live_loop(
             cycle += 1
             res = await asyncio.to_thread(sync_client.sync_once)
             _print_cycle_summary(cycle, res, safe_mode=safe_mode)
+            wait_sec = max(1.0, float(interval_sec))
+            if res.get("rate_limited") and res.get("retry_after_sec") is not None:
+                wait_sec = max(0.1, float(res["retry_after_sec"]))
             try:
                 await asyncio.wait_for(
                     stop_event.wait(),
-                    timeout=max(1.0, float(interval_sec)),
+                    timeout=wait_sec,
                 )
             except asyncio.TimeoutError:
                 continue
@@ -286,10 +313,13 @@ def main(argv: list[str] | None = None) -> int:
                     server_url=args.server,
                     enroll_code=args.enroll,
                 )
+                _sync_device_identity_to_storage(storage, auth_mgr)
                 print(
                     f"[ENROLL OK] device_id={enroll_res['device_id']} | "
                     f"child_id={enroll_res['child_id']} (Token đã ẩn bảo mật)."
                 )
+            elif auth_mgr.is_enrolled:
+                _sync_device_identity_to_storage(storage, auth_mgr)
 
             dispatcher = CommandDispatcher(
                 storage=storage,

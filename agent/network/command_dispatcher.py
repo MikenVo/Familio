@@ -4,7 +4,8 @@ Bộ điều phối lệnh khẩn thực tế (`CommandDispatcher`) cho Familio 
 Đấu dây trực tiếp qua Dependency Injection với:
 - `LocalStorage` (SQLite WAL: kiểm tra & lưu `command_id` chống thực thi trùng ở bảng `processed_commands`)
 - `LocalDnsProxy`, `AppController`, `ScreenTimeEnforcer` (3 bộ cưỡng chế thực tế)
-- `AuthManager` (xóa phiên & tệp DPAPI khi nhận `WIPE_LOCAL_DATA`)
+- `AuthManager` (giữ nguyên phiên DPAPI khi chạy `WIPE_LOCAL_DATA`; chỉ xóa khi bị thu hồi thật `403/4003`)
+- `IpcPipeServer` / `on_add_time` (đẩy kết quả duyệt thêm giờ `extra_time_result` sang Tray UI khi thực thi `ADD_TIME`)
 - `on_sync_policy` (callback tải, xác thực HMAC-SHA256 và nạp nóng Policy ngay lập tức)
 
 Hỗ trợ đầy đủ 5 lệnh khẩn theo Hợp đồng 1 (`docs/api_contract_v1.md`):
@@ -103,6 +104,8 @@ class CommandDispatcher:
         safe_mode: bool = False,
         *,
         now_fn: Callable[[], int | float] | None = None,
+        pipe_server: Any = None,
+        on_add_time: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.storage: LocalStorage = storage
         self.dns_proxy: Any = dns_proxy
@@ -112,6 +115,8 @@ class CommandDispatcher:
         self.on_sync_policy: Callable[..., Any] | None = on_sync_policy
         self.safe_mode: bool = bool(safe_mode)
         self._now_fn: Callable[[], int | float] = now_fn or time.time
+        self.pipe_server: Any = pipe_server
+        self.on_add_time: Callable[[dict[str, Any]], None] | None = on_add_time
         self._lock = threading.RLock()
 
         # Thống kê số lần thực thi thực tế (không tính các lần bị chặn do trùng command_id)
@@ -123,6 +128,16 @@ class CommandDispatcher:
     def set_sync_policy_callback(self, callback: Callable[..., Any] | None) -> None:
         """Gán hoặc cập nhật callback tải Policy mới khi nhận lệnh `SYNC_POLICY`."""
         self.on_sync_policy = callback
+
+    def set_pipe_server(self, pipe_server: Any) -> None:
+        """Gắn `IpcPipeServer` để đẩy sự kiện tức thời (`extra_time_result`) sang Tray UI."""
+        self.pipe_server = pipe_server
+
+    def set_add_time_callback(
+        self, callback: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        """Gán hoặc cập nhật callback thông báo khi thực thi thành công lệnh `ADD_TIME`."""
+        self.on_add_time = callback
 
     @staticmethod
     def _is_production_data_path(target_path: Path | str | None) -> bool:
@@ -224,6 +239,82 @@ class CommandDispatcher:
         except TypeError:
             return cb()
 
+    def _notify_add_time_result(
+        self,
+        *,
+        command_id: int,
+        minutes_f: float,
+        payload: dict[str, Any],
+    ) -> None:
+        """
+        Đẩy sự kiện `extra_time_result` chuẩn Hợp đồng 2 (Mục 4.2.E) sang Tray UI
+        qua `IpcPipeServer` và/hoặc callback `on_add_time` ngay sau khi thực thi `ADD_TIME`.
+        """
+        granted_minutes = max(1, int(round(minutes_f)))
+        req_id = str(payload.get("request_id") or "").strip()
+        if not req_id and self.pipe_server is not None:
+            consume_fn = getattr(
+                self.pipe_server, "consume_last_extra_time_request_id", None
+            )
+            if callable(consume_fn):
+                try:
+                    last_id = consume_fn()
+                    if isinstance(last_id, str) and last_id.strip():
+                        req_id = last_id.strip()
+                except Exception:
+                    pass
+        if not req_id:
+            req_id = f"cmd-{command_id}"
+
+        raw_msg = payload.get("message")
+        message = (
+            str(raw_msg).strip()
+            if isinstance(raw_msg, str) and raw_msg.strip()
+            else f"Phụ huynh đã đồng ý cấp thêm {granted_minutes} phút sử dụng."
+        )
+
+        event_payload: dict[str, Any] = {
+            "request_id": req_id,
+            "approved": True,
+            "granted_minutes": granted_minutes,
+            "message": message,
+        }
+
+        if self.pipe_server is not None:
+            try:
+                if hasattr(self.pipe_server, "push_extra_time_result") and callable(
+                    self.pipe_server.push_extra_time_result
+                ):
+                    self.pipe_server.push_extra_time_result(
+                        request_id=req_id,
+                        approved=True,
+                        granted_minutes=granted_minutes,
+                        message=message,
+                    )
+                elif hasattr(self.pipe_server, "broadcast_event") and callable(
+                    self.pipe_server.broadcast_event
+                ):
+                    self.pipe_server.broadcast_event("extra_time_result", event_payload)
+            except Exception as exc:
+                logger.debug(
+                    "Không thể đẩy sự kiện extra_time_result sang Tray UI (command_id=%s): %s",
+                    command_id,
+                    exc,
+                )
+
+        if callable(self.on_add_time):
+            try:
+                self.on_add_time({
+                    "command_id": int(command_id),
+                    **event_payload,
+                })
+            except Exception as exc:
+                logger.debug(
+                    "Lỗi trong callback on_add_time (command_id=%s): %s",
+                    command_id,
+                    exc,
+                )
+
     def _execute_command_action(
         self,
         command_id: int,
@@ -276,6 +367,11 @@ class CommandDispatcher:
 
             self.execution_counts["ADD_TIME"] = (
                 self.execution_counts.get("ADD_TIME", 0) + 1
+            )
+            self._notify_add_time_result(
+                command_id=command_id,
+                minutes_f=minutes_f,
+                payload=payload,
             )
             return "EXECUTED", f"Added {minutes_val} minutes to daily quota"
 
@@ -342,7 +438,9 @@ class CommandDispatcher:
         if cmd_type == "WIPE_LOCAL_DATA":
             raw_wipe_ts = payload.get("wipe_before_ts")
             wipe_before_ts = (
-                int(raw_wipe_ts) if raw_wipe_ts is not None else (exec_ts + 86400)
+                int(raw_wipe_ts)
+                if raw_wipe_ts is not None
+                else max(exec_ts + 86400, 4102444800)
             )
 
             deleted_events = 0
@@ -368,26 +466,15 @@ class CommandDispatcher:
                 except Exception:
                     pass
 
-            if self.auth_manager is not None:
-                dpapi_path = getattr(
-                    getattr(self.auth_manager, "secret_store", None),
-                    "file_path",
-                    None,
-                )
-                if self.safe_mode and self._is_production_data_path(dpapi_path):
-                    logger.info(
-                        "[SAFE_MODE] Bảo vệ tệp DPAPI thật ngoài tmp_path (%s).",
-                        dpapi_path,
-                    )
-                elif hasattr(self.auth_manager, "clear_session"):
-                    self.auth_manager.clear_session()
-
+            # Theo Hợp đồng 1 (Mục 3.1): WIPE_LOCAL_DATA chỉ xóa sự kiện & cache hoạt động
+            # cục bộ của trẻ, tuyệt đối GIỮ NGUYÊN DPAPI credentials, token trên RAM và
+            # device_config để Agent gửi được ACK và tiếp tục đồng bộ vì thiết bị vẫn ACTIVE.
             self.execution_counts["WIPE_LOCAL_DATA"] = (
                 self.execution_counts.get("WIPE_LOCAL_DATA", 0) + 1
             )
             return (
                 "EXECUTED",
-                f"Wiped local data and credentials (deleted_events={deleted_events})",
+                f"Wiped local activity data and caches (deleted_events={deleted_events})",
             )
 
         raise ValueError(f"Loại lệnh khẩn không được hỗ trợ: {cmd_type!r}")

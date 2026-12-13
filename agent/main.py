@@ -695,6 +695,12 @@ class FamilioAgentDaemon:
         # 5.4. Đấu dây CommandDispatcher, SyncClient và WsClient vào 3 Enforcer + IPC
         if self._injected_command_dispatcher is not None:
             self.command_dispatcher = self._injected_command_dispatcher
+            if (
+                self.ipc_server is not None
+                and getattr(self.command_dispatcher, "pipe_server", None) is None
+                and hasattr(self.command_dispatcher, "set_pipe_server")
+            ):
+                self.command_dispatcher.set_pipe_server(self.ipc_server)
         else:
             self.command_dispatcher = CommandDispatcher(
                 storage=self.storage,  # type: ignore[arg-type]
@@ -703,6 +709,7 @@ class FamilioAgentDaemon:
                 screentime=self.screentime,
                 auth_manager=self.auth_manager,
                 safe_mode=self.safe_mode,
+                pipe_server=self.ipc_server,
             )
 
         if self._injected_sync_client is not None:
@@ -919,6 +926,7 @@ class FamilioAgentDaemon:
         while not self._stop_event.is_set():
             if self.sync_client is None:
                 break
+            wait_timeout = self.interval_sec
             try:
                 if self.ipc_server is not None:
                     self.sync_client.tray_ui_alive = (
@@ -927,7 +935,13 @@ class FamilioAgentDaemon:
                 result = self.sync_client.sync_once()
                 self._sync_cycles += 1
                 hb = result.get("heartbeat", {})
-                if hb.get("offline"):
+                if result.get("rate_limited") and result.get("retry_after_sec") is not None:
+                    wait_timeout = max(0.1, float(result["retry_after_sec"]))
+                    logger.warning(
+                        "[NETWORK] Máy chủ giới hạn tần suất (HTTP 429) -> tạm hoãn %.1fs theo Retry-After.",
+                        wait_timeout,
+                    )
+                elif hb.get("offline"):
                     logger.info(
                         "[NETWORK] Server tạm không phản hồi -> duy trì hoạt động ngoại tuyến "
                         "(fail_open=%s).",
@@ -957,7 +971,7 @@ class FamilioAgentDaemon:
                     exc,
                 )
 
-            if self._stop_event.wait(timeout=self.interval_sec):
+            if self._stop_event.wait(timeout=wait_timeout):
                 break
 
     def _ws_thread_entry(self) -> None:

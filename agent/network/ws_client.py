@@ -201,6 +201,7 @@ class WsClient:
         self.connect_attempts: int = 0
         self.refresh_on_4001_count: int = 0
         self.commands_received: int = 0
+        self.json_pongs_sent: int = 0
         self.acks_sent: list[dict[str, Any]] = []
         self.backoff_history: list[float] = []
         self.connected_event = threading.Event()
@@ -303,6 +304,16 @@ class WsClient:
             return None
 
         msg_type = str(payload.get("msg_type") or "COMMAND").strip().upper()
+        if msg_type == "PING":
+            pong_packet = {
+                "msg_type": "PONG",
+                "ts": int(time.time()),
+            }
+            await ws.send(json.dumps(pong_packet, ensure_ascii=False))
+            self.json_pongs_sent += 1
+            logger.debug("[WS PONG] Đã phản hồi khung JSON PING từ Server.")
+            return None
+
         if msg_type != "COMMAND" or payload.get("command_id") is None:
             return None
 

@@ -44,10 +44,14 @@ import httpx
 
 from agent.enforcer.screentime import FAIL_OPEN_THRESHOLD_SEC
 from agent.network.auth_manager import (
+    DEFAULT_RATE_LIMIT_BACKOFF_SEC,
+    MAX_RETRY_AFTER_SEC,
     AuthError,
     AuthManager,
     DeviceRevokedError,
+    RateLimitedError,
     ReEnrollmentRequiredError,
+    parse_retry_after,
 )
 from agent.network.command_dispatcher import CommandDispatcher
 from agent.network.tls_client import CertificatePinningError
@@ -90,6 +94,8 @@ class SyncClient:
         wall_time_fn: Callable[[], float | int] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         on_policy_updated: Callable[[dict[str, Any]], None] | None = None,
+        rate_limit_default_sec: float = DEFAULT_RATE_LIMIT_BACKOFF_SEC,
+        rate_limit_max_sec: float = MAX_RETRY_AFTER_SEC,
     ) -> None:
         self.auth_manager: AuthManager = auth_manager
         self.storage: LocalStorage = storage
@@ -101,6 +107,10 @@ class SyncClient:
         self.on_policy_updated: Callable[[dict[str, Any]], None] | None = (
             on_policy_updated
         )
+        self.rate_limit_default_sec: float = max(0.0, float(rate_limit_default_sec))
+        self.rate_limit_max_sec: float = max(0.0, float(rate_limit_max_sec))
+        self.last_retry_after_sec: float | None = None
+        self.retry_after_until_mono: float = 0.0
 
         self.clock_skew_threshold_sec: int = max(1, int(clock_skew_threshold_sec))
         self.fail_open_threshold_sec: int = max(1, int(fail_open_threshold_sec))
@@ -290,6 +300,32 @@ class SyncClient:
             return int(cached["policy_version"])
         return 0
 
+    def _record_rate_limit(self, retry_after_sec: float, *, endpoint: str) -> float:
+        """Ghi nhận thời gian tạm hoãn HTTP 429 (`Retry-After`) cho vòng đồng bộ."""
+        cap = self.rate_limit_max_sec
+        clamped = (
+            min(max(0.0, float(retry_after_sec)), cap)
+            if cap > 0.0
+            else max(0.0, float(retry_after_sec))
+        )
+        self.last_retry_after_sec = clamped
+        self.retry_after_until_mono = float(self.monotonic_fn()) + clamped
+        logger.warning(
+            "[RATE LIMIT 429] %s nhận HTTP 429 Too Many Requests — tạm hoãn %.1fs theo Retry-After.",
+            endpoint,
+            clamped,
+        )
+        return clamped
+
+    def _handle_429_response(self, response: httpx.Response, *, endpoint: str) -> float:
+        """Parse header `Retry-After` từ phản hồi HTTP 429 và cập nhật trạng thái tạm hoãn."""
+        retry_after = parse_retry_after(
+            response.headers,
+            default_sec=self.rate_limit_default_sec,
+            max_sec=self.rate_limit_max_sec,
+        )
+        return self._record_rate_limit(retry_after, endpoint=endpoint)
+
     def ack_command_rest(
         self,
         command_id: int,
@@ -319,6 +355,11 @@ class SyncClient:
             )
             if 200 <= resp.status_code < 300:
                 return True
+            if resp.status_code == 429:
+                self._handle_429_response(
+                    resp, endpoint=f"POST /api/v1/commands/{command_id}/ack"
+                )
+                return False
             logger.warning(
                 "Gửi REST ACK cho command_id=%s thất bại (HTTP %s).",
                 command_id,
@@ -327,6 +368,12 @@ class SyncClient:
             return False
         except (DeviceRevokedError, CertificatePinningError, ReEnrollmentRequiredError):
             raise
+        except RateLimitedError as exc:
+            self._record_rate_limit(
+                exc.retry_after_sec,
+                endpoint=f"POST /api/v1/commands/{command_id}/ack",
+            )
+            return False
         except Exception as exc:
             logger.warning(
                 "Lỗi mạng khi gửi REST ACK cho command_id=%s: %s",
@@ -392,6 +439,21 @@ class SyncClient:
             )
         except (DeviceRevokedError, CertificatePinningError, ReEnrollmentRequiredError):
             raise
+        except RateLimitedError as exc:
+            retry_after = self._record_rate_limit(
+                exc.retry_after_sec, endpoint="POST /api/v1/heartbeat"
+            )
+            return {
+                "ok": False,
+                "offline": False,
+                "rate_limited": True,
+                "status_code": 429,
+                "retry_after_sec": retry_after,
+                "fail_open_active": self.fail_open_active,
+                "clock_skew_detected": self.clock_skew_detected,
+                "clock_skew_detected_sec": self.clock_skew_detected_sec,
+                "trusted_time": self.get_trusted_time(),
+            }
         except (httpx.HTTPError, AuthError, OSError) as exc:
             self.evaluate_fail_open_on_disconnect(now_ts=local_now)
             logger.warning("Heartbeat thất bại do lỗi kết nối mạng: %s", exc)
@@ -399,6 +461,22 @@ class SyncClient:
                 "ok": False,
                 "offline": True,
                 "error": str(exc),
+                "fail_open_active": self.fail_open_active,
+                "clock_skew_detected": self.clock_skew_detected,
+                "clock_skew_detected_sec": self.clock_skew_detected_sec,
+                "trusted_time": self.get_trusted_time(),
+            }
+
+        if response.status_code == 429:
+            retry_after = self._handle_429_response(
+                response, endpoint="POST /api/v1/heartbeat"
+            )
+            return {
+                "ok": False,
+                "offline": False,
+                "rate_limited": True,
+                "status_code": 429,
+                "retry_after_sec": retry_after,
                 "fail_open_active": self.fail_open_active,
                 "clock_skew_detected": self.clock_skew_detected,
                 "clock_skew_detected_sec": self.clock_skew_detected_sec,
@@ -604,6 +682,18 @@ class SyncClient:
             response = self.auth_manager.request("GET", "/api/v1/policy")
         except (DeviceRevokedError, CertificatePinningError, ReEnrollmentRequiredError):
             raise
+        except RateLimitedError as exc:
+            retry_after = self._record_rate_limit(
+                exc.retry_after_sec, endpoint="GET /api/v1/policy"
+            )
+            return {
+                "ok": False,
+                "synced": False,
+                "rate_limited": True,
+                "status_code": 429,
+                "retry_after_sec": retry_after,
+                "policy_version": local_version,
+            }
         except (httpx.HTTPError, AuthError, OSError) as exc:
             logger.warning("Không thể tải Policy từ Server do lỗi mạng: %s", exc)
             return {
@@ -611,6 +701,19 @@ class SyncClient:
                 "synced": False,
                 "offline": True,
                 "error": str(exc),
+                "policy_version": local_version,
+            }
+
+        if response.status_code == 429:
+            retry_after = self._handle_429_response(
+                response, endpoint="GET /api/v1/policy"
+            )
+            return {
+                "ok": False,
+                "synced": False,
+                "rate_limited": True,
+                "status_code": 429,
+                "retry_after_sec": retry_after,
                 "policy_version": local_version,
             }
 
@@ -799,6 +902,22 @@ class SyncClient:
                 ReEnrollmentRequiredError,
             ):
                 raise
+            except RateLimitedError as exc:
+                retry_after = self._record_rate_limit(
+                    exc.retry_after_sec, endpoint="POST /api/v1/events/batch"
+                )
+                return {
+                    "ok": False,
+                    "offline": False,
+                    "rate_limited": True,
+                    "status_code": 429,
+                    "retry_after_sec": retry_after,
+                    "batches_sent": batches_sent,
+                    "events_sent": events_sent,
+                    "batch_keys": batch_keys,
+                    "batch_sizes": batch_sizes,
+                    "pending_idempotency_key": idempotency_key,
+                }
             except (httpx.HTTPError, AuthError, OSError) as exc:
                 logger.warning(
                     "Lỗi mạng khi đẩy lô sự kiện (idempotency_key=%s, count=%d): %s. "
@@ -830,6 +949,23 @@ class SyncClient:
                     len(events_payload),
                 )
                 continue
+
+            if response.status_code == 429:
+                retry_after = self._handle_429_response(
+                    response, endpoint="POST /api/v1/events/batch"
+                )
+                return {
+                    "ok": False,
+                    "offline": False,
+                    "rate_limited": True,
+                    "status_code": 429,
+                    "retry_after_sec": retry_after,
+                    "batches_sent": batches_sent,
+                    "events_sent": events_sent,
+                    "batch_keys": batch_keys,
+                    "batch_sizes": batch_sizes,
+                    "pending_idempotency_key": idempotency_key,
+                }
 
             # Lỗi HTTP 5xx hoặc 4xx -> KHÔNG đánh dấu đã gửi để bảo toàn tuyệt đối dữ liệu sự kiện
             logger.warning(
@@ -868,15 +1004,68 @@ class SyncClient:
         1. `send_heartbeat()`
         2. `sync_policy_if_needed(latest_policy_version, force=force_policy)`
         3. `flush_events()`
+        Nếu bất kỳ bước nào gặp HTTP 429 (`rate_limited=True`), dừng ngay các bước kế tiếp
+        trong chu kỳ và trả kèm `retry_after_sec` để vòng đồng bộ tạm hoãn đúng thời lượng.
         """
         hb_res = self.send_heartbeat()
+        if hb_res.get("rate_limited"):
+            retry_after = float(
+                hb_res.get("retry_after_sec") or self.rate_limit_default_sec
+            )
+            return {
+                "heartbeat": hb_res,
+                "policy": {
+                    "ok": False,
+                    "synced": False,
+                    "skipped": True,
+                    "rate_limited": True,
+                    "retry_after_sec": retry_after,
+                    "policy_version": self._current_local_policy_version(),
+                },
+                "events": {
+                    "ok": False,
+                    "offline": False,
+                    "rate_limited": True,
+                    "retry_after_sec": retry_after,
+                    "batches_sent": 0,
+                    "events_sent": 0,
+                },
+                "rate_limited": True,
+                "retry_after_sec": retry_after,
+            }
+
         pol_res = self.sync_policy_if_needed(
             hb_res.get("latest_policy_version"),
             force=force_policy,
         )
+        if pol_res.get("rate_limited"):
+            retry_after = float(
+                pol_res.get("retry_after_sec") or self.rate_limit_default_sec
+            )
+            return {
+                "heartbeat": hb_res,
+                "policy": pol_res,
+                "events": {
+                    "ok": False,
+                    "offline": False,
+                    "rate_limited": True,
+                    "retry_after_sec": retry_after,
+                    "batches_sent": 0,
+                    "events_sent": 0,
+                },
+                "rate_limited": True,
+                "retry_after_sec": retry_after,
+            }
+
         ev_res = self.flush_events()
-        return {
+        result: dict[str, Any] = {
             "heartbeat": hb_res,
             "policy": pol_res,
             "events": ev_res,
         }
+        if ev_res.get("rate_limited"):
+            result["rate_limited"] = True
+            result["retry_after_sec"] = float(
+                ev_res.get("retry_after_sec") or self.rate_limit_default_sec
+            )
+        return result
