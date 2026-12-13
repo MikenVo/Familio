@@ -378,3 +378,160 @@ Kiểm thử
   Đạt 34/34. Không thay đổi các tệp kiểm thử ngoài phạm vi Tray UI.
 - Chưa chạy trực tiếp trên Windows 10/11 x64. Không thay đổi Agent,
   backend, security, enforcer, IPC hoặc giao diện phụ huynh.
+
+2026-12-13 | 6C — Chuẩn bị Dashboard Figma cho IPC V2
+=====================================================
+Chỉ sửa main.py (import Path) và tài liệu này. Chưa đổi entry point,
+chưa ghép client, chưa đổi giao thức hay xóa main_window.py.
+Nguồn đối chiếu: docs/api_contract_v2.md §§2–4, docs/api_contract_v1.md
+§2.1 và sự kiện blocked_domain, log_ui.txt dòng 37–38, agent/tray_ui/
+(main, main_window, dashboard_window, mock_dashboard, mock_agent, ipc/,
+tray_icon, dialogs/, pages/). Các đường dẫn dưới đây tính từ agent/tray_ui/.
+
+1. Khởi động và vòng đời
+- Nhánh Windows sau --check-startup gọi Path(AppLocalDataLocation) để
+  tạo thư mục và QLockFile(tray.lock). Đã thêm from pathlib import Path.
+  --check-startup và --demo đều thoát trước đoạn khóa. Đã thử riêng nhánh
+  win32 giả lập với thư mục tạm, QLockFile thật, TCP không khởi động,
+  vòng lặp ứng dụng giả lập. Khóa thứ hai bị từ chối, finally nhả khóa.
+- Hiện chạy mã nguồn không có cờ hoặc biến chế độ sẽ mở Dashboard mock.
+  --demo chọn MockAgentClient nội bộ, không dùng IPC. --agent, --background,
+  --preview-schedule, bản frozen hoặc FAMILIO_IPC_MODE khi không --demo
+  chọn Tab cũ. TCP 127.0.0.1:47890 nối mock_agent.py, khác mock_dashboard.py.
+  Windows mặc định Named Pipe FamilioAgent + WinAudio khi vào nhánh IPC.
+  Có client V2 trong repo. agent/service.py hiện 0 byte, chưa tìm thấy
+  server Named Pipe V2 ở cây mã này. Chưa xác minh dịch vụ triển khai ngoài repo.
+- Đề xuất sau xác nhận: main.py chọn Dashboard cho cả hai nguồn. Tạo đúng
+  một client tại điểm khởi động. Chuyển đổi dữ liệu ở tầng trình bày trên
+  luồng Qt, giữ IPC hiện tại. Tránh khởi tạo Tab cũ song song hoặc tự rơi
+  về mock khi mất kết nối. Bảo toàn --background, khóa đơn phiên, khôi phục
+  từ khay, cleanup khi thoát và giới hạn --demo trong bản đóng gói.
+
+2. Bảng method và signal
+V2 / AgentClient                 | Tab cũ                            | Dashboard và mock hiện tại → hướng ghép
+start(), close()                 | main.py quản lý quanh app.exec()  | dashboard_window.MainWindow tự tạo MockAgentClient và thao tác timer/tick. Tách vòng đời kết nối khỏi show/hide
+connection_changed(bool)         | on_connection, _actions           | state_changed(), connected, set_state. Chờ get_status OK mới online. Mất kết nối dừng dự đoán và countdown ân hạn, khóa thao tác gửi
+request(action, payload) -> bool | ask_extra, force_sync             | True chỉ là vào hàng đợi. False là chưa kết nối. Không coi True là được duyệt
+response(str, object)            | on_response(action, frame)        | Phân biệt ok/payload và error.code/message. Ghép response bằng id do client quản lý
+get_status                       | render_status, tray.update_status | changed(int), minute_changed(), restriction_changed(str) cập nhật các trang, lịch hiển thị và tooltip từ cùng trạng thái
+request_extra_time               | ExtraTimeDialog, request_busy     | ChildAlert → request_extra(reason), request_changed(str). Gửi requested_minutes=15, reason tối đa 200 ký tự. V2 cho 5–120 phút, giới hạn 60 giây/lần
+force_sync                       | force_sync, sync_busy, sync_action| DashboardTray chưa có thao tác này. Giữ menu đồng bộ trong chế độ IPC. Chỉ khi synced thành công mới cập nhật policy_version nếu có. Giới hạn 10 giây/lần
+ping                             | Được client hỗ trợ, Tab không gọi | status=alive. Không thêm timer ping hoặc vòng poll thứ hai
+event_received(object)           | on_event, audit deque 100, notify | add_notice(Notice), notices_changed(), unread_count, mark_read. Thời điểm từ timestamp. Trạng thái đọc chỉ cục bộ
+audio_mute, audio_restore        | AgentClient._command, ngoài Tab   | Giữ tại client. send_media_stop → was_muted/is_muted, was_muted → is_muted. Không xử lý lần hai trong UI
+
+NDJSON UTF-8 tối đa 64 KiB. Worker tự hỏi get_status mỗi 1,5 giây,
+không chồng lượt. Hết hạn request sau 4 giây sẽ kết thúc phiên, thử lại
+sau 3 giây. DISCONNECTED là lỗi tổng hợp cục bộ cho thao tác bị ngắt,
+không xác nhận thành bại. Không tự gửi lại. SERVER_UNREACHABLE khác
+mất IPC. Hiển thị RATE_LIMITED và các lỗi theo phản hồi. Không dùng
+connected của mock để kết luận dịch vụ đã trả trạng thái hợp lệ.
+
+3. Bảng event_received → on_event
+Event             | Dữ liệu ngoài message                 | Đích và lưu ý
+quota_warning     | remaining_min 10/5/1                   | warning(int) và TimeWarning.present nhận giây 600/300/60. Chống trùng với tick, tái kích hoạt khi hạn mức đổi. Mốc 0 không là event V2 riêng
+lock_countdown    | grace_sec, reason, next_allowed_time   | Tab dùng start_countdown/update_countdown, monotonic và timer 200 ms. Dashboard thiếu ân hạn. Phân biệt với cảnh báo còn 1 phút. Ẩn khi hết hạn, mất kết nối hoặc Agent xác nhận khóa
+group_warning     | group, grace_sec                       | Thông báo theo nhóm và đối chiếu group_usage. Không trừ quota chung
+app_blocked       | app_name, reason                       | Ứng dụng, lý do blacklist/group_budget_exceeded. Không suy ra tên miền từ tên tiến trình
+extra_time_result | request_id, approved, granted_minutes  | request_changed và Notification Center. Giữ tương quan request_id cả khi event đến trước ACK, bỏ kết quả trùng, không ghi đè yêu cầu khác
+
+ACK pending có request_id khác id khung IPC. Giữ chặn gửi trùng đến
+khi có kết quả thay vì chỉ chặn khi đang chờ ACK như Tab. Không gọi
+resolve_request của mock để cộng 900 giây. Chờ get_status xác nhận số
+giây mới, dùng granted_minutes cho nội dung kết quả. V2 chưa có truy vấn
+yêu cầu đang chờ sau mất phiên. Cần xác nhận cách khôi phục với nhóm Agent.
+
+4. Bảng dữ liệu
+V2                                | Model Dashboard / khác biệt
+quota_date (UTC+7)                | mock.now dùng giờ máy. Theo ngày Agent, không tự đặt lại quota lúc nửa đêm cục bộ
+daily_quota_sec, quota_used_sec, quota_remaining_sec | quota, used, remaining, remaining_minutes. Giây có số lẻ, kiểm tra hữu hạn và không âm. Chuẩn hóa trước Signal(int), duration và QProgressBar. Làm tròn lên phút còn lại, không đổi số gốc
+is_counting, is_idle, is_locked_screen | tick mock tự tăng theo monotonic. Khi ghép chỉ nội suy phần hiển thị khi đang đếm và có kết nối, hiệu chỉnh theo mỗi snapshot. Không tự tính chính sách
+lock_active, lock_reason, lock_remaining_sec, next_allowed_time | quota_exceeded, outside_schedule, lý do rỗng, thời điểm ISO hoặc null. Tách khóa màn hình khỏi khóa chính sách. Không suy diễn emergency hoặc break
+fail_open_active                  | Tab có mô tả, Dashboard chưa có trạng thái tương ứng. Không đồng nhất với offline IPC
+group_usage theo khóa nhóm        | Budget(name, asset, total, used, kind) hiện tự tính remaining/state. Theo limit_sec, used_sec, remaining_sec, exceeded của Agent. kill_on_lock chỉ là dữ liệu. Dựng lại hàng theo khóa khi số nhóm đổi, hỗ trợ tên lạ, rỗng và nhiều hơn 3 nhóm
+active_monitored_apps             | Chỉ tên tiến trình đang mở. Không đủ cho Application.seconds, nhóm từng app, website hay biểu đồ theo app
+force_sync.policy_version         | Settings đang dùng sample và last_sync mẫu. Không có thời điểm đồng bộ chính thức hoặc toàn bộ thông tin thiết bị trong get_status
+Không có trong V2                 | sample.week 7×48, quota ngày thường/cuối tuần, hồ sơ trẻ, lịch sử Change gồm IP và trước/sau, danh sách thông báo lưu dài hạn, xác thực/gỡ cài đặt phụ huynh
+
+Khi thiếu dữ liệu, phân biệt đang tải, rỗng, chưa được hỗ trợ, lỗi và mất
+kết nối. Không biến trường thiếu thành 0 hoặc dùng fixture trong bản thật.
+Nhật ký phiên không thay thế nhật ký thay đổi. Không gọi MockParentAccess
+ngoài demo, không dựng lịch giả từ next_allowed_time.
+
+5. Enrollment và thông báo chặn website
+- V1 có POST /api/v1/enroll giữa Agent và Server, mã ghép đôi 8 ký tự,
+  ví dụ có dấu nối, hiệu lực 10 phút. V2 chỉ có bốn action ở mục 2.
+  Không có thao tác ghép đôi hoặc trạng thái đã ghép/thu hồi cho Tray.
+  Cần nhóm phụ trách xác nhận nơi nhập mã và bên chịu trách nhiệm, cách
+  nhận trạng thái ban đầu/thu hồi, quy tắc dấu nối, trạng thái chờ/thành
+  công, mã sai/hết hạn, mất mạng, thử lại và khôi phục sau khởi động.
+  Không gọi HTTP V1 từ Tray, không đọc DB hay nhận token và khóa bí mật.
+- blocked_domain là sự kiện V1 và có trong storage. Không có event chặn
+  website chính thức trong V2 hoặc mock_agent.py. Cần xác nhận tên event,
+  dữ liệu tên miền được phép hiển thị, lý do, thông điệp, timestamp,
+  cách nhận diện trùng và chính sách gộp các lần chặn liên tiếp.
+- Sau khi có hợp đồng, tái sử dụng phần khung/neo màn hình, không lấy
+  focus, đóng và tự ẩn của dialogs/time_warning.py. Tách khỏi threshold
+  và nút xin giờ, hiển thị văn bản thuần, ghi một Notice, không tự mở
+  Dashboard. Ưu tiên ân hạn và quota, xếp hàng/gộp website, không che
+  cảnh báo đang cần xác nhận. Chưa thêm handler hay tên sự kiện mới.
+
+6. Layout và checklist Windows 10/11 x64
+- MainWindow.resize(960,680) chỉ đặt kích thước ban đầu. QScrollArea căn
+  giữa canvas cố định 960×680 gồm sidebar 224 và trang 736. Không tự
+  sắp xếp lại nội dung. Cả sidebar có thể cuộn khỏi tầm nhìn. Không đặt
+  minimum riêng cho cửa sổ, Qt offscreen đo minimumSize và hint 88×88.
+  Không nên ép minimum 960×680. Khi tích hợp nên giới hạn kích thước mở
+  theo availableGeometry và khung cửa sổ, kiểm tra thao tác khi thu nhỏ.
+- Đã render 8 trang với QT_SCALE_FACTOR trên macOS offscreen. Mỗi mức
+  thử 1152×864, 960×680, 480×320 và hai kích thước bên dưới. Kiểm tra
+  kích thước canvas, biên cuộn hai trục và độ rộng QLabel một dòng
+  bằng fontMetrics().horizontalAdvance. Be Vietnam Pro được nạp, chưa
+  thấy tràn ngang với mẫu hiện tại. Chưa đo văn bản thật từ Agent.
+- Giả lập vùng nội dung bằng phần nguyên độ phân giải chia hệ số, trừ
+  80 px logic chiều cao để thử thiếu chỗ. Đây là giả định kiểm thử,
+  không phải số đo taskbar Windows. D = cuộn dọc, N = cuộn ngang.
+
+Checklist máy thật | Canvas vật lý | 1920×1080 giả lập | 1366×768 giả lập
+[ ] 100%           | 960×680       | 1920×1000 đủ     | 1366×688 đủ
+[ ] 125%           | 1200×850      | 1536×784 đủ      | 1092×534 D
+[ ] 150%           | 1440×1020     | 1280×640 D       | 910×432 D+N
+[ ] 175%           | 1680×1190     | 1097×537 D       | 780×358 D+N
+[ ] 200%           | 1920×1360     | 960×460 D+N      | 683×304 D+N
+
+Tại mỗi mức trên Windows 10 và 11
+[ ] Ghi độ phân giải, DPR, availableGeometry, kích thước viewport và
+    frameGeometry thực. Kiểm tra mở, resize, maximize, restore từ khay.
+[ ] Đi qua 8 trang, submenu, lịch 7×48, toast và dropdown bằng chuột,
+    Tab và cuộn. Đến được mép phải, cuối trang và mục Cài đặt.
+[ ] Kiểm tra Be Vietnam Pro, fallback Segoe UI, dấu tiếng Việt, chuỗi
+    dài, SVG, icon khay, vòng tròn và progress bar, không nhân đôi DPR.
+[ ] Thử popup 360×180 trên taskbar khi Dashboard ẩn, đổi màn hình khác
+    DPI, kiểm tra focus. Dialog 460×390 có nguy cơ vượt chiều cao khi
+    1366×768 ở 200% (chỉ 384 px logic trước taskbar), cần thử nút cuối.
+[ ] Chạy bản đóng gói, thử hai phiên, khởi động nền, khôi phục khay,
+    kết nối Named Pipe, Agent restart và khởi tạo lại dữ liệu.
+
+7. Danh sách dự kiến cho bước tích hợp, chưa thực hiện
+- main.py, dashboard_window.py, tray_icon.py: chọn nguồn, vòng đời,
+  tooltip, đồng bộ và hành vi thoát. Giữ main_window.py làm tham chiếu.
+- Dự kiến thêm mô-đun chuyển đổi dữ liệu trong services/ ở phía UI.
+  Không thêm phương thức IPC. mock_dashboard.py, mock_records.py và
+  mock_parent_access.py chỉ rà soát để tách phụ thuộc dữ liệu mẫu.
+- components/dashboard.py, components/sidebar.py, formatting.py,
+  pages/home_page.py, pages/limits.py: thời gian, trạng thái, nhóm, badge.
+- pages/week.py, activity.py, history.py, notifications.py, records.py,
+  settings.py trong pages/: dữ liệu khả dụng, trạng thái thiếu và mất mạng.
+- dialogs/child_alert.py, dialogs/time_warning.py, styles/time_warning.qss:
+  yêu cầu, sự kiện và ân hạn. Chỉ xem xét Enrollment, website và quyền
+  phụ huynh khi có hợp đồng. Tái sử dụng ipc/ và audio/ nguyên trạng.
+- tests/test_dashboard.py, tests/test_tray_ui.py: kiểm thử Dashboard với
+  mock TCP, ACK/event đảo thứ tự, reconnect, số lẻ, đổi ngày, thay nhóm,
+  dữ liệu thiếu, ẩn/hiện và chống trùng timer. Cập nhật README khi ghép.
+
+Kết quả 6C
+- --demo --check-startup và --agent --check-startup (TCP) đạt.
+- PYTHONPATH=tests QT_QPA_PLATFORM=offscreen python -m unittest test_dashboard test_tray_ui
+  34/34 đạt với Dashboard mock và Tab kết nối mock TCP. Chưa kiểm thử
+  Dashboard mới qua IPC hay tính tương thích thực tế của Windows.
+- Dừng trước bước tích hợp, chờ xác nhận.
