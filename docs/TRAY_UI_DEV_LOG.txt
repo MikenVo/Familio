@@ -339,3 +339,42 @@ Tệp trong agent/tray_ui/ đã tác động ở 6A
   windows/build.ps1
 Kiểm thử và báo cáo
   tests/test_dashboard.py, docs/TRAY_UI_DEV_LOG.txt
+
+2026-12-13 | Chuẩn hóa dropdown sau giai đoạn 6A
+================================================
+Phạm vi
+- Rà soát agent/tray_ui/ thấy hai QComboBox ở trang Nhật ký thay đổi.
+  QMenu của khay là menu lệnh hệ thống, giữ nguyên.
+- Đo trước sửa trên macOS arm64, PySide6 6.12.1. Qt dùng QComboBoxListView
+  với QComboMenuDelegate. Nút hành động rộng 112 px, popup 106 px và
+  viewport 70 px. Nút ngày rộng 126 px, popup 108 px. Cả hai popup bắt
+  đầu thấp hơn mép trên nút 1 px. QSS cũ chỉ định dạng nút và ẩn mũi tên,
+  không kiểm soát vị trí, khoảng dành cho tick hay cách vẽ dòng của menu.
+
+Thay đổi
+- Thêm agent/tray_ui/components/combo_box.py và styles/combo_box.qss
+  trong agent/tray_ui/. FamilioComboBox giữ model, currentData và
+  currentIndexChanged của Qt. Popup dùng Qt.Popup, QListView và delegate
+  riêng, check bên phải, SVG Lucide, Be Vietnam Pro và bóng nhẹ.
+  Viền #E2E8F0, bo 12 px, đệm 4 px, hàng 40 px, đệm ngang 12 px.
+  Tính chiều rộng từ nội dung, chừa chỗ cuộn và check. Khi nhãn rộng hơn
+  màn hình, cho xuống dòng và tăng chiều cao hàng để đọc hết nội dung.
+  Neo khung cách nút 5 px, ưu tiên phía dưới, đổi phía hoặc cuộn khi thiếu
+  chỗ. Theo dõi di chuyển và resize của các widget cha khi đang mở.
+- Sửa agent/tray_ui/pages/history.py và agent/tray_ui/styles/records.qss.
+  Chia lại hàng 672 px thành ô tìm kiếm 322 px, hành động 188 px và ngày
+  138 px, hai khoảng cách 12 px. Mở popup không đổi kích thước bố cục.
+  Đổi nhãn mặc định thành “Tất cả thay đổi” và hiển thị tên đầy đủ.
+  Giữ mã hành động gốc, ngày từ client.changes, quy tắc 7 ngày và tìm kiếm.
+
+Kiểm thử
+- macOS Apple Silicon, Qt Test với cửa sổ thật và offscreen. Chọn từng
+  loại và ngày, kiểm tra đúng bản ghi và số lần phát currentIndexChanged.
+  Thử click ngoài, Space, End, Enter, Escape, mở/hủy 20 lần, resize,
+  nhãn dài, 101 mục, cuộn và neo phía trên ở góc dưới phải. Đạt.
+- Kịch bản riêng chạy trong phiên ở 100%, 125%, 150%, 175%, 200%, 300%.
+  Đạt cả 6 mức. Kiểm tra pixel hover #F8FAFC và mục chọn #EEF2FF.
+- PYTHONPATH=tests QT_QPA_PLATFORM=offscreen python -m unittest test_dashboard test_tray_ui
+  Đạt 34/34. Không thay đổi các tệp kiểm thử ngoài phạm vi Tray UI.
+- Chưa chạy trực tiếp trên Windows 10/11 x64. Không thay đổi Agent,
+  backend, security, enforcer, IPC hoặc giao diện phụ huynh.

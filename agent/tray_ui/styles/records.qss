@@ -13,15 +13,13 @@
 #recordPage #recordLink { color: #6366f1; font-size: 10px; font-weight: 600; }
 #recordPage #recordDetail { background: #f8fafc; border-radius: 10px; }
 #recordPage #recordDot { background: #6366f1; border-radius: 4px; }
-#recordPage QLineEdit, #recordPage QComboBox, #recordPage QDateEdit {
+#recordPage QLineEdit, #recordPage QDateEdit {
     background: white; color: #1e293b; border-radius: 10px; border: 1px solid #e2e8f0;
     padding: 0 9px; font-size: 11px;
 }
-#recordPage QLineEdit:focus, #recordPage QComboBox:focus { border-color: #818cf8; }
+#recordPage QLineEdit:focus { border-color: #818cf8; }
 #recordPage QScrollArea, #recordPage #listBody { border: none; background: white; }
 #recordPage QScrollBar:vertical { width: 7px; background: transparent; }
 #recordPage QScrollBar::handle:vertical { background: #e2e8f0; min-height: 24px; border-radius: 3px; }
 #recordPage QScrollBar::add-line:vertical, #recordPage QScrollBar::sub-line:vertical { height: 0; }
 #recordPage #readOnly { background: #f1f5f9; font-size: 10px; font-weight: 600; }
-#recordPage QComboBox::drop-down { width: 18px; border: none; background: transparent; }
-#recordPage QComboBox::down-arrow { image: none; }

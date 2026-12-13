@@ -3,8 +3,9 @@ from unicodedata import combining, normalize
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QComboBox, QLineEdit
+from PySide6.QtWidgets import QLineEdit
 
+from ..components.combo_box import FamilioComboBox
 from ..components.dashboard import Picture, label
 from .records import RecordPage, button, card
 
@@ -20,24 +21,27 @@ class HistoryPage(RecordPage):
         badge = button(self.content, "Chỉ xem", (636, 34, 60, 25), self.denied.emit)
         badge.setObjectName("readOnly")
         self.search = QLineEdit(self.content)
-        self.search.setGeometry(32, 112, 410, 40)
+        self.search.setGeometry(32, 112, 322, 40)
         self.search.setPlaceholderText("Tìm theo nội dung hoặc người thực hiện")
         self.search.setClearButtonEnabled(True)
         self.search.setTextMargins(26, 0, 0, 0)
         Picture(self.search, "search", 12, 12, 16)
-        self.kind = QComboBox(self.content)
-        self.kind.setGeometry(454, 112, 112, 40)
+        self.kind = FamilioComboBox(self.content, leading_icon="list-filter")
+        self.kind.setGeometry(366, 112, 188, 40)
         self.kind.setAccessibleName("Lọc theo loại hành động")
         self.kind.setObjectName("kind")
-        self.kind.addItem("Bộ lọc")
-        self.filter_icon = Picture(self.kind, "list-filter", 12, 12, 16)
+        self.kind.addItem("Tất cả thay đổi")
+        labels = {
+            "Hạn mức": "Hạn mức hằng ngày",
+            "Lịch tuần": "Lịch tuần",
+            "Xin giờ": "Xin thêm giờ",
+            "Ngân sách": "Ngân sách thời gian",
+        }
         for kind in dict.fromkeys(c.kind for c in client.changes):
-            self.kind.addItem(kind, kind)
-        self.day = QComboBox(self.content)
+            self.kind.addItem(labels.get(kind, kind), kind)
+        self.day = FamilioComboBox(self.content)
         self.day.setAccessibleName("Lọc theo ngày")
-        self.day.setGeometry(578, 112, 126, 40)
-        for combo in (self.kind, self.day):
-            Picture(combo, "chevron-down", combo.width() - 22, 13, 14)
+        self.day.setGeometry(566, 112, 138, 40)
         self.day.addItem("7 ngày qua", "week")
         self.day.addItem("Tất cả ngày")
         for day in sorted({c.when.date() for c in client.changes}, reverse=True):
@@ -102,8 +106,6 @@ class HistoryPage(RecordPage):
     def refresh(self):
         if not self.available(bool(self.client.changes)):
             return
-        self.filter_icon.setVisible(self.kind.currentIndex() == 0)
-        self.kind.setStyleSheet("padding-left: 36px;" if self.kind.currentIndex() == 0 else "")
         y = 49
         self.details.hide()
         for change, row, arrow in self.rows:
