@@ -18,6 +18,13 @@ import tempfile
 import time
 from typing import Any
 
+from agent.enforcer.session_wts import (
+    get_wts_idle_duration_sec,
+    has_unlocked_interactive_user,
+    is_console_session_locked,
+    is_running_in_session_zero,
+    lock_active_console_session,
+)
 from agent.storage.db import TZ_UTC7, LocalStorage
 
 # Ngưỡng mất kết nối Server tối đa trước khi kích hoạt chế độ Fail-Open (4 ngày = 345,600 giây)
@@ -278,11 +285,106 @@ class SystemAudioController:
         return self.was_muted_before_lock
 
 
-def get_idle_duration_sec() -> float:
+class IpcDelegatedAudioController(SystemAudioController):
     """
-    Tính số giây không thao tác phím/chuột kể từ lần nhập liệu cuối cùng.
-    Sử dụng Windows API user32.GetLastInputInfo kết hợp kernel32.GetTickCount64.
+    Bộ điều khiển âm thanh tương thích Session 0 Isolation:
+    - Khi tiến trình chạy trong **Session 0** và có `IpcPipeServer`, tự động ủy quyền
+      điều khiển âm thanh sang Tray UI (Session 1+) qua lệnh `audio_mute` và `audio_restore`
+      của `IpcPipeServer.send_command(...)` (bắt mọi ngoại lệ an toàn khi chưa có Tray kết nối).
+    - Khi chạy trong **Session >= 1** (console thường) hoặc chưa có `ipc_server`, giữ nguyên
+      hành vi `pycaw` + `VK_MEDIA_STOP` của `SystemAudioController`.
     """
+
+    def __init__(
+        self,
+        ipc_server: Any = None,
+        *,
+        enabled: bool = True,
+        command_timeout_sec: float = 3.0,
+        session_zero_fn: Callable[[], bool] | None = None,
+        send_media_stop_fn: Callable[[], bool] | None = None,
+        get_mute_fn: Callable[[], bool] | None = None,
+        set_mute_fn: Callable[[bool], bool] | None = None,
+    ) -> None:
+        super().__init__(
+            enabled=enabled,
+            send_media_stop_fn=send_media_stop_fn,
+            get_mute_fn=get_mute_fn,
+            set_mute_fn=set_mute_fn,
+        )
+        self.ipc_server: Any = ipc_server
+        self.command_timeout_sec: float = max(0.2, float(command_timeout_sec))
+        self._session_zero_fn: Callable[[], bool] = (
+            session_zero_fn or is_running_in_session_zero
+        )
+        self.ipc_commands_sent: list[tuple[str, dict[str, Any]]] = []
+
+    def _should_delegate_via_ipc(self) -> bool:
+        try:
+            in_s0 = bool(self._session_zero_fn())
+        except Exception:
+            in_s0 = False
+        return in_s0 and self.ipc_server is not None and hasattr(self.ipc_server, "send_command")
+
+    def _safe_send_ipc_audio_command(
+        self,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        cmd_payload = dict(payload or {})
+        self.ipc_commands_sent.append((action, cmd_payload))
+        try:
+            resp = self.ipc_server.send_command(
+                action,
+                cmd_payload,
+                timeout=self.command_timeout_sec,
+            )
+            return resp if isinstance(resp, dict) else None
+        except Exception:
+            return None
+
+    def on_lock_enter(self) -> bool:
+        if not self.enabled:
+            return self.was_muted_before_lock
+        if self._should_delegate_via_ipc():
+            resp = self._safe_send_ipc_audio_command("audio_mute", {})
+            if (
+                resp is not None
+                and resp.get("ok") is True
+                and isinstance(resp.get("payload"), dict)
+                and "was_muted" in resp["payload"]
+            ):
+                self.was_muted_before_lock = bool(resp["payload"]["was_muted"])
+            self.set_mute_history.append(True)
+            return self.was_muted_before_lock
+        return super().on_lock_enter()
+
+    def enforce_locked_silence(self) -> None:
+        if not self.enabled:
+            return
+        if self._should_delegate_via_ipc():
+            self._safe_send_ipc_audio_command("audio_mute", {})
+            self.set_mute_history.append(True)
+            return
+        super().enforce_locked_silence()
+
+    def on_lock_exit(self, was_muted_before_lock: bool | None = None) -> bool:
+        if was_muted_before_lock is not None:
+            self.was_muted_before_lock = bool(was_muted_before_lock)
+        if not self.enabled:
+            return self.was_muted_before_lock
+        if self._should_delegate_via_ipc():
+            self._safe_send_ipc_audio_command(
+                "audio_restore",
+                {"was_muted": bool(self.was_muted_before_lock)},
+            )
+            self.set_mute_history.append(bool(self.was_muted_before_lock))
+            return self.was_muted_before_lock
+        return super().on_lock_exit(was_muted_before_lock)
+
+
+def _get_local_last_input_idle_sec() -> float:
+    """Đo idle cục bộ trong phiên tương tác (Session >= 1) qua `GetLastInputInfo` + `GetTickCount64`."""
     try:
         lii = _LASTINPUTINFO()
         lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
@@ -297,12 +399,100 @@ def get_idle_duration_sec() -> float:
         return 0.0
 
 
+def create_hybrid_idle_provider(
+    *,
+    ipc_server: Any = None,
+    max_tray_age_sec: float = 15.0,
+    session_zero_fn: Callable[[], bool] | None = None,
+    wts_idle_fn: Callable[[], float | None] | None = None,
+    has_unlocked_user_fn: Callable[[], bool] | None = None,
+    local_idle_fn: Callable[[], float] | None = None,
+) -> Callable[[], float | None]:
+    """
+    Tạo hàm đo thời gian Idle lai 2 tầng an toàn cho Session 0 Isolation:
+    - Nếu chạy trong phiên người dùng thường (Session >= 1): giữ nguyên `GetLastInputInfo` + `GetTickCount64`.
+    - Nếu chạy trong **Session 0**:
+      1. Ưu tiên đọc `idle_sec` mới nhất từ Tray UI qua `IpcPipeServer.get_fresh_tray_idle_sec(max_age_sec)`
+         (đã cộng độ trôi monotonic `now_mono - reported_at_mono` nếu báo cáo còn tươi <= 15s).
+      2. Nếu chưa có báo cáo tươi từ Tray -> gọi `get_wts_idle_duration_sec()` (WTS `LastInputTime`).
+      3. Nếu WTS trả `None` (local console trả `0`) -> kiểm tra `has_unlocked_interactive_user()`:
+         * Nếu phiên đang mở khóa -> trả `0.0` (coi là đang sử dụng, tuyệt đối không đóng băng bộ đếm giờ).
+         * Nếu đang khóa / chưa có người dùng -> trả `None` (giữ trạng thái khóa).
+    """
+    check_s0 = session_zero_fn or is_running_in_session_zero
+    read_wts_idle = wts_idle_fn or get_wts_idle_duration_sec
+    check_unlocked = has_unlocked_user_fn or has_unlocked_interactive_user
+    read_local_idle = local_idle_fn or _get_local_last_input_idle_sec
+    fresh_limit = max(0.0, float(max_tray_age_sec))
+
+    def _provide_idle() -> float | None:
+        try:
+            in_s0 = bool(check_s0())
+        except Exception:
+            in_s0 = False
+
+        if not in_s0:
+            return max(0.0, float(read_local_idle()))
+
+        # Tầng 1: Báo cáo từ Tray UI qua Named Pipe IPC (nếu còn tươi <= max_tray_age_sec)
+        if ipc_server is not None and hasattr(ipc_server, "get_fresh_tray_idle_sec"):
+            try:
+                tray_idle = ipc_server.get_fresh_tray_idle_sec(max_age_sec=fresh_limit)
+                if tray_idle is not None:
+                    return max(0.0, float(tray_idle))
+            except Exception:
+                pass
+
+        # Tầng 2: WTS LastInputTime từ WTSINFOEXW
+        try:
+            wts_idle = read_wts_idle()
+            if wts_idle is not None:
+                return max(0.0, float(wts_idle))
+        except Exception:
+            pass
+
+        # Tầng 3: Fallback theo trạng thái phiên tương tác đang mở khóa hay khóa
+        try:
+            if check_unlocked():
+                return 0.0
+        except Exception:
+            pass
+        return None
+
+    return _provide_idle
+
+
+def get_idle_duration_sec(
+    *,
+    ipc_server: Any = None,
+    max_tray_age_sec: float = 15.0,
+) -> float:
+    """
+    Tính số giây không thao tác phím/chuột kể từ lần nhập liệu cuối cùng:
+    - Ở phiên người dùng thường (Session >= 1): dùng `user32.GetLastInputInfo` + `kernel32.GetTickCount64`.
+    - Ở Session 0 (Windows Service): dùng cơ chế lai `Tray IPC -> WTS LastInputTime -> Unlocked Fallback`.
+    """
+    if not is_running_in_session_zero():
+        return _get_local_last_input_idle_sec()
+
+    provider = create_hybrid_idle_provider(
+        ipc_server=ipc_server,
+        max_tray_age_sec=max_tray_age_sec,
+    )
+    val = provider()
+    return 0.0 if val is None else max(0.0, float(val))
+
+
 def is_workstation_locked() -> bool:
     """
-    Kiểm tra phiên làm việc Windows hiện tại có đang ở màn hình khóa (Winlogon) hay không.
-    Sử dụng user32.OpenInputDesktop và GetUserObjectInformationW.
-    Đảm bảo luôn gọi CloseDesktop(hdesk) trong khối finally để không rò rỉ Windows Handle.
+    Kiểm tra phiên làm việc Windows hiện tại có đang ở màn hình khóa hay không:
+    - Khi chạy trong **Session 0** (Windows Service): dùng WTS API (`is_console_session_locked`).
+    - Khi chạy trong phiên người dùng thường (Session >= 1): giữ nguyên `user32.OpenInputDesktop`
+      + `GetUserObjectInformationW` và luôn gọi `CloseDesktop(hdesk)` trong khối `finally`.
     """
+    if is_running_in_session_zero():
+        return is_console_session_locked()
+
     hdesk = None
     try:
         hdesk = _user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
@@ -338,7 +528,14 @@ def is_workstation_locked() -> bool:
 
 
 def lock_workstation() -> bool:
-    """Gọi Windows API user32.LockWorkStation() để khóa màn hình ngay lập tức."""
+    """
+    Khóa màn hình Windows:
+    - Khi chạy trong **Session 0** (Windows Service): gọi `lock_active_console_session()`
+      (`WTSDisconnectSession`) để khóa thẳng phiên người dùng Session 1+.
+    - Khi chạy trong phiên người dùng thường (Session >= 1): gọi `user32.LockWorkStation()`.
+    """
+    if is_running_in_session_zero():
+        return lock_active_console_session()
     try:
         return bool(_user32.LockWorkStation())
     except Exception:
@@ -1141,9 +1338,10 @@ class ScreenTimeEnforcer:
         weekday, slot = get_schedule_slot(wall_dt)
 
         is_locked = bool(self.is_locked_fn())
-        idle_sec = max(0.0, float(self.idle_sec_fn()))
+        raw_idle = self.idle_sec_fn()
+        idle_sec = 0.0 if raw_idle is None else max(0.0, float(raw_idle))
         is_sleep_jump = delta > self.max_delta_sec
-        is_idle = idle_sec >= float(self.idle_timeout_sec)
+        is_idle = (raw_idle is not None) and (idle_sec >= float(self.idle_timeout_sec))
         monotonic_step = 0.0 if is_sleep_jump else delta
 
         state_changed_Should_persist = False

@@ -23,7 +23,11 @@ from typing import Any
 
 from agent.config import DATA_DIR, DB_PATH, LOG_DIR
 from agent.ipc.pipe_server import DEFAULT_PIPE_NAME
-from agent.main import DEFAULT_SYNC_INTERVAL_SEC, DEFAULT_TICK_INTERVAL_SEC
+from agent.main import (
+    DEFAULT_SYNC_INTERVAL_SEC,
+    DEFAULT_TICK_INTERVAL_SEC,
+    DEFAULT_TRAY_GRACE_SEC,
+)
 from agent.network.auth_manager import (
     DEFAULT_DPAPI_CREDENTIALS_PATH,
     DPAPI_SCOPE_LOCAL_MACHINE,
@@ -70,6 +74,8 @@ SERVICE_CONFIG_SCHEMA_KEYS: frozenset[str] = frozenset({
     "pin_path",
     "dns_port",
     "log_dir",
+    "allow_headless",
+    "tray_grace_sec",
     "verbose",
 })
 
@@ -184,6 +190,8 @@ class ServiceConfig:
     pin_path: str | None = field(default_factory=lambda: str(DEFAULT_ROOT_CA_PIN_PATH.resolve()))
     dns_port: int | None = None
     log_dir: str = field(default_factory=lambda: str(LOG_DIR.resolve()))
+    allow_headless: bool = False
+    tray_grace_sec: float = DEFAULT_TRAY_GRACE_SEC
     verbose: bool = False
 
     def __post_init__(self) -> None:
@@ -210,6 +218,12 @@ class ServiceConfig:
         self.pin_path = _resolve_optional_abs_path(self.pin_path, field_name="pin_path")
         self.dns_port = _validate_dns_port(self.dns_port)
         self.log_dir = _resolve_abs_path(self.log_dir, field_name="log_dir")
+        self.allow_headless = _validate_bool(
+            self.allow_headless, field_name="allow_headless"
+        )
+        self.tray_grace_sec = _validate_positive_float(
+            self.tray_grace_sec, field_name="tray_grace_sec", minimum=1.0
+        )
         self.verbose = _validate_bool(self.verbose, field_name="verbose")
 
     def to_dict(self) -> dict[str, Any]:
@@ -229,6 +243,8 @@ class ServiceConfig:
             "pin_path": self.pin_path,
             "dns_port": self.dns_port,
             "log_dir": self.log_dir,
+            "allow_headless": self.allow_headless,
+            "tray_grace_sec": self.tray_grace_sec,
             "verbose": self.verbose,
         }
 
@@ -247,6 +263,8 @@ class ServiceConfig:
             "cert_path": Path(self.cert_path),
             "pin_path": Path(self.pin_path) if self.pin_path is not None else None,
             "dns_port": self.dns_port,
+            "require_tray": not self.allow_headless,
+            "tray_grace_sec": self.tray_grace_sec,
         }
 
     @classmethod

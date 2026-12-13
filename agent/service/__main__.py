@@ -23,7 +23,11 @@ import winerror
 
 from agent.config import DATA_DIR, DB_PATH, LOG_DIR
 from agent.ipc.pipe_server import DEFAULT_PIPE_NAME
-from agent.main import DEFAULT_SYNC_INTERVAL_SEC, DEFAULT_TICK_INTERVAL_SEC
+from agent.main import (
+    DEFAULT_SYNC_INTERVAL_SEC,
+    DEFAULT_TICK_INTERVAL_SEC,
+    DEFAULT_TRAY_GRACE_SEC,
+)
 from agent.network.auth_manager import (
     DEFAULT_DPAPI_CREDENTIALS_PATH,
     DPAPI_SCOPE_CURRENT_USER,
@@ -179,6 +183,24 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help=f"Đường dẫn tệp service_config.json (mặc định: {DEFAULT_SERVICE_CONFIG_PATH}).",
     )
     p_install.add_argument(
+        "--allow-headless",
+        action="store_true",
+        help=(
+            "Tắt cơ chế chống chạy ẩn F5 (cho phép Service chạy không cần Tray UI). "
+            "Mặc định Service BẬT chống chạy ẩn (require_tray=True)."
+        ),
+    )
+    p_install.add_argument(
+        "--tray-grace-sec",
+        metavar="SEC",
+        type=float,
+        default=DEFAULT_TRAY_GRACE_SEC,
+        help=(
+            f"Thời gian ân hạn chờ Tray UI kết nối trước khi Service tự dừng sạch F5 "
+            f"(>= 1.0 giây, mặc định: {DEFAULT_TRAY_GRACE_SEC:.0f})."
+        ),
+    )
+    p_install.add_argument(
         "--verbose",
         action="store_true",
         help="Bật nhật ký nền chi tiết mức DEBUG.",
@@ -290,6 +312,14 @@ def _print_status_report(status: dict[str, Any]) -> None:
             f"  + mode         : offline={vals.get('offline')} | safe_mode={vals.get('safe_mode')} | "
             f"dpapi_scope={vals.get('dpapi_scope')}"
         )
+        allow_headless = bool(vals.get("allow_headless", False))
+        require_tray = not allow_headless
+        tray_grace = vals.get("tray_grace_sec", DEFAULT_TRAY_GRACE_SEC)
+        print(
+            f"  + anti_hidden  : {'BẬT' if require_tray else 'TẮT'} "
+            f"(require_tray={require_tray}, allow_headless={allow_headless}, "
+            f"tray_grace_sec={tray_grace}s)"
+        )
         print(f"  + db_path      : {vals.get('db_path')}")
         print(f"  + log_dir      : {vals.get('log_dir')}")
         print(
@@ -326,6 +356,8 @@ def main(argv: list[str] | None = None) -> int:
                 pin_path=Path(args.pin_path) if args.pin_path else None,
                 dns_port=args.dns_port,
                 log_dir=Path(args.log_dir),
+                allow_headless=bool(args.allow_headless),
+                tray_grace_sec=float(args.tray_grace_sec),
                 verbose=bool(args.verbose),
                 config_path=Path(args.config_path),
             )

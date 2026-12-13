@@ -39,7 +39,17 @@ from agent.enforcer.dns_proxy import (
     LocalDnsProxy,
     WindowsDnsManager,
 )
-from agent.enforcer.screentime import ScreenTimeEnforcer
+from agent.enforcer.screentime import (
+    IpcDelegatedAudioController,
+    ScreenTimeEnforcer,
+    create_hybrid_idle_provider,
+    get_idle_duration_sec,
+    is_workstation_locked,
+)
+from agent.enforcer.session_wts import (
+    has_unlocked_interactive_user,
+    is_running_in_session_zero,
+)
 from agent.ipc.pipe_server import DEFAULT_PIPE_NAME, IpcPipeServer
 from agent.network.auth_manager import (
     DEFAULT_DPAPI_CREDENTIALS_PATH,
@@ -74,6 +84,8 @@ DEFAULT_TICK_INTERVAL_SEC: float = 1.0
 DEFAULT_DNS_PORT_REAL: int = 53
 DEFAULT_DNS_PORT_SAFE: int = 0
 DEFAULT_SHUTDOWN_TIMEOUT_SEC: float = 3.0
+DEFAULT_TRAY_GRACE_SEC: float = 90.0
+STOP_REASON_ANTI_HIDDEN: str = "anti_hidden_missing_tray"
 
 
 def _configure_utf8_streams() -> None:
@@ -149,6 +161,13 @@ class FamilioAgentDaemon:
         ws_url: str | None = None,
         ws_backoff_base_sec: float = DEFAULT_BACKOFF_BASE_SEC,
         ws_backoff_max_sec: float = DEFAULT_BACKOFF_MAX_SEC,
+        # Chống chạy ẩn F5 (Tray Watchdog) & cầu nối dừng nội bộ cho Windows Service
+        require_tray: bool = False,
+        tray_grace_sec: float = DEFAULT_TRAY_GRACE_SEC,
+        interactive_user_check_fn: Callable[[], bool] | None = None,
+        on_internal_stop: Callable[[str], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+        session_zero_fn: Callable[[], bool] | None = None,
         # Dependency Injection tùy chọn (mặc định None -> tạo thành phần thật 100%)
         storage: LocalStorage | None = None,
         screentime: ScreenTimeEnforcer | None = None,
@@ -186,6 +205,28 @@ class FamilioAgentDaemon:
         self.ws_backoff_max_sec: float = max(
             self.ws_backoff_base_sec, float(ws_backoff_max_sec)
         )
+
+        # Cấu hình chống chạy ẩn F5 (Tray Watchdog)
+        self.require_tray: bool = bool(require_tray)
+        tray_grace_val = float(tray_grace_sec)
+        if tray_grace_val < 1.0:
+            raise ValueError(
+                f"tray_grace_sec phải >= 1.0 giây, nhận được: {tray_grace_sec!r}."
+            )
+        self.tray_grace_sec: float = tray_grace_val
+        self._monotonic_fn: Callable[[], float] = monotonic_fn or time.monotonic
+        self._session_zero_fn: Callable[[], bool] = (
+            session_zero_fn or is_running_in_session_zero
+        )
+        self._interactive_user_check_fn: Callable[[], bool] = (
+            interactive_user_check_fn
+            if interactive_user_check_fn is not None
+            else self._default_has_interactive_user
+        )
+        self._on_internal_stop: Callable[[str], None] | None = on_internal_stop
+        self.stop_reason: str | None = None
+        self._tray_missing_since_mono: float | None = None
+        self._internal_stop_triggered: bool = False
 
         # Lưu các dependency được tiêm sẵn (nếu có)
         self._injected_storage = storage
@@ -285,6 +326,63 @@ class FamilioAgentDaemon:
             return int(self.dns_port)
         return DEFAULT_DNS_PORT_SAFE if self.safe_mode else DEFAULT_DNS_PORT_REAL
 
+    def _default_has_interactive_user(self) -> bool:
+        """
+        Kiểm tra máy hiện có phiên người dùng tương tác đang mở khóa hay không:
+        - Session 0: dùng WTS API (`has_unlocked_interactive_user`).
+        - Session >= 1: dùng `not is_workstation_locked()`.
+        """
+        try:
+            if self._session_zero_fn():
+                return bool(has_unlocked_interactive_user())
+            return not bool(is_workstation_locked())
+        except Exception:
+            return False
+
+    def _wire_session_zero_ipc_bridges(self) -> None:
+        """
+        Khi tiến trình chạy trong **Session 0** và đã có `IpcPipeServer` + `ScreenTimeEnforcer`:
+        1. Nối cơ chế đo Idle lai 2 tầng (`Tray IPC -> WTS LastInputTime -> Unlocked Fallback`).
+        2. Nối kênh ủy quyền âm thanh IPC (`audio_mute` / `audio_restore`) vào `ScreenTimeEnforcer`
+           (khi không ở `safe_mode` / `dry_run`).
+        """
+        if self.screentime is None or self.ipc_server is None:
+            return
+        try:
+            in_s0 = bool(self._session_zero_fn())
+        except Exception:
+            in_s0 = False
+        if not in_s0:
+            return
+
+        if getattr(self.screentime, "idle_sec_fn", None) is get_idle_duration_sec:
+            self.screentime.idle_sec_fn = create_hybrid_idle_provider(
+                ipc_server=self.ipc_server,
+                session_zero_fn=self._session_zero_fn,
+            )
+
+        if (
+            not self.safe_mode
+            and not getattr(self.screentime, "dry_run", False)
+            and not isinstance(
+                getattr(self.screentime, "audio_controller", None),
+                IpcDelegatedAudioController,
+            )
+        ):
+            prev_ctrl = getattr(self.screentime, "audio_controller", None)
+            prev_muted = bool(getattr(prev_ctrl, "was_muted_before_lock", False))
+            delegated = IpcDelegatedAudioController(
+                ipc_server=self.ipc_server,
+                enabled=True,
+                session_zero_fn=self._session_zero_fn,
+            )
+            delegated.was_muted_before_lock = prev_muted
+            self.screentime.audio_controller = delegated
+
+        logger.info(
+            "[INIT 3/5] [SESSION 0] Đã kích hoạt Hybrid Idle (Tray IPC -> WTS) và Ủy quyền Âm thanh IPC."
+        )
+
     def _sync_device_identity_to_storage(self) -> None:
         """
         Đồng bộ thông tin định danh thiết bị từ `AuthManager` sang bảng `device_config`
@@ -355,6 +453,9 @@ class FamilioAgentDaemon:
             self._dns_applied = False
             self._dns_restored = False
             self._network_active = False
+            self.stop_reason = None
+            self._tray_missing_since_mono = None
+            self._internal_stop_triggered = False
             self.stop_order.clear()
 
             try:
@@ -485,6 +586,9 @@ class FamilioAgentDaemon:
                     "[INIT 3/5] Đã bật IpcPipeServer tại %s.",
                     self.ipc_server.pipe_name,
                 )
+
+                # Đấu dây cơ chế Hybrid Idle + Ủy quyền Âm thanh IPC khi chạy trong Session 0
+                self._wire_session_zero_ipc_bridges()
 
                 # 4. Bật vòng lặp giám sát định kỳ của Enforcer
                 self._enforcer_thread = threading.Thread(
@@ -670,11 +774,90 @@ class FamilioAgentDaemon:
     # Các vòng lặp nền (Enforcer Loop, REST Sync Loop, WebSocket Loop)
     # -------------------------------------------------------------------------
 
+    def _check_anti_hidden_watchdog(self) -> bool:
+        """
+        Kiểm tra cơ chế Chống chạy ẩn F5 (Tray Watchdog):
+        - Chỉ hoạt động khi `require_tray=True` và `ipc_server` đang có mặt.
+        - Nếu có >= 1 Tray UI đang kết nối (`active_client_count > 0`) HOẶC máy đang ở màn hình
+          khóa / chưa có người dùng đăng nhập (`interactive_user_check_fn() == False`):
+          đặt lại bộ đếm vắng mặt về `None` (tuyệt đối không tự tắt ở màn hình Login Windows).
+        - Khi có người dùng mở khóa nhưng vắng Tray liên tục vượt quá `tray_grace_sec`:
+          trả về `True` để kích hoạt dừng sạch nội bộ (`anti_hidden_missing_tray`).
+        """
+        if not self.require_tray or self.ipc_server is None:
+            return False
+
+        try:
+            has_user = bool(self._interactive_user_check_fn())
+        except Exception:
+            has_user = False
+
+        tray_connected = self.ipc_server.active_client_count > 0
+        if tray_connected or not has_user:
+            if self._tray_missing_since_mono is not None:
+                logger.info(
+                    "[F5 ANTI-HIDDEN] Đặt lại bộ đếm vắng Tray UI (tray_connected=%s, interactive_user=%s).",
+                    tray_connected,
+                    has_user,
+                )
+            self._tray_missing_since_mono = None
+            return False
+
+        now_mono = float(self._monotonic_fn())
+        if self._tray_missing_since_mono is None:
+            self._tray_missing_since_mono = now_mono
+            logger.warning(
+                "[F5 ANTI-HIDDEN] Không phát hiện Tray UI kết nối khi có người dùng tương tác "
+                "-> bắt đầu đếm ngược ân hạn %.1fs.",
+                self.tray_grace_sec,
+            )
+            return False
+
+        missing_elapsed = max(0.0, now_mono - self._tray_missing_since_mono)
+        return missing_elapsed >= self.tray_grace_sec
+
+    def _trigger_anti_hidden_stop(self) -> None:
+        """Dừng sạch Daemon (khôi phục DNS, lưu SQLite WAL) và báo lên lớp Service khi thiếu Tray quá hạn."""
+        if self._internal_stop_triggered:
+            return
+        self._internal_stop_triggered = True
+        self.stop_reason = STOP_REASON_ANTI_HIDDEN
+        elapsed_missing = (
+            max(0.0, float(self._monotonic_fn()) - self._tray_missing_since_mono)
+            if self._tray_missing_since_mono is not None
+            else self.tray_grace_sec
+        )
+        msg = (
+            f"[F5 ANTI-HIDDEN] Vắng mặt Tray UI liên tục {elapsed_missing:.1f}s "
+            f"(vượt ngưỡng ân hạn {self.tray_grace_sec:.1f}s, reason={STOP_REASON_ANTI_HIDDEN}) "
+            "-> tự dừng sạch Familio Agent và khôi phục DNS Windows."
+        )
+        logger.warning(msg)
+        try:
+            from agent.service.logging_setup import log_event_warning
+
+            log_event_warning(msg)
+        except Exception:
+            pass
+
+        self._stop_event.set()
+        try:
+            self.stop()
+        except Exception as exc:
+            logger.warning("[F5 ANTI-HIDDEN] Lỗi trong lúc tự dừng Daemon: %s", exc)
+
+        if callable(self._on_internal_stop):
+            try:
+                self._on_internal_stop(STOP_REASON_ANTI_HIDDEN)
+            except Exception as exc:
+                logger.warning("Lỗi trong callback on_internal_stop: %s", exc)
+
     def _enforcer_loop(self) -> None:
         """
         Vòng lặp giám sát định kỳ của EnforcerCoordinator:
         - Đếm giờ ScreenTime, quét tiến trình/nhóm ứng dụng (AppController).
         - Phát hiện chuyển pha vào đếm ngược ân hạn -> đẩy `lock_countdown` sang Tray UI qua IPC.
+        - Thực thi Watchdog Chống chạy ẩn F5 khi `require_tray=True`.
         - Các cảnh báo `quota_warning`, `group_warning`, `app_blocked` được nối tự động qua
           `IpcPipeServer.attach_enforcer_callbacks()`.
         """
@@ -682,6 +865,10 @@ class FamilioAgentDaemon:
         while not self._stop_event.is_set():
             sleep_sec = self.tick_interval_sec
             try:
+                if self._check_anti_hidden_watchdog():
+                    self._trigger_anti_hidden_stop()
+                    break
+
                 if self.coordinator is not None:
                     snap = self.coordinator.tick()
                     self._enforcer_ticks += 1
@@ -1207,6 +1394,32 @@ def _build_cli_parser() -> argparse.ArgumentParser:
             "(mặc định: 0 — cổng ngẫu nhiên khi --safe-mode; 53 khi chạy thật)."
         ),
     )
+    tray_mode_group = parser.add_mutually_exclusive_group()
+    tray_mode_group.add_argument(
+        "--require-tray",
+        action="store_true",
+        default=False,
+        help=(
+            "Bật cơ chế chống chạy ẩn F5: tự dừng sạch nếu có người dùng đăng nhập "
+            "nhưng vắng Tray UI liên tục quá --tray-grace-sec."
+        ),
+    )
+    tray_mode_group.add_argument(
+        "--allow-headless",
+        action="store_true",
+        default=False,
+        help="Cho phép chạy không cần Tray UI (mặc định của CLI console).",
+    )
+    parser.add_argument(
+        "--tray-grace-sec",
+        metavar="SEC",
+        type=float,
+        default=DEFAULT_TRAY_GRACE_SEC,
+        help=(
+            f"Thời gian ân hạn chờ Tray UI kết nối trước khi tự dừng sạch (>= 1.0 giây, "
+            f"mặc định: {DEFAULT_TRAY_GRACE_SEC:.0f})."
+        ),
+    )
     parser.add_argument(
         "--verbose",
         action="store_true",
@@ -1223,21 +1436,28 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     _configure_console_logging(verbose=bool(args.verbose))
 
-    daemon = FamilioAgentDaemon(
-        server_url=args.server,
-        offline=bool(args.offline),
-        safe_mode=bool(args.safe_mode),
-        enroll_code=args.enroll,
-        interval_sec=float(args.interval),
-        tick_interval_sec=float(args.tick_interval),
-        pipe_name=str(args.pipe_name),
-        db_path=Path(args.db_path),
-        dpapi_path=Path(args.dpapi_path),
-        dpapi_scope=str(args.dpapi_scope),
-        cert_path=Path(args.cert_path),
-        pin_path=Path(args.pin_path),
-        dns_port=args.dns_port,
-    )
+    effective_require_tray = bool(args.require_tray) and not bool(args.allow_headless)
+    try:
+        daemon = FamilioAgentDaemon(
+            server_url=args.server,
+            offline=bool(args.offline),
+            safe_mode=bool(args.safe_mode),
+            enroll_code=args.enroll,
+            interval_sec=float(args.interval),
+            tick_interval_sec=float(args.tick_interval),
+            pipe_name=str(args.pipe_name),
+            db_path=Path(args.db_path),
+            dpapi_path=Path(args.dpapi_path),
+            dpapi_scope=str(args.dpapi_scope),
+            cert_path=Path(args.cert_path),
+            pin_path=Path(args.pin_path),
+            dns_port=args.dns_port,
+            require_tray=effective_require_tray,
+            tray_grace_sec=float(args.tray_grace_sec),
+        )
+    except ValueError as exc:
+        print(f"[LỖI THAM SỐ] {exc}", file=sys.stderr)
+        return 2
 
     def _print_banner(d: FamilioAgentDaemon) -> None:
         print("=" * 78)

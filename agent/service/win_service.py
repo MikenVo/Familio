@@ -24,6 +24,7 @@ Triển khai:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
 import logging
 import os
@@ -49,6 +50,8 @@ from agent.ipc.pipe_server import DEFAULT_PIPE_NAME
 from agent.main import (
     DEFAULT_SYNC_INTERVAL_SEC,
     DEFAULT_TICK_INTERVAL_SEC,
+    DEFAULT_TRAY_GRACE_SEC,
+    STOP_REASON_ANTI_HIDDEN,
     FamilioAgentDaemon,
 )
 from agent.network.auth_manager import (
@@ -247,6 +250,7 @@ class FamilioWindowsService(win32serviceutil.ServiceFramework):
     # Các thuộc tính lớp hỗ trợ kiểm thử tự động an toàn (không đụng C:\ProgramData)
     _default_config_path: Path = DEFAULT_SERVICE_CONFIG_PATH
     _daemon_cls: type[FamilioAgentDaemon] = FamilioAgentDaemon
+    _interactive_user_check_fn: Callable[[], bool] | None = None
 
     def __init__(self, args: Any) -> None:
         super().__init__(args)
@@ -307,8 +311,40 @@ class FamilioWindowsService(win32serviceutil.ServiceFramework):
         """
         self.SvcDoRun()
 
+    def _handle_daemon_internal_stop(self, reason: str) -> None:
+        """
+        Cầu nối dừng sạch nội bộ từ `FamilioAgentDaemon` (ví dụ Watchdog chống chạy ẩn F5):
+        - Ghi cảnh báo vào Rotating Log & Windows Event Log.
+        - Báo `SERVICE_STOP_PENDING` và đánh thức `self.hWaitStop` với `failed = False`
+          để `SvcDoRun` kết thúc bằng `SERVICE_STOPPED (win32ExitCode=0, svcExitCode=0)`,
+          tuyệt đối KHÔNG kích hoạt SCM Recovery tự khởi động lại.
+        """
+        clean_reason = str(reason or STOP_REASON_ANTI_HIDDEN).strip() or STOP_REASON_ANTI_HIDDEN
+        self._stop_reason = clean_reason
+        logger.warning(
+            "[SERVICE] Nhận tín hiệu tự dừng nội bộ từ Daemon (reason=%s) -> dừng sạch với exit_code=0.",
+            clean_reason,
+        )
+        log_event_warning(
+            f"{SERVICE_DISPLAY_NAME} ({SERVICE_NAME}): dừng sạch theo cơ chế bảo vệ nội bộ "
+            f"(reason={clean_reason}, không kích hoạt SCM Recovery)."
+        )
+        self.ReportServiceStatus(
+            win32service.SERVICE_STOP_PENDING,
+            waitHint=DEFAULT_STOP_WAIT_HINT_MS,
+        )
+        if self.hWaitStop is not None:
+            try:
+                win32event.SetEvent(self.hWaitStop)
+            except Exception:
+                pass
+
     def _create_daemon(self, config: ServiceConfig) -> FamilioAgentDaemon:
-        return self._daemon_cls(**config.to_daemon_kwargs())
+        kwargs = config.to_daemon_kwargs()
+        kwargs["on_internal_stop"] = self._handle_daemon_internal_stop
+        if self._interactive_user_check_fn is not None:
+            kwargs["interactive_user_check_fn"] = self._interactive_user_check_fn
+        return self._daemon_cls(**kwargs)
 
     def SvcDoRun(self) -> None:
         """
@@ -420,6 +456,17 @@ class FamilioWindowsService(win32serviceutil.ServiceFramework):
                     "[SERVICE] %s kết thúc bất thường (exit_code=1, dns_restored=%s).",
                     SERVICE_NAME,
                     dns_restored_confirmed,
+                )
+            elif self._stop_reason == STOP_REASON_ANTI_HIDDEN:
+                logger.warning(
+                    "[SERVICE] %s đã dừng sạch theo cơ chế chống chạy ẩn F5 (reason=%s, exit_code=0, dns_restored=%s).",
+                    SERVICE_NAME,
+                    self._stop_reason,
+                    dns_restored_confirmed,
+                )
+                log_event_warning(
+                    f"{SERVICE_DISPLAY_NAME} ({SERVICE_NAME}) đã dừng sạch (SERVICE_STOPPED, exit_code=0) "
+                    f"do thiếu Tray UI ({self._stop_reason})."
                 )
             elif self._stop_reason == "shutdown":
                 logger.info(
@@ -589,6 +636,8 @@ def install_service(
     pin_path: Path | str | None = DEFAULT_ROOT_CA_PIN_PATH,
     dns_port: int | None = None,
     log_dir: Path | str = LOG_DIR,
+    allow_headless: bool = False,
+    tray_grace_sec: float = DEFAULT_TRAY_GRACE_SEC,
     verbose: bool = False,
     config_path: Path | str = DEFAULT_SERVICE_CONFIG_PATH,
     data_dir: Path | str = DATA_DIR,
@@ -642,6 +691,8 @@ def install_service(
         pin_path=str(Path(pin_path).resolve()) if pin_path is not None else None,
         dns_port=dns_port,
         log_dir=str(Path(log_dir).resolve()),
+        allow_headless=bool(allow_headless),
+        tray_grace_sec=float(tray_grace_sec),
         verbose=bool(verbose),
     )
     saved_config_path = save_service_config(
@@ -981,6 +1032,11 @@ def get_service_status(
             parsed = load_service_config(target_cfg)
             config_info["valid"] = True
             config_info["values"] = parsed.to_dict()
+            config_info["anti_hidden"] = {
+                "require_tray": not parsed.allow_headless,
+                "allow_headless": parsed.allow_headless,
+                "tray_grace_sec": parsed.tray_grace_sec,
+            }
             dpapi_file = Path(parsed.dpapi_path)
             config_info["dpapi_credentials_exists"] = dpapi_file.is_file()
             config_info["dpapi_detected_scope"] = (

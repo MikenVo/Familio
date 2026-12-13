@@ -233,6 +233,7 @@ Các lệnh hỗ trợ (Hợp đồng giao tiếp v2):
   request_extra_time <phút> [lý do...]  - Gửi yêu cầu xin thêm giờ (5..120 phút, giới hạn 60s/lần)
   extra <phút> [lý do...]               - Viết tắt của request_extra_time
   force_sync | sync                     - Yêu cầu đồng bộ chính sách ngay (giới hạn 10s/lần)
+  report_idle <giây>                    - Báo cáo thời gian không thao tác (idle_sec) lên Agent Session 0
   raw <chuỗi JSON hoặc văn bản thô>     - Gửi payload tùy ý để kiểm thử bảo mật/lỗi
   help                                  - Hiển thị hướng dẫn
   quit | exit                           - Thoát chế độ tương tác
@@ -296,6 +297,21 @@ def _run_interactive(client: NamedPipeTrayClient) -> int:
             elif cmd in ("force_sync", "sync"):
                 resp, ms = client.send_request("force_sync", {}, on_event=_show_event)
                 _print_response("force_sync", resp, ms)
+            elif cmd in ("report_idle", "report_activity", "tray_heartbeat"):
+                if len(parts) < 2:
+                    print("Cách dùng: report_idle <số_giây_không_âm> (ví dụ: report_idle 0 hoặc report_idle 320)")
+                    continue
+                try:
+                    idle_sec = float(parts[1])
+                except ValueError:
+                    print("[LỖI] Giá trị idle_sec phải là số thực không âm (>= 0).")
+                    continue
+                resp, ms = client.send_request(
+                    "report_activity",
+                    {"idle_sec": idle_sec},
+                    on_event=_show_event,
+                )
+                _print_response("report_activity", resp, ms)
             elif cmd in ("request_extra_time", "extra"):
                 if len(parts) < 2:
                     print("Cách dùng: request_extra_time <số_phút_5_đến_120> [lý do]")
@@ -367,6 +383,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Lý do xin thêm giờ khi gọi action=request_extra_time (tối đa 200 ký tự).",
     )
     parser.add_argument(
+        "--idle-sec",
+        type=float,
+        default=0.0,
+        help="Số giây idle gửi lên khi gọi action=report_activity / report_idle (mặc định: 0.0).",
+    )
+    parser.add_argument(
         "--raw",
         type=str,
         default=None,
@@ -409,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
                 "status": "get_status",
                 "sync": "force_sync",
                 "extra": "request_extra_time",
+                "report_idle": "report_activity",
             }
             resolved_action = alias_map.get(action_name.lower(), action_name)
             payload: dict[str, Any] = {}
@@ -417,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
                     "requested_minutes": int(args.minutes),
                     "reason": str(args.reason),
                 }
+            elif resolved_action in ("report_activity", "tray_heartbeat"):
+                payload = {"idle_sec": float(args.idle_sec)}
 
             resp, ms = client.send_request(resolved_action, payload)
             _print_response(resolved_action, resp, ms)

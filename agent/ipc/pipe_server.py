@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
 import logging
+import math
 from pathlib import Path
 import sys
 import threading
@@ -73,12 +74,16 @@ DEFAULT_PIPE_MODE: int = (
     | PIPE_REJECT_REMOTE_CLIENTS
 )
 
-# Danh sách 4 hành động duy nhất được phép từ Tray UI (Allowlist — Mục 3.1 Hợp đồng 2)
+# Danh sách hành động được phép từ Tray UI:
+# - 4 hành động cốt lõi chuẩn Hợp đồng 2 (Mục 3.1): get_status, request_extra_time, force_sync, ping
+# - 2 bí danh tùy chọn tương thích ngược (Bước 8): report_activity / tray_heartbeat
 ALLOWED_ACTIONS: frozenset[str] = frozenset({
     "get_status",
     "request_extra_time",
     "force_sync",
     "ping",
+    "report_activity",
+    "tray_heartbeat",
 })
 
 # Tập các hành động đặc quyền bị nghiêm cấm từ phía Tray UI -> trả mã lỗi FORBIDDEN
@@ -452,6 +457,11 @@ class IpcPipeServer:
         self._sessions: dict[str, _ClientSession] = {}
         self._pending_commands: dict[str, _PendingCommand] = {}
 
+        # Theo dõi hiện diện & báo cáo idle của Tray UI (thread-safe dưới self._state_lock)
+        self._last_tray_seen_mono: float | None = None
+        self._last_reported_idle_sec: float | None = None
+        self._last_idle_report_mono: float | None = None
+
         if auto_wire_enforcer_callbacks:
             self.attach_enforcer_callbacks()
 
@@ -470,6 +480,54 @@ class IpcPipeServer:
         """Số lượng máy khách Tray UI đang kết nối hiện tại."""
         with self._state_lock:
             return len(self._sessions)
+
+    @property
+    def last_tray_seen_mono(self) -> float | None:
+        """
+        Mốc `monotonic()` gần nhất phát hiện Tray UI hiện diện (cập nhật liên tục
+        khi có phiên đang kết nối, khi kết nối mới, nhận bản tin hoặc ngay lúc ngắt kết nối).
+        """
+        with self._state_lock:
+            if self._sessions:
+                self._last_tray_seen_mono = float(self.monotonic_fn())
+            return self._last_tray_seen_mono
+
+    @property
+    def last_reported_idle_sec(self) -> float | None:
+        """Giá trị `idle_sec` gần nhất do Tray UI báo cáo qua `report_activity`."""
+        with self._state_lock:
+            return self._last_reported_idle_sec
+
+    @property
+    def last_idle_report_mono(self) -> float | None:
+        """Mốc `monotonic()` khi nhận báo cáo `report_activity` gần nhất từ Tray UI."""
+        with self._state_lock:
+            return self._last_idle_report_mono
+
+    def _touch_tray_seen(self) -> float:
+        """Cập nhật mốc `last_tray_seen_mono` một cách an toàn đa luồng."""
+        now_m = float(self.monotonic_fn())
+        with self._state_lock:
+            self._last_tray_seen_mono = now_m
+        return now_m
+
+    def get_fresh_tray_idle_sec(self, max_age_sec: float = 15.0) -> float | None:
+        """
+        Trả về `last_reported_idle_sec + (now_mono - last_idle_report_mono)` nếu báo cáo
+        hoạt động từ Tray UI còn tươi trong vòng `<= max_age_sec` giây; ngược lại trả `None`.
+        """
+        limit = max(0.0, float(max_age_sec))
+        with self._state_lock:
+            if (
+                self._last_reported_idle_sec is None
+                or self._last_idle_report_mono is None
+            ):
+                return None
+            now_m = float(self.monotonic_fn())
+            age = max(0.0, now_m - self._last_idle_report_mono)
+            if age > limit:
+                return None
+            return max(0.0, float(self._last_reported_idle_sec) + age)
 
     def attach_enforcer_callbacks(self) -> None:
         """
@@ -795,6 +853,7 @@ class IpcPipeServer:
                 self._safe_close_handle(pipe_handle)
                 return
             self._sessions[session_id] = session
+            self._last_tray_seen_mono = float(self.monotonic_fn())
 
         worker.start()
 
@@ -1028,6 +1087,7 @@ class IpcPipeServer:
                 pass
             with self._state_lock:
                 self._sessions.pop(session.session_id, None)
+                self._last_tray_seen_mono = float(self.monotonic_fn())
             # Chờ mọi thao tác ghi đang dở (nếu có) thoát xong rồi mới đóng handle an toàn
             with session.write_lock:
                 try:
@@ -1163,6 +1223,7 @@ class IpcPipeServer:
             )
 
         try:
+            self._touch_tray_seen()
             if action_clean == "ping":
                 return self._handle_ping(req_id)
             if action_clean == "get_status":
@@ -1171,6 +1232,8 @@ class IpcPipeServer:
                 return self._handle_request_extra_time(req_id, payload)
             if action_clean == "force_sync":
                 return self._handle_force_sync(req_id)
+            if action_clean in ("report_activity", "tray_heartbeat"):
+                return self._handle_report_activity(req_id, payload)
         except Exception as exc:
             logger.exception("Lỗi nội bộ khi xử lý hành động IPC '%s': %s", action_clean, exc)
             return _build_error_response(
@@ -1192,6 +1255,48 @@ class IpcPipeServer:
     def _handle_ping(self, req_id: str) -> dict[str, Any]:
         """Xử lý `ping` (Mục 4.1.D Hợp đồng 2)."""
         return _build_ok_response(req_id, {"status": "alive"})
+
+    def _handle_report_activity(
+        self,
+        req_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Xử lý lệnh tùy chọn `report_activity` (bí danh `tray_heartbeat`):
+        Nhận `{"idle_sec": <float >= 0>}` từ Tray UI (Session 1+), kiểm tra hợp lệ
+        (loại trừ bool, âm, NaN, Inf), cập nhật `last_reported_idle_sec`,
+        `last_idle_report_mono` và `last_tray_seen_mono`.
+        """
+        raw_idle = payload.get("idle_sec")
+        if (
+            raw_idle is None
+            or isinstance(raw_idle, bool)
+            or not isinstance(raw_idle, (int, float))
+        ):
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Trường 'idle_sec' phải là số thực không âm hợp lệ (>= 0).",
+            )
+
+        idle_val = float(raw_idle)
+        if math.isnan(idle_val) or math.isinf(idle_val) or idle_val < 0.0:
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Trường 'idle_sec' phải là số hữu hạn không âm (>= 0).",
+            )
+
+        now_m = float(self.monotonic_fn())
+        with self._state_lock:
+            self._last_reported_idle_sec = idle_val
+            self._last_idle_report_mono = now_m
+            self._last_tray_seen_mono = now_m
+
+        return _build_ok_response(
+            req_id,
+            {"accepted": True, "idle_sec": idle_val},
+        )
 
     def _resolve_live_status_payload(self) -> dict[str, Any]:
         """
@@ -1244,7 +1349,8 @@ class IpcPipeServer:
                 idle_fn = getattr(self.screentime, "idle_sec_fn", None)
                 if callable(idle_fn):
                     idle_limit = float(getattr(self.screentime, "idle_timeout_sec", 300))
-                    is_idle = float(idle_fn()) >= idle_limit
+                    raw_idle = idle_fn()
+                    is_idle = (raw_idle is not None) and (float(raw_idle) >= idle_limit)
             except Exception:
                 is_idle = bool(getattr(self.coordinator, "_last_is_idle", False))
 
