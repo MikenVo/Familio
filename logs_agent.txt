@@ -553,3 +553,46 @@ Quy chuẩn: Mỗi mục bắt buộc theo mốc YYYY-MM-DD HH:MM và đủ 2 ph
    - **Thiết kế Cơ chế Chống chạy ẩn F5 (Tray Watchdog) an toàn với Windows SCM**:
      + *Minh bạch & chống chạy ẩn (F5):* Yêu cầu bảo vệ quyền riêng tư buộc Agent không được vận hành âm thầm kéo dài khi biểu tượng Tray UI biến mất khỏi phiên làm việc của người dùng. Tuy nhiên, lúc máy vừa khởi động và đang dừng ở màn hình Login/Lock (chưa có phiên người dùng mở khóa), Tray UI chưa thể khởi chạy — do đó Watchdog bắt buộc kiểm tra `interactive_user_check_fn()` (`has_unlocked_interactive_user` qua WTS trong Session 0) và **tạm dừng / đặt lại bộ đếm về `None`** ở màn hình khóa/Login để tránh tự tắt nhầm lúc khởi động máy.
      + *Thoát sạch mã 0 để không xung đột với SCM Recovery:* Ở Bước 7, dịch vụ đã bật `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = True` (hồi sinh sau 5s -> 15s -> 60s cho mọi lỗi khác 0). Nếu Watchdog F5 dừng bằng cách ném ngoại lệ hoặc kết thúc với mã lỗi khác 0, SCM sẽ tự khởi động lại dịch vụ thành vòng lặp vô tận (vi phạm mục tiêu F5). Nhờ cầu nối `on_internal_stop` -> `_handle_daemon_internal_stop` đánh thức `hWaitStop` với `failed = False`, `FamilioWindowsService` dừng sạch, khôi phục DNS Windows và báo `SERVICE_STOPPED (win32ExitCode=0, svcExitCode=0)` nên SCM giữ nguyên trạng thái dừng, trong khi các sự cố crash thật sự vẫn được SCM Recovery tự hồi sinh.
+
+
+
+--------------------------------------------------------------------------------
+[2026-12-13 13:07] [AGENT] Bước 8.5 — Vá lỗi tiền ghép nối (Pre-integration Fixes: 2 Blocker + 4 Non-blocker)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện (6 hạng mục vá lỗi, Danh sách file cập nhật & Kết quả nghiệm thu):
+   - **[Blocker — C3] Sửa parser `group_budgets` và bổ sung chế độ `ALLOWLIST` (`agent/enforcer/app_controller.py`, `agent/ipc/pipe_server.py`)**:
+     + Cập nhật `_parse_group_budgets()` đọc tên nhóm theo thứ tự ưu tiên `group_id` → `group` → `group_name` → `name` → `id` (tương thích 100% Hợp đồng 1 và bộ test cũ).
+     + Hỗ trợ tường minh `GroupBudgetConfig.limit_sec: int | None`: khi `"daily_limit_min"` (hoặc các khóa giới hạn khác) có mặt với giá trị `None` (`null` trong JSON), hiểu là **không giới hạn thời gian** (`limit_sec = None`, không rơi về mặc định `3600s`, không phát cảnh báo hay đóng nhóm); chỉ khi thiếu hẳn mọi khóa giới hạn mới áp dụng mặc định an toàn `3600s`. Cập nhật an toàn toàn bộ nhánh đọc `limit_sec` trong `AppController`, `EnforcerCoordinator.get_status_snapshot()` và `IpcPipeServer._resolve_live_status_payload()`.
+     + Bổ sung `_parse_app_control_mode()` và `_parse_allowlist_rules()` hỗ trợ chế độ `app_control.mode == "ALLOWLIST"` cùng danh sách `allowed_apps` (so khớp cả tên tiến trình lẫn SHA-256). Mở rộng `SYSTEM_WHITELIST_EXES` bảo vệ tuyệt đối tiến trình hệ thống Windows, `pythonservice.exe`, Agent và Tray UI; mọi tiến trình người dùng ngoài danh sách đều bị đóng và ghi sự kiện `blocked_app` (kèm đẩy `app_blocked` sang Tray UI) với `reason="allowlist_not_permitted"`. Giữ nguyên 100% hành vi cũ khi `mode == "BLACKLIST"` / `"BLOCKLIST"` hoặc thiếu.
+   - **[Blocker — D4] Bảo toàn DPAPI/Token khi thực thi `WIPE_LOCAL_DATA` (`agent/network/command_dispatcher.py`)**:
+     + Xóa bỏ lời gọi `self.auth_manager.clear_session()` trong nhánh `WIPE_LOCAL_DATA`.
+     + Chỉ xóa dữ liệu hoạt động cục bộ của trẻ trong `LocalStorage` (`wipe_local_data`, tôn trọng `wipe_before_ts` nếu có hoặc xóa toàn bộ nếu bỏ trống) và reset bộ đếm/cache (`screentime`, `app_controller`, `dns_proxy`).
+     + Giữ nguyên `auth_credentials.dpapi`, token trên RAM và `device_config` để Agent gửi được `ACK` (qua cả WebSocket lẫn `ack_command_rest`) và tiếp tục đồng bộ bình thường; giữ nguyên `clear_session()` cho luồng thu hồi thiết bị thật (`HTTP 403 DEVICE_REVOKED` / WebSocket `4003`).
+   - **[Non-blocker — D1] Lưu `device_config` khi chạy `--enroll` ở `sync_runner.py` (`agent/network/sync_runner.py`)**:
+     + Bổ sung `_sync_device_identity_to_storage()` và gọi ngay sau khi `auth_mgr.enroll(...)` thành công (và khi đã `is_enrolled`) để đồng bộ `device_id`, `child_id`, `refresh_token`, `policy_secret` vào `LocalStorage.device_config` khớp hành vi `agent/main.py`, tránh lỗi `403 DEVICE_MISMATCH / CHILD_ID_MISMATCH` khi đẩy lô sự kiện.
+   - **[Non-blocker — B3] Tôn trọng header `Retry-After` khi gặp HTTP `429` (`agent/network/auth_manager.py`, `agent/network/sync_client.py`, `agent/network/__init__.py`, `agent/main.py`, `agent/network/sync_runner.py`)**:
+     + Bổ sung `parse_retry_after()` (không phân biệt hoa/thường, chấp nhận số giây dương hữu hạn, giới hạn trần an toàn tối đa `300.0s`, tự rơi về backoff mặc định khi thiếu/sai định dạng) và ngoại lệ `RateLimitedError(AuthError)` mang thuộc tính `retry_after_sec`.
+     + Nâng cấp `AuthManager` (gắn `retry_after_sec`, hỗ trợ `retry_on_429` có chờ ngắt được qua `stop_event`, tuyệt đối không xóa DPAPI khi 429) và `SyncClient` (`send_heartbeat`, `sync_policy_if_needed`, `flush_events`, `ack_command_rest`, `sync_once`) trả kèm `rate_limited=True` & `retry_after_sec`, bảo toàn hàng đợi sự kiện và để vòng lặp đồng bộ của `FamilioAgentDaemon` / `sync_runner` tạm hoãn đúng thời lượng mà vẫn dừng sạch theo `stop_event`.
+   - **[Non-blocker — D3] Gửi kèm `reason` cho `unlock_request` & đẩy `extra_time_result` sang Tray UI (`agent/ipc/pipe_server.py`, `agent/network/command_dispatcher.py`, `agent/main.py`)**:
+     + Định dạng `subject` của sự kiện `unlock_request` bằng `_format_unlock_request_subject()` (`{request_id}:{requested_minutes}m:{clean_reason}`, bỏ ký tự xuống dòng, khử `://`, cắt gọn tối đa `120` ký tự) mà vẫn giữ chặt đúng 7 trường chuẩn F3 (`ts`, `device_id`, `child_id`, `type`, `subject`, `duration_sec`, `policy_id`).
+     + Đấu dây `pipe_server` / `on_add_time` vào `CommandDispatcher` (tự động gắn trong `FamilioAgentDaemon`): ngay khi thực thi thành công `ADD_TIME`, phát sự kiện `extra_time_result` chuẩn Hợp đồng 2 (Mục 4.2.E: `request_id`, `approved`, `granted_minutes`, `message`) qua `IpcPipeServer.push_extra_time_result()` tới Tray UI.
+   - **[Non-blocker — E2 phòng thủ] Phản hồi khung JSON `PING` (`agent/network/ws_client.py`)**:
+     + Giữ nguyên WebSocket RFC 6455 control frames (`ping_interval=30, ping_timeout=10`), đồng thời bổ sung nhánh phòng thủ trả ngay `{"msg_type": "PONG", "ts": ...}` nếu Server gửi khung JSON text có `msg_type == "PING"`.
+   - **Danh sách tệp tin tạo mới / cập nhật**:
+     + Tạo mới: `tests/test_pre_integration_fixes.py` (6 kịch bản phủ đủ toàn bộ 6 hạng mục).
+     + Cập nhật: `agent/enforcer/app_controller.py`, `agent/network/command_dispatcher.py`, `agent/network/sync_runner.py`, `agent/network/auth_manager.py`, `agent/network/sync_client.py`, `agent/network/ws_client.py`, `agent/network/__init__.py`, `agent/ipc/pipe_server.py`, `agent/main.py`, `tests/test_sync_and_ws.py`, `logs_agent.txt`.
+   - **Kết quả nghiệm thu kiểm chứng thực tế**:
+     + `pytest tests/test_pre_integration_fixes.py -v` -> **PASS 100% (6/6 kịch bản trong 4.42s)**.
+     + `pytest -v` -> **PASS 100% (92/92 bài kiểm thử toàn dự án trong 39.48s, 0 lỗi hồi quy)**.
+     + `python -W error::RuntimeWarning -m agent.main --help` -> `returncode = 0` (0 `RuntimeWarning`).
+     + `python -W error::RuntimeWarning -m agent.network.sync_runner --help` -> `returncode = 0` (0 `RuntimeWarning`).
+
+2. Lý do thực hiện:
+   - **Khắc phục triệt để 2 lỗi Blocker trước khi ghép nối Online Bước 1**:
+     + *Lỗi C3 (`group_budgets` & `ALLOWLIST`)*: Server gửi danh sách nhóm dùng khóa `"group_id"` và biểu diễn nhóm không giới hạn (như `"study"`) bằng `"daily_limit_min": null`. Trước khi vá, Agent bỏ qua mục dùng `"group_id"` hoặc rơi `null` về mặc định `3600s` (gây khóa oan ứng dụng học tập), và chưa thực thi chế độ `ALLOWLIST` khi phụ huynh chọn khóa chặt danh sách ứng dụng cho phép.
+     + *Lỗi D4 (`WIPE_LOCAL_DATA`)*: Theo Hợp đồng 1, lệnh `WIPE_LOCAL_DATA` chỉ yêu cầu xóa lịch sử sự kiện và cache hoạt động cục bộ của trẻ trong khi thiết bị vẫn `ACTIVE` trên Server. Việc gọi `clear_session()` trước đây tự xóa mất tệp DPAPI và token ngay trong lúc thực thi lệnh khiến chính lời gọi `ack_command_rest` ngay sau đó văng `ReEnrollmentRequiredError` và làm thiết bị mất ghép đôi oan.
+   - **Hoàn thiện tính ổn định ghép nối Bước 1 và đón đầu tích hợp Tray UI Bước 2**:
+     + Lưu `device_config` ngay trong `sync_runner.py --enroll` (D1) giúp các sự kiện sinh ra sau ghép đôi luôn mang đúng `device_id`/`child_id` khớp claim JWT trên Server.
+     + Tôn trọng `Retry-After` có trần `300.0s` khi gặp HTTP `429` (B3) ngăn bão retry làm chạm ngưỡng Rate Limit trên Server mà vẫn cho phép Daemon thoát sạch trong `< 3s` qua `stop_event`.
+     + Truyền `reason` gọn gàng vào `subject` (giữ đúng 7 trường F3 chống lỗi `extra="forbid"` phía Server) kết hợp đẩy sự kiện `extra_time_result` qua Named Pipe ngay khi nhận `ADD_TIME` (D3) khép kín vòng lặp trải nghiệm xin thêm giờ giữa Tray UI ↔ Agent ↔ Server.
+     + Nhánh phản hồi JSON `PING` → `PONG` (E2) đảm bảo tương thích phòng thủ với mọi phiên bản Server WebSocket mà không ảnh hưởng chuẩn RFC 6455.

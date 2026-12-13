@@ -1478,7 +1478,8 @@ def test_08_unlock_wipe_local_data_and_sync_runner_cli_once(
     assert unlock_res.status == "EXECUTED"
     assert screentime.lock_active is False
 
-    # 3. Kiểm tra lệnh WIPE_LOCAL_DATA xóa sự kiện & xóa tệp DPAPI trong tmp_path
+    # 3. Kiểm tra lệnh WIPE_LOCAL_DATA xóa sự kiện/cache cục bộ NHƯNG giữ nguyên DPAPI và gửi ACK thành công
+    auth_mgr: AuthManager = mock_env["auth_manager"]
     storage.enqueue_event(
         ts=1795538000,
         device_id=server.device_id,
@@ -1489,6 +1490,7 @@ def test_08_unlock_wipe_local_data_and_sync_runner_cli_once(
         policy_id=105,
     )
     assert dpapi_path.exists()
+    assert auth_mgr.access_token is not None
 
     wipe_res = dispatcher.dispatch({
         "command_id": 803,
@@ -1497,7 +1499,34 @@ def test_08_unlock_wipe_local_data_and_sync_runner_cli_once(
     })
     assert wipe_res.status == "EXECUTED"
     assert storage.get_unsynced_batch() is None
-    assert not dpapi_path.exists()
+    # Theo Hợp đồng 1: WIPE_LOCAL_DATA KHÔNG xóa DPAPI, token trên RAM hay device_config
+    assert dpapi_path.exists()
+    assert auth_mgr.access_token is not None
+    assert storage.get_device_config() is not None
+    # Đọc lại từ tệp DPAPI vừa được bảo toàn (sau vòng xoay token của bước 1) và gửi REST ACK thành công
+    with AuthManager(
+        server_url=server.base_url,
+        dpapi_path=dpapi_path,
+        cert_path=Path(pki["ca_cert_path"]),
+        pin_path=Path(pki["ca_pin_path"]),
+    ) as post_wipe_auth:
+        post_wipe_sync = SyncClient(
+            auth_manager=post_wipe_auth,
+            storage=storage,
+            command_dispatcher=dispatcher,
+            safe_mode=True,
+        )
+        ack_ok = post_wipe_sync.ack_command_rest(
+            wipe_res.command_id,
+            status=wipe_res.status,
+            executed_at=wipe_res.executed_at,
+            detail=wipe_res.detail,
+        )
+    assert ack_ok is True
+    assert any(
+        a["command_id"] == 803 and a["status"] == "EXECUTED"
+        for a in server.rest_command_acks
+    )
 
 
 # ==============================================================================
