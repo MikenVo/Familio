@@ -1,0 +1,20 @@
+#timeWarning {
+    background: white; border: 1px solid #e2e8f0; border-radius: 16px;
+}
+#timeWarning QWidget {
+    font-family: "Be Vietnam Pro", "Segoe UI", Arial; font-size: 12px; color: #1e293b;
+}
+#timeWarning #warningBrand { font-size: 14px; font-weight: 700; }
+#timeWarning #warningTitle { font-size: 18px; font-weight: 700; }
+#timeWarning #warningTitle[urgency="warning"] { color: #b45309; }
+#timeWarning #warningTitle[urgency="danger"] { color: #b91c1c; }
+#timeWarning #warningBody { color: #64748b; }
+#timeWarning QPushButton {
+    background: white; border: 1px solid #e2e8f0; border-radius: 10px;
+    font-weight: 600; padding: 0;
+}
+#timeWarning QPushButton:hover { background: #eef2ff; }
+#timeWarning #warningExtra { background: #6366f1; color: white; border: none; }
+#timeWarning #warningExtra:hover { background: #5558e6; }
+#timeWarning #warningExtra:disabled { background: #eef2ff; color: #64748b; }
+#timeWarning #warningClose { border: none; font-size: 18px; color: #64748b; }

@@ -2,8 +2,8 @@ param([string]$Python = "python")
 $ErrorActionPreference = "Stop"
 
 $icon = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\assets\familio.ico")).ProviderPath
-$image = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\assets\familio.png")).ProviderPath
-$theme = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\styles\theme.qss")).ProviderPath
+$assets = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\assets")).ProviderPath
+$styles = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\styles")).ProviderPath
 $entry = (Join-Path $PSScriptRoot "entry.py")
 
 Push-Location (Join-Path $PSScriptRoot "..\..\..")
@@ -15,8 +15,8 @@ try {
 
     & $Python -m PyInstaller --noconfirm --clean --onefile --windowed --name FamilioTray `
         --icon $icon `
-        --add-data "${image}:agent/tray_ui/assets" `
-        --add-data "${theme}:agent/tray_ui/styles" `
+        --add-data "${assets}:agent/tray_ui/assets" `
+        --add-data "${styles}:agent/tray_ui/styles" `
         --collect-submodules pycaw --hidden-import comtypes.stream `
         --specpath build --paths (Get-Location).Path $entry
     if ($LASTEXITCODE -ne 0) { throw "Tray bundle build failed" }

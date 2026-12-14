@@ -15,3 +15,87 @@ QPushButton:hover { border-color: #167787; }
 QPushButton#primary:hover { background: #166978; }
 QPushButton:focus, QLineEdit:focus, QSpinBox:focus { border: 2px solid #167787; }
 QPushButton:disabled, QPushButton#primary:disabled { color: #53677b; background: #eef1f4; border: 1px solid #d5dfe8; }
+
+/* Child Dashboard — Figma 5:2 */
+#dashboardBackground, #dashboard { background: #f8fafc; }
+#dashboard QWidget, QMenu#dashboardMenu {
+    font-family: "Be Vietnam Pro", "Segoe UI", Arial;
+    font-size: 12px;
+    color: #64748b;
+}
+#dashboard #sidebar { background: white; }
+#dashboard #card { background: white; border: 1px solid #edf1f6; border-radius: 16px; }
+#dashboard #logo { font-size: 21px; font-weight: 700; color: #1e293b; }
+#dashboard #welcome { font-size: 23px; font-weight: 700; color: #1e293b; }
+#dashboard #caption { color: #94a3b8; font-size: 10px; font-weight: 600; }
+#dashboard #footnote { color: #94a3b8; font-size: 10px; }
+#dashboard #nav {
+    text-align: left; padding: 0 0 0 46px; font-weight: 500;
+    background: transparent; border: none; border-radius: 10px;
+}
+#dashboard #nav:enabled:unchecked:hover, #dashboard #subNav:hover { background: #f5f7ff; }
+#dashboard #nav:checked, #dashboard #nav[active="true"] {
+    padding-left: 42px; background: #eef2ff; color: #6366f1; font-weight: 600;
+}
+#dashboard #nav[active="false"] {
+    background: transparent; color: #64748b; padding-left: 42px; font-weight: 500;
+}
+#dashboard #nav[active="false"]:hover { background: #f5f7ff; }
+#dashboard #subNav {
+    text-align: left; padding: 0 0 0 14px; font-weight: 500;
+    background: transparent; color: #64748b; border: none; border-radius: 8px;
+}
+#dashboard #subNav:checked { background: #eef2ff; color: #6366f1; font-weight: 600; }
+#dashboard #heading { font-size: 14px; font-weight: 600; color: #1e293b; }
+#dashboard #detail { font-size: 11px; }
+#dashboard #summary { font-size: 10px; }
+#dashboard #unit { font-size: 11px; font-weight: 500; }
+#dashboard #today { font-size: 10px; font-weight: 600; color: #6366f1; background: #eef2ff; border-radius: 11px; }
+#dashboard #clock { font-size: 34px; font-weight: 700; color: #1e293b; }
+#dashboard #request {
+    color: white; background: #6366f1; border-radius: 10px;
+    padding: 0; border: none; font-size: 13px; font-weight: 600;
+}
+#dashboard #total { font-size: 22px; font-weight: 700; color: #1e293b; }
+#dashboard #used, #dashboard #left { font-size: 16px; font-weight: 600; color: #1e293b; }
+#dashboard #left { color: #6366f1; }
+#dashboard #divider { background: #e2e8f0; }
+#dashboard #line { background: #e0e7ff; }
+#dashboard QProgressBar { border: none; border-radius: 4px; background: #e9edfe; }
+#dashboard QProgressBar::chunk { background: #818cf8; border-radius: 4px; }
+#dashboard #connected {
+    background: #f0fdf4; color: #15803d; border-radius: 10px;
+    font-size: 11px; font-weight: 600;
+}
+QMenu#dashboardMenu {
+    background: white; border: 1px solid #e2e8f0; border-radius: 12px;
+    padding: 8px; color: #1e293b; font-weight: 500;
+}
+QMenu#dashboardMenu::item { padding: 8px 16px 9px 12px; border-radius: 8px; }
+QMenu#dashboardMenu::item:selected { background: #eef2ff; }
+QMenu#dashboardMenu::separator { height: 1px; background: #e2e8f0; margin: 4px 8px; }
+
+/* Child Dashboard — quota, weekly schedule and category budgets */
+#dashboard #readOnly, #dashboard #state {
+    background: #f1f5f9; color: #64748b; font-size: 10px; font-weight: 600;
+    border: none; border-radius: 12px; padding: 0;
+}
+#dashboard #smallBold { font-size: 10px; font-weight: 600; }
+#dashboard #quotaLeft { font-size: 22px; font-weight: 700; color: #6366f1; }
+#dashboard #ratio { color: #6366f1; font-weight: 600; }
+#dashboard #rowTitle, #dashboard #budgetLeft { color: #1e293b; font-size: 13px; font-weight: 600; }
+#dashboard #allowed { background: #22c55e; border-radius: 3px; }
+#dashboard #restricted { background: #e2e8f0; border-radius: 3px; }
+#dashboard #tile { background: #eef2ff; border-radius: 12px; }
+#dashboard ReadOnlyPage #card QProgressBar::chunk { background: #6366f1; }
+#dashboard #card[status="warning"] #tile, #dashboard #card[status="warning"] #state {
+    background: #fffbeb; color: #b45309;
+}
+#dashboard #card[status="warning"] #budgetLeft { color: #b45309; }
+#dashboard #card[status="warning"] QProgressBar::chunk { background: #d97706; }
+#dashboard #card[status="empty"] #state { background: #fef2f2; color: #b91c1c; }
+#dashboard #card[status="empty"] #budgetLeft { color: #b91c1c; }
+#dashboard #card[status="empty"] QProgressBar::chunk { background: #b91c1c; }
+#dashboard #toast {
+    background: #1e293b; color: white; font-size: 11px; font-weight: 500; border-radius: 12px;
+}

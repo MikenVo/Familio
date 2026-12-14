@@ -1,0 +1,21 @@
+FamilioComboBox, #comboOptions {
+    font-family: "Be Vietnam Pro", "Segoe UI", Arial;
+    font-size: 12px;
+    color: #1E293B;
+    background: #FFFFFF;
+    border: none;
+}
+FamilioComboBox, #comboPanel {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+}
+FamilioComboBox { padding: 0 32px 0 12px; }
+FamilioComboBox[hasIcon="true"] { padding-left: 36px; }
+FamilioComboBox:focus { border-color: #818CF8; }
+FamilioComboBox::drop-down { width: 0; border: none; background: transparent; }
+FamilioComboBox::down-arrow { image: none; }
+#comboOptions { outline: none; }
+#comboOptions QScrollBar:vertical { width: 8px; background: transparent; }
+#comboOptions QScrollBar::handle:vertical { background: #E2E8F0; min-height: 24px; border-radius: 4px; }
+#comboOptions QScrollBar::add-line:vertical, #comboOptions QScrollBar::sub-line:vertical { height: 0; }
