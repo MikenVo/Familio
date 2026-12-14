@@ -29,7 +29,6 @@ import psutil
 
 from agent.enforcer.screentime import (
     DEFAULT_TMP_TEST_DIR,
-    MAX_TEST_LOCK_MIN,
     ScreenTimeEnforcer,
     SystemAudioController,
     _to_utc7_datetime,
@@ -43,6 +42,7 @@ SYSTEM_WHITELIST_EXES: frozenset[str] = frozenset({
     "system",
     "system idle process",
     "registry",
+    "memory compression",
     "smss.exe",
     "csrss.exe",
     "wininit.exe",
@@ -54,8 +54,24 @@ SYSTEM_WHITELIST_EXES: frozenset[str] = frozenset({
     "explorer.exe",
     "applicationframehost.exe",
     "taskmgr.exe",
+    "fontdrvhost.exe",
+    "sihost.exe",
+    "ctfmon.exe",
+    "runtimebroker.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "dllhost.exe",
+    "spoolsv.exe",
+    "audiodg.exe",
     "python.exe",
     "pythonw.exe",
+    "pythonservice.exe",
+    "familio_agent.exe",
+    "familio_tray.exe",
+    "familiotray.exe",
+    "familio-tray.exe",
     "code.exe",
     "cmd.exe",
     "powershell.exe",
@@ -221,10 +237,10 @@ class AppRule:
 
 @dataclass(frozen=True)
 class GroupBudgetConfig:
-    """Cấu hình hạn mức thời gian sử dụng trong ngày cho một nhóm ứng dụng."""
+    """Cấu hình hạn mức thời gian sử dụng trong ngày cho một nhóm ứng dụng (`limit_sec=None` là không giới hạn)."""
 
     group_name: str
-    limit_sec: int
+    limit_sec: int | None
     grace_period_sec: int = 60
     kill_on_lock: bool = False
     rules: tuple[AppRule, ...] = field(default_factory=tuple)
@@ -384,14 +400,58 @@ def _parse_blacklist_rules(policy_dict: dict[str, Any]) -> list[AppRule]:
     return rules
 
 
+def _parse_app_control_mode(policy_dict: dict[str, Any]) -> str:
+    """
+    Trích xuất chế độ kiểm soát ứng dụng (`BLACKLIST` hoặc `ALLOWLIST`) từ policy_dict.
+    Mặc định hoặc `BLOCKLIST` / `BLACKLIST` -> `"BLACKLIST"`; `ALLOWLIST` -> `"ALLOWLIST"`.
+    """
+    raw_mode: Any = None
+    app_ctrl = policy_dict.get("app_control")
+    if isinstance(app_ctrl, dict):
+        raw_mode = app_ctrl.get("mode")
+    if raw_mode is None:
+        raw_mode = policy_dict.get("app_control_mode") or policy_dict.get("mode")
+    clean = str(raw_mode or "").strip().upper()
+    if clean == "ALLOWLIST":
+        return "ALLOWLIST"
+    return "BLACKLIST"
+
+
+def _parse_allowlist_rules(policy_dict: dict[str, Any]) -> list[AppRule]:
+    """Trích xuất danh sách quy tắc Allowlist (`allowed_apps`) từ policy_dict."""
+    raw_list: list[Any] = []
+    for key in ("allowlist", "allowed_apps", "app_allowlist"):
+        val = policy_dict.get(key)
+        if isinstance(val, list):
+            raw_list.extend(val)
+
+    app_ctrl = policy_dict.get("app_control")
+    if isinstance(app_ctrl, dict):
+        for key in ("allowlist", "allowed_apps"):
+            val = app_ctrl.get(key)
+            if isinstance(val, list):
+                raw_list.extend(val)
+
+    rules: list[AppRule] = []
+    for item in raw_list:
+        parsed = _parse_app_rule(item, default_reason="allowlist", group_name=None)
+        if parsed is not None:
+            rules.append(parsed)
+    return rules
+
+
 def _parse_group_budgets(
     policy_dict: dict[str, Any],
     default_grace_sec: int = 60,
 ) -> dict[str, GroupBudgetConfig]:
     """
     Trích xuất cấu hình hạn mức nhóm (group_budgets) từ policy_dict.
-    Hỗ trợ cả định dạng dict {group_name: {...}} lẫn list [{"group": ..., ...}].
+    Hỗ trợ cả định dạng dict {group_name: {...}} lẫn list [{"group_id": ..., ...}].
+    Thứ tự ưu tiên tên nhóm (list): group_id -> group -> group_name -> name -> id.
     Hỗ trợ daily_limit_sec (ưu tiên cho test nhanh) hoặc daily_limit_min * 60.
+    Khi khóa daily_limit_min (hoặc các khóa limit khác) có mặt với giá trị None (null):
+    hiểu là không giới hạn thời gian (`limit_sec = None`).
+    Chỉ khi thiếu hẳn mọi khóa giới hạn mới áp dụng mặc định an toàn 3600s.
     """
     raw_groups = policy_dict.get("group_budgets")
     if raw_groups is None:
@@ -408,7 +468,8 @@ def _parse_group_budgets(
         for item in raw_groups:
             if isinstance(item, dict):
                 g_name = str(
-                    item.get("group")
+                    item.get("group_id")
+                    or item.get("group")
                     or item.get("group_name")
                     or item.get("name")
                     or item.get("id")
@@ -422,6 +483,7 @@ def _parse_group_budgets(
         if not g_name:
             continue
 
+        limit_sec: int | None
         if "daily_limit_sec" in g_cfg and g_cfg["daily_limit_sec"] is not None:
             limit_sec = max(0, int(g_cfg["daily_limit_sec"]))
         elif "limit_sec" in g_cfg and g_cfg["limit_sec"] is not None:
@@ -430,6 +492,12 @@ def _parse_group_budgets(
             limit_sec = max(0, int(float(g_cfg["daily_limit_min"]) * 60))
         elif "limit_min" in g_cfg and g_cfg["limit_min"] is not None:
             limit_sec = max(0, int(float(g_cfg["limit_min"]) * 60))
+        elif any(
+            k in g_cfg and g_cfg[k] is None
+            for k in ("daily_limit_min", "limit_min", "daily_limit_sec", "limit_sec")
+        ):
+            # Giá trị null tường minh theo Hợp đồng 1: không giới hạn thời gian nhóm này
+            limit_sec = None
         else:
             limit_sec = 3600
 
@@ -618,7 +686,9 @@ class AppController:
         # Cấu hình chính sách
         self.policy_id: int = 1
         self.default_grace_period_sec: int = 60
+        self.app_control_mode: str = "BLACKLIST"
         self.blacklist_rules: list[AppRule] = []
+        self.allowlist_rules: list[AppRule] = []
         self.group_budgets: dict[str, GroupBudgetConfig] = {}
         self.reload_policy()
 
@@ -634,7 +704,16 @@ class AppController:
 
         self.quota_date: str = today_str
         self._group_used_float: dict[str, float] = {}
-        if saved_date == today_str and isinstance(saved_groups, dict):
+        has_saved_group_usage = isinstance(saved_groups, dict) and any(
+            float(v) > 0.0
+            for v in saved_groups.values()
+            if isinstance(v, (int, float))
+        )
+        clock_rolled_back = (
+            bool(saved_date) and saved_date > today_str and has_saved_group_usage
+        )
+        if (saved_date == today_str or clock_rolled_back) and isinstance(saved_groups, dict):
+            self.quota_date = saved_date
             for g_name, g_sec in saved_groups.items():
                 try:
                     self._group_used_float[str(g_name)] = max(0.0, float(g_sec))
@@ -649,7 +728,10 @@ class AppController:
         self._group_exhausted_today: set[str] = set()
         if not self.fail_open_active:
             for g_name, g_cfg in self.group_budgets.items():
-                if self.get_group_used_sec(g_name) >= g_cfg.limit_sec:
+                if (
+                    g_cfg.limit_sec is not None
+                    and self.get_group_used_sec(g_name) >= g_cfg.limit_sec
+                ):
                     self._group_exhausted_today.add(g_name)
 
         # Bộ cộng dồn delta giữa các chu kỳ quét và theo dõi vòng đời tiến trình
@@ -665,7 +747,7 @@ class AppController:
         self._blocked_spam_guard: dict[tuple[int, str, str], tuple[float, int]] = {}
         self.scan_count: int = 0
 
-        if saved_date != today_str:
+        if saved_date != today_str and not clock_rolled_back:
             self.persist_state()
 
     @property
@@ -681,11 +763,13 @@ class AppController:
         """Lấy số giây đã sử dụng trong ngày của một nhóm ứng dụng."""
         return int(round(self._group_used_float.get(group_name, 0.0)))
 
-    def get_group_remaining_sec(self, group_name: str) -> int:
-        """Lấy số giây hạn mức còn lại trong ngày của một nhóm ứng dụng."""
+    def get_group_remaining_sec(self, group_name: str) -> int | None:
+        """Lấy số giây hạn mức còn lại trong ngày của một nhóm ứng dụng (`None` nếu không giới hạn)."""
         g_cfg = self.group_budgets.get(group_name)
         if g_cfg is None:
             return 0
+        if g_cfg.limit_sec is None:
+            return None
         return max(0, g_cfg.limit_sec - self.get_group_used_sec(group_name))
 
     def is_group_in_grace(self, group_name: str) -> bool:
@@ -733,7 +817,9 @@ class AppController:
         self.default_grace_period_sec = max(
             0, int(active_policy.get("grace_period_sec", 60))
         )
+        self.app_control_mode = _parse_app_control_mode(active_policy)
         self.blacklist_rules = _parse_blacklist_rules(active_policy)
+        self.allowlist_rules = _parse_allowlist_rules(active_policy)
         self.group_budgets = _parse_group_budgets(
             active_policy,
             default_grace_sec=self.default_grace_period_sec,
@@ -742,21 +828,28 @@ class AppController:
         if hasattr(self, "_group_used_float"):
             for g_name, g_cfg in self.group_budgets.items():
                 self._group_used_float.setdefault(g_name, 0.0)
-                if self.get_group_used_sec(g_name) < g_cfg.limit_sec:
+                if (
+                    g_cfg.limit_sec is None
+                    or self.get_group_used_sec(g_name) < g_cfg.limit_sec
+                ):
                     if hasattr(self, "_group_exhausted_today"):
                         self._group_exhausted_today.discard(g_name)
                     if hasattr(self, "_group_grace_start_mono"):
                         self._group_grace_start_mono.pop(g_name, None)
 
     def _get_device_identity(self) -> tuple[str, int]:
-        """Lấy (device_id, child_id) từ device_config hoặc dùng định danh cục bộ mặc định."""
+        """Lấy (device_id, child_id) từ device_config (không giải mã DPAPI) hoặc dùng định danh mặc định."""
         try:
-            cfg = self.storage.get_device_config()
+            if hasattr(self.storage, "get_device_identity"):
+                ident = self.storage.get_device_identity()
+                if ident is not None:
+                    return str(ident[0]), int(ident[1])
+            else:
+                cfg = self.storage.get_device_config()
+                if cfg is not None:
+                    return str(cfg["device_id"]), int(cfg["child_id"])
         except Exception:
-            cfg = None
-
-        if cfg is not None:
-            return str(cfg["device_id"]), int(cfg["child_id"])
+            pass
 
         fallback_device_id = str(
             self._fallback_policy.get(
@@ -799,6 +892,18 @@ class AppController:
             group_used={} if clear_groups else self.group_used_sec,
             fail_open_active=self.fail_open_active,
         )
+
+    def set_fail_open(self, active: bool) -> None:
+        """
+        Cập nhật cờ `fail_open_active` từ tầng đồng bộ mạng (`SyncClient`) và lưu xuống SQLite.
+        Khi vào hoặc thoát khỏi Fail-Open, xóa mốc ân hạn & cờ exhausted để cấp lại ân hạn mới.
+        """
+        new_state = bool(active)
+        if new_state != self.fail_open_active:
+            self.fail_open_active = new_state
+            self._group_grace_start_mono.clear()
+            self._group_exhausted_today.clear()
+        self.persist_state()
 
     def reset_usage(self, today_str: str | None = None) -> dict[str, Any]:
         """
@@ -1127,8 +1232,8 @@ class AppController:
         state_changed_should_persist = False
         events_this_tick: list[dict[str, Any]] = []
 
-        # 1. Kiểm tra bước sang ngày mới (UTC+7) -> Reset toàn bộ thời gian nhóm về {}
-        if clean_today != self.quota_date:
+        # 1. Kiểm tra bước sang ngày mới (UTC+7, M6: chỉ reset khi tiến sang ngày lớn hơn)
+        if clean_today > self.quota_date:
             self.reset_usage(clean_today)
             state_changed_should_persist = False
 
@@ -1158,7 +1263,7 @@ class AppController:
         if not self.fail_open_active and not urgent_threshold_reached:
             for g_name in self._active_groups_last_scan:
                 g_cfg = self.group_budgets.get(g_name)
-                if g_cfg is None:
+                if g_cfg is None or g_cfg.limit_sec is None:
                     continue
                 curr_used = self._group_used_float.get(g_name, 0.0)
                 if (
@@ -1223,13 +1328,27 @@ class AppController:
                 str, list[tuple[ProcessSnapshot, AppRule, str]]
             ] = {g: [] for g in self.group_budgets}
 
-            # Phân loại từng tiến trình: Blacklist (ưu tiên cao nhất) -> Group Budgets
+            # Phân loại từng tiến trình: Blacklist / Allowlist (ưu tiên cao nhất) -> Group Budgets
             for snap in inspected_procs:
-                bl_match = match_process_against_rules(snap, self.blacklist_rules)
-                if bl_match is not None:
-                    bl_rule, bl_match_by = bl_match
-                    blacklist_targets.append((snap, bl_rule, bl_match_by))
-                    continue
+                if self.app_control_mode == "ALLOWLIST":
+                    # System Whitelist đã được lọc bảo vệ tuyệt đối trong _inspect_process();
+                    # chỉ cho phép chạy các tiến trình khớp allowed_apps.
+                    al_match = match_process_against_rules(snap, self.allowlist_rules)
+                    if al_match is None:
+                        allowlist_block_rule = AppRule(
+                            app_name=snap.name,
+                            reason="allowlist_not_permitted",
+                        )
+                        blacklist_targets.append(
+                            (snap, allowlist_block_rule, "allowlist")
+                        )
+                        continue
+                else:
+                    bl_match = match_process_against_rules(snap, self.blacklist_rules)
+                    if bl_match is not None:
+                        bl_rule, bl_match_by = bl_match
+                        blacklist_targets.append((snap, bl_rule, bl_match_by))
+                        continue
 
                 for g_name, g_cfg in self.group_budgets.items():
                     grp_match = match_process_against_rules(snap, g_cfg.rules)
@@ -1240,7 +1359,7 @@ class AppController:
                         )
                         break
 
-            # 4. Xử lý Blacklist (đóng ngay lập tức nếu không ở trạng thái Fail-Open)
+            # 4. Xử lý Blacklist / Allowlist (đóng ngay lập tức nếu không ở trạng thái Fail-Open)
             if blacklist_targets and not self.fail_open_active:
                 snaps_to_kill = [t[0] for t in blacklist_targets]
                 term_results = {
@@ -1252,10 +1371,16 @@ class AppController:
                         # Đánh dấu PID đã bị đóng để không tính vào phiên đang chạy
                         seen_pids.discard(snap.pid)
 
+                    block_reason = (
+                        "allowlist_not_permitted"
+                        if rule.reason == "allowlist_not_permitted"
+                        else "blacklist"
+                    )
+
                     if self._should_emit_blocked_event(
                         pid=snap.pid,
                         app_key=rule.app_name,
-                        reason="blacklist",
+                        reason=block_reason,
                         raw_proc=snap.raw_proc,
                         now_mono=now_mono_f,
                     ):
@@ -1275,7 +1400,7 @@ class AppController:
                             "exe_path": snap.exe_path,
                             "sha256": snap.sha256,
                             "match_by": match_by,
-                            "reason": "blacklist",
+                            "reason": block_reason,
                             "group": None,
                             "action": t_res.get("action", "terminated"),
                             "metadata": {
@@ -1283,7 +1408,7 @@ class AppController:
                                 "exe_path": snap.exe_path,
                                 "sha256": snap.sha256,
                                 "match_by": match_by,
-                                "reason": "blacklist",
+                                "reason": block_reason,
                             },
                         }
                         blocked_this_tick.append(block_ev)
@@ -1310,7 +1435,9 @@ class AppController:
                         )
 
                 used_sec = self.get_group_used_sec(g_name)
-                budget_exceeded = used_sec >= g_cfg.limit_sec
+                budget_exceeded = (
+                    g_cfg.limit_sec is not None and used_sec >= g_cfg.limit_sec
+                )
 
                 if self.fail_open_active:
                     # Trong chế độ Fail-Open: chỉ theo dõi vòng đời và cộng giờ, không đóng ứng dụng
@@ -1675,7 +1802,9 @@ class AppController:
                     )
                 )
             )
-            rem_s = max(0, g_cfg.limit_sec - used_s)
+            rem_s = (
+                None if g_cfg.limit_sec is None else max(0, g_cfg.limit_sec - used_s)
+            )
             in_grace = self.is_group_in_grace(g_name)
             grace_rem = self.get_group_grace_remaining_sec(g_name, now_mono=now_mono_f)
             group_status[g_name] = {
@@ -1686,7 +1815,10 @@ class AppController:
                 "in_grace_period": in_grace,
                 "grace_remaining_sec": grace_rem,
                 "exhausted": exhausted,
-                "exceeded": bool(used_s >= g_cfg.limit_sec or exhausted),
+                "exceeded": bool(
+                    (g_cfg.limit_sec is not None and used_s >= g_cfg.limit_sec)
+                    or exhausted
+                ),
                 "kill_on_lock": bool(g_cfg.kill_on_lock),
                 "active": is_active_grp,
             }
@@ -1826,10 +1958,12 @@ class EnforcerCoordinator:
         group_usage: dict[str, dict[str, Any]] = {}
         for g_name, g_cfg in self.app_controller.group_budgets.items():
             used_sec = int(self.app_controller.get_group_used_sec(g_name))
-            limit_sec = int(g_cfg.limit_sec)
-            remaining_sec = max(0, limit_sec - used_sec)
+            limit_sec = int(g_cfg.limit_sec) if g_cfg.limit_sec is not None else None
+            remaining_sec = (
+                max(0, limit_sec - used_sec) if limit_sec is not None else None
+            )
             exceeded = bool(
-                used_sec >= limit_sec
+                (limit_sec is not None and used_sec >= limit_sec)
                 or g_name in self.app_controller._group_exhausted_today
             )
             group_usage[str(g_name)] = {
@@ -2100,6 +2234,13 @@ def _run_cli(
     và kiểm chứng thực tế trên Notepad (Blacklist), Paint (Group 'creative'),
     Solitaire & Casual Games (Group 'games'), cùng Re-lock chống đăng nhập lại & chống Reboot.
     """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = argparse.ArgumentParser(
         description=(
             "Familio EnforcerCoordinator (ScreenTime + AppController) — "
@@ -2244,6 +2385,7 @@ def _run_cli(
             prefix="familio_enforcer_live_", dir=str(DEFAULT_TMP_TEST_DIR)
         )
     )
+    storage: LocalStorage | None = None
     try:
         if args.db_path:
             temp_db_path = Path(args.db_path).resolve()
@@ -2515,7 +2657,12 @@ def _run_cli(
                 if g_info is None:
                     continue
                 disp_used = g_info.get("live_used_sec", g_info["used_sec"])
-                g_str = f"{g_name}={disp_used}/{g_info['limit_sec']}s"
+                lim_disp = (
+                    "unlimited"
+                    if g_info["limit_sec"] is None
+                    else f"{g_info['limit_sec']}s"
+                )
+                g_str = f"{g_name}={disp_used}/{lim_disp}"
                 if g_info["in_grace_period"]:
                     g_str += f" [GRACE:{g_info['grace_remaining_sec']:.0f}s]"
                 elif g_info["exhausted"]:
@@ -2558,6 +2705,8 @@ def _run_cli(
         print("=" * 104)
         return 0
     finally:
+        if storage is not None:
+            storage.close()
         if temp_dir_ctx is not None:
             temp_dir_ctx.cleanup()
 

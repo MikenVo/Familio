@@ -68,8 +68,8 @@ class LocalStorage:
         self._lock = threading.RLock()
         self.init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        """Tạo kết nối SQLite mới đã bật WAL, foreign_keys và busy_timeout=5000ms."""
+    def _get_connection(self, *, enable_wal: bool = False) -> sqlite3.Connection:
+        """Tạo kết nối SQLite mới đã bật foreign_keys và busy_timeout=5000ms (kèm WAL khi init_db)."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
             str(self.db_path),
@@ -77,7 +77,8 @@ class LocalStorage:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        if enable_wal:
+            conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
@@ -86,7 +87,7 @@ class LocalStorage:
         """Khởi tạo thư mục cha, 4 bảng chuẩn và các chỉ mục (index) trong SQLite."""
         with self._lock:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = self._get_connection()
+            conn = self._get_connection(enable_wal=True)
             try:
                 with conn:
                     conn.execute(
@@ -154,7 +155,19 @@ class LocalStorage:
                             lock_active INTEGER NOT NULL DEFAULT 0,
                             lock_remaining_sec REAL NOT NULL DEFAULT 0.0,
                             lock_reason TEXT NOT NULL DEFAULT '',
-                            was_muted_before_lock INTEGER NOT NULL DEFAULT 0
+                            was_muted_before_lock INTEGER NOT NULL DEFAULT 0,
+                            bonus_quota_sec INTEGER NOT NULL DEFAULT 0
+                        );
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS processed_commands (
+                            command_id INTEGER PRIMARY KEY,
+                            cmd_type TEXT NOT NULL,
+                            status TEXT NOT NULL DEFAULT 'EXECUTED',
+                            detail TEXT NOT NULL DEFAULT '',
+                            executed_at INTEGER NOT NULL
                         );
                         """
                     )
@@ -181,6 +194,10 @@ class LocalStorage:
                         conn.execute(
                             "ALTER TABLE sync_state ADD COLUMN was_muted_before_lock INTEGER NOT NULL DEFAULT 0;"
                         )
+                    if "bonus_quota_sec" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE sync_state ADD COLUMN bonus_quota_sec INTEGER NOT NULL DEFAULT 0;"
+                        )
 
                     conn.execute(
                         """
@@ -194,8 +211,9 @@ class LocalStorage:
                             lock_active,
                             lock_remaining_sec,
                             lock_reason,
-                            was_muted_before_lock
-                        ) VALUES (1, 0, ?, 0, '{}', 0, 0, 0.0, '', 0);
+                            was_muted_before_lock,
+                            bonus_quota_sec
+                        ) VALUES (1, 0, ?, 0, '{}', 0, 0, 0.0, '', 0, 0);
                         """,
                         (_current_quota_date_utc7(),),
                     )
@@ -299,6 +317,25 @@ class LocalStorage:
             "enrolled_at": int(row["enrolled_at"]),
             "is_revoked": bool(row["is_revoked"]),
         }
+
+    def get_device_identity(self) -> tuple[str, int] | None:
+        """
+        Đọc nhanh `(device_id, child_id)` từ `device_config` mà KHÔNG giải mã DPAPI
+        `refresh_token`/`policy_secret`, giảm chi phí syscall và tránh đưa bí mật lên RAM
+        trên vòng lặp ghi sự kiện tần suất cao (DNS/App/ScreenTime/IPC).
+        """
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                row = conn.execute(
+                    "SELECT device_id, child_id FROM device_config WHERE id = 1;"
+                ).fetchone()
+            finally:
+                conn.close()
+
+        if row is None:
+            return None
+        return str(row["device_id"]), int(row["child_id"])
 
     def mark_device_revoked(self, revoked: bool = True) -> bool:
         """Đánh dấu thiết bị đã bị thu hồi quyền ghép đôi (is_revoked = 1)."""
@@ -605,6 +642,7 @@ class LocalStorage:
             default_date = _current_quota_date_utc7()
             return {
                 "last_server_contact_ts": 0,
+                "last_sync_success": 0,
                 "quota_date": default_date,
                 "quota_used_sec": 0,
                 "group_used_json": "{}",
@@ -614,6 +652,7 @@ class LocalStorage:
                 "lock_remaining_sec": 0.0,
                 "lock_reason": "",
                 "was_muted_before_lock": False,
+                "bonus_quota_sec": 0,
             }
 
         raw_group_json = row["group_used_json"] or "{}"
@@ -622,8 +661,17 @@ class LocalStorage:
         except json.JSONDecodeError:
             group_used_dict = {}
 
+        contact_ts = int(row["last_server_contact_ts"])
+        row_keys = set(row.keys())
+        bonus_sec = (
+            max(0, int(row["bonus_quota_sec"] or 0))
+            if "bonus_quota_sec" in row_keys
+            else 0
+        )
+
         return {
-            "last_server_contact_ts": int(row["last_server_contact_ts"]),
+            "last_server_contact_ts": contact_ts,
+            "last_sync_success": contact_ts,
             "quota_date": row["quota_date"],
             "quota_used_sec": int(row["quota_used_sec"]),
             "group_used_json": raw_group_json,
@@ -633,6 +681,7 @@ class LocalStorage:
             "lock_remaining_sec": max(0.0, float(row["lock_remaining_sec"] or 0.0)),
             "lock_reason": str(row["lock_reason"] or ""),
             "was_muted_before_lock": bool(row["was_muted_before_lock"]),
+            "bonus_quota_sec": bonus_sec,
         }
 
     def get_sync_state(self) -> dict[str, Any]:
@@ -645,7 +694,7 @@ class LocalStorage:
                     SELECT last_server_contact_ts, quota_date, quota_used_sec,
                            group_used_json, fail_open_active,
                            lock_active, lock_remaining_sec, lock_reason,
-                           was_muted_before_lock
+                           was_muted_before_lock, bonus_quota_sec
                     FROM sync_state
                     WHERE id = 1;
                     """
@@ -666,7 +715,9 @@ class LocalStorage:
         lock_remaining_sec: float | int | None = None,
         lock_reason: str | None = None,
         was_muted_before_lock: bool | int | None = None,
+        bonus_quota_sec: int | None = None,
         *,
+        last_sync_success: int | None = None,
         group_used_sec: dict[str, int] | None = None,
         group_used_json: str | None = None,
     ) -> dict[str, Any]:
@@ -683,16 +734,21 @@ class LocalStorage:
                         SELECT last_server_contact_ts, quota_date, quota_used_sec,
                                group_used_json, fail_open_active,
                                lock_active, lock_remaining_sec, lock_reason,
-                               was_muted_before_lock
+                               was_muted_before_lock, bonus_quota_sec
                         FROM sync_state
                         WHERE id = 1;
                         """
                     ).fetchone()
                     current = self._row_to_sync_state_dict(row)
 
-                    new_contact_ts = (
-                        int(last_server_contact_ts)
+                    resolved_contact_ts = (
+                        last_server_contact_ts
                         if last_server_contact_ts is not None
+                        else last_sync_success
+                    )
+                    new_contact_ts = (
+                        int(resolved_contact_ts)
+                        if resolved_contact_ts is not None
                         else current["last_server_contact_ts"]
                     )
                     new_quota_date = (
@@ -763,6 +819,11 @@ class LocalStorage:
                         if was_muted_before_lock is not None
                         else (1 if current["was_muted_before_lock"] else 0)
                     )
+                    new_bonus_sec = (
+                        max(0, int(bonus_quota_sec))
+                        if bonus_quota_sec is not None
+                        else max(0, int(current.get("bonus_quota_sec", 0)))
+                    )
 
                     conn.execute(
                         """
@@ -776,8 +837,9 @@ class LocalStorage:
                             lock_active,
                             lock_remaining_sec,
                             lock_reason,
-                            was_muted_before_lock
-                        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            was_muted_before_lock,
+                            bonus_quota_sec
+                        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             last_server_contact_ts = excluded.last_server_contact_ts,
                             quota_date = excluded.quota_date,
@@ -787,7 +849,8 @@ class LocalStorage:
                             lock_active = excluded.lock_active,
                             lock_remaining_sec = excluded.lock_remaining_sec,
                             lock_reason = excluded.lock_reason,
-                            was_muted_before_lock = excluded.was_muted_before_lock;
+                            was_muted_before_lock = excluded.was_muted_before_lock,
+                            bonus_quota_sec = excluded.bonus_quota_sec;
                         """,
                         (
                             new_contact_ts,
@@ -799,6 +862,7 @@ class LocalStorage:
                             new_lock_remaining,
                             new_lock_reason,
                             new_was_muted,
+                            new_bonus_sec,
                         ),
                     )
                     updated_row = conn.execute(
@@ -806,7 +870,7 @@ class LocalStorage:
                         SELECT last_server_contact_ts, quota_date, quota_used_sec,
                                group_used_json, fail_open_active,
                                lock_active, lock_remaining_sec, lock_reason,
-                               was_muted_before_lock
+                               was_muted_before_lock, bonus_quota_sec
                         FROM sync_state
                         WHERE id = 1;
                         """
@@ -816,7 +880,106 @@ class LocalStorage:
                 conn.close()
 
     # -------------------------------------------------------------------------
-    # 5. Dọn dẹp dữ liệu & thực thi lệnh WIPE_LOCAL_DATA
+    # 5. Chống thực thi trùng lệnh khẩn (processed_commands)
+    # -------------------------------------------------------------------------
+
+    def is_command_processed(self, command_id: int) -> bool:
+        """Kiểm tra xem command_id đã từng được xử lý hay chưa."""
+        if not _is_strict_int(command_id) or command_id <= 0:
+            raise ValueError("command_id phải là số nguyên dương.")
+
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM processed_commands WHERE command_id = ?;",
+                    (int(command_id),),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
+
+    def get_processed_command(self, command_id: int) -> dict[str, Any] | None:
+        """Lấy thông tin lệnh đã xử lý từ bảng processed_commands (hoặc None nếu chưa xử lý)."""
+        if not _is_strict_int(command_id) or command_id <= 0:
+            raise ValueError("command_id phải là số nguyên dương.")
+
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT command_id, cmd_type, status, detail, executed_at
+                    FROM processed_commands
+                    WHERE command_id = ?;
+                    """,
+                    (int(command_id),),
+                ).fetchone()
+            finally:
+                conn.close()
+
+        if row is None:
+            return None
+
+        return {
+            "command_id": int(row["command_id"]),
+            "type": str(row["cmd_type"]),
+            "status": str(row["status"]),
+            "detail": str(row["detail"]),
+            "executed_at": int(row["executed_at"]),
+        }
+
+    def record_processed_command(
+        self,
+        command_id: int,
+        cmd_type: str,
+        status: str = "EXECUTED",
+        detail: str = "",
+        executed_at: int | None = None,
+    ) -> bool:
+        """
+        Ghi nhận một command_id đã được xử lý vào bảng processed_commands.
+        Trả về True nếu ghi nhận mới thành công, False nếu command_id đã tồn tại trước đó.
+        """
+        if not _is_strict_int(command_id) or command_id <= 0:
+            raise ValueError("command_id phải là số nguyên dương.")
+        if not isinstance(cmd_type, str) or not cmd_type.strip():
+            raise ValueError("cmd_type không được để trống.")
+
+        exec_ts = int(time.time()) if executed_at is None else int(executed_at)
+        clean_status = str(status or "EXECUTED").strip().upper()
+        clean_detail = str(detail or "").strip()
+
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO processed_commands (
+                            command_id,
+                            cmd_type,
+                            status,
+                            detail,
+                            executed_at
+                        ) VALUES (?, ?, ?, ?, ?);
+                        """,
+                        (
+                            int(command_id),
+                            cmd_type.strip().upper(),
+                            clean_status,
+                            clean_detail,
+                            exec_ts,
+                        ),
+                    )
+                    return int(cur.rowcount) > 0
+            finally:
+                conn.close()
+
+    mark_command_processed = record_processed_command
+
+    # -------------------------------------------------------------------------
+    # 6. Dọn dẹp dữ liệu & thực thi lệnh WIPE_LOCAL_DATA
     # -------------------------------------------------------------------------
 
     def wipe_local_data(self, wipe_before_ts: int) -> int:
@@ -846,7 +1009,8 @@ class LocalStorage:
                             lock_active = 0,
                             lock_remaining_sec = 0.0,
                             lock_reason = '',
-                            was_muted_before_lock = 0
+                            was_muted_before_lock = 0,
+                            bonus_quota_sec = 0
                         WHERE id = 1;
                         """
                     )
@@ -876,5 +1040,18 @@ class LocalStorage:
                         (cutoff_ts,),
                     )
                     return int(cur.rowcount)
+            finally:
+                conn.close()
+
+    def close(self) -> None:
+        """Thực hiện checkpoint WAL an toàn khi đóng tầng lưu trữ cục bộ."""
+        with self._lock:
+            if not self.db_path.exists():
+                return
+            conn = self._get_connection()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except sqlite3.Error:
+                pass
             finally:
                 conn.close()
