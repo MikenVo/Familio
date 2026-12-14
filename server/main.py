@@ -76,14 +76,18 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="OGK-Server (OpenGuard Kids)", version="1.0.0", lifespan=lifespan)
 _default_cors = "http://localhost:5173,https://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,https://localhost:8443,https://127.0.0.1:8443"
 _cors_origins = [o.strip() for o in os.getenv("OGK_CORS_ORIGINS", _default_cors).split(",") if o.strip()]
+_COOKIE_SECURE = os.getenv("OGK_COOKIE_SECURE", "true").strip().lower() not in ("0", "false", "no")
+# Thêm RateLimitMiddleware trước CORSMiddleware để CORSMiddleware bọc ngoài cùng
+# và vẫn gắn đầy đủ header CORS + Retry-After ngay cả khi bị trả về HTTP 429.
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-CSRF-Token", "Authorization"],
+    expose_headers=["Retry-After", "Content-Disposition"],
 )
-app.add_middleware(RateLimitMiddleware)
 
 
 # --- Custom Exception Handlers ---
@@ -513,13 +517,14 @@ class WebUnlockDecisionRequest(BaseModel):
 @app.post("/api/v1/web/auth/login")
 async def web_login(body: WebLoginRequest, request: Request, response: Response) -> dict[str, Any]:
     client_ip = request.client.host if request.client else "unknown"
-    lock_key = f"{client_ip}:{body.email.lower()}"
+    email_norm = body.email.strip().lower()
+    lock_key = f"{client_ip}:{email_norm}"
     check_login_lockout(lock_key)
 
     with get_connection() as conn:
         parent = conn.execute(
             "SELECT parent_id, email, password_hash, full_name, role FROM parents WHERE email = ?",
-            (body.email.lower(),),
+            (email_norm,),
         ).fetchone()
 
     if parent is None or not verify_password_scrypt(body.password, parent["password_hash"]):
@@ -535,7 +540,7 @@ async def web_login(body: WebLoginRequest, request: Request, response: Response)
         key="ogk_session",
         value=session_id,
         httponly=True,
-        secure=True,
+        secure=_COOKIE_SECURE,
         samesite="lax",
         max_age=12 * 3600,
     )
@@ -555,7 +560,12 @@ async def web_logout(
     current_parent: dict[str, Any] = Depends(get_current_parent),
 ) -> dict[str, Any]:
     revoke_web_session(current_parent["session_id"])
-    response.delete_cookie("ogk_session")
+    response.delete_cookie(
+        key="ogk_session",
+        httponly=True,
+        secure=_COOKIE_SECURE,
+        samesite="lax",
+    )
     return {"ok": True}
 
 
@@ -829,6 +839,9 @@ async def web_revoke_device(
             ),
         )
 
+    # Đóng ngay phiên WebSocket đang online của thiết bị bị thu hồi với mã chuẩn 4003
+    await ws_manager.close_device(device_id, code=4003)
+
     return {"ok": True, "device_id": device_id, "status": "REVOKED"}
 
 
@@ -871,6 +884,39 @@ async def web_update_policy(
 ) -> dict[str, Any]:
     require_parent_or_admin(current_parent)
     verify_child_ownership(child_id, current_parent)
+
+    # Kiểm tra cấu trúc hợp lệ của weekly_schedule (7x48 giá trị 0/1) và daily_quota_min
+    if body.weekly_schedule is not None:
+        valid_sched = (
+            len(body.weekly_schedule) == 7
+            and all(
+                isinstance(row, list)
+                and len(row) == 48
+                and all(not isinstance(cell, bool) and cell in (0, 1) for cell in row)
+                for row in body.weekly_schedule
+            )
+        )
+        if not valid_sched:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_code": "INVALID_SCHEDULE",
+                    "message": "weekly_schedule phải là mảng 7x48 gồm các số nguyên 0 hoặc 1",
+                },
+            )
+    if body.daily_quota_min is not None:
+        for k in ("weekday", "weekend"):
+            if k in body.daily_quota_min:
+                val = body.daily_quota_min[k]
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 1440:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "error_code": "INVALID_QUOTA",
+                            "message": f"daily_quota_min.{k} phải nằm trong khoảng 0..1440 phút",
+                        },
+                    )
+
     now = int(time.time())
     client_ip = request.client.host if request.client else "unknown"
 
@@ -1033,12 +1079,14 @@ async def web_list_device_commands(
 def _parse_unlock_request_subject(subject: str, duration_sec: int) -> tuple[str | None, int, str]:
     """
     Tách thông tin từ subject của sự kiện unlock_request:
-    - Định dạng Agent v2: '{client_request_id}:{minutes}m:{reason}'
+    - Định dạng Agent v2 có lý do: '{client_request_id}:{minutes}m:{reason}'
+    - Định dạng Agent v2 không lý do: '{client_request_id}:{minutes}m'
     - Dự phòng chuỗi thường: dùng duration_sec (hoặc mặc định 15 phút) và nguyên văn subject.
     """
     parts = subject.split(":", 2)
-    if len(parts) == 3 and parts[1].endswith("m") and parts[1][:-1].isdigit():
-        return parts[0] or None, max(1, int(parts[1][:-1])), parts[2]
+    if len(parts) >= 2 and parts[1].endswith("m") and parts[1][:-1].isdigit():
+        reason_text = parts[2] if len(parts) == 3 else ""
+        return parts[0] or None, max(1, int(parts[1][:-1])), reason_text
     fallback_min = max(1, duration_sec // 60) if duration_sec > 0 else 15
     return None, fallback_min, subject
 
@@ -1219,6 +1267,7 @@ async def web_child_reports(
                    COALESCE(SUM(duration_sec), 0) AS total_duration_sec
             FROM events
             WHERE child_id = ? AND ts >= ?
+              AND type NOT IN ('unlock_request', 'override_granted')
             GROUP BY day
             ORDER BY day ASC
             """,
@@ -1230,6 +1279,7 @@ async def web_child_reports(
             SELECT COALESCE(SUM(duration_sec), 0) AS total_sec
             FROM events
             WHERE child_id = ? AND ts >= ?
+              AND type NOT IN ('unlock_request', 'override_granted')
             """,
             (child_id, today_start_ts),
         ).fetchone()
@@ -1499,6 +1549,9 @@ async def ws_agent(websocket: WebSocket) -> None:
             try:
                 msg = json.loads(raw_text)
             except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("msg_type") == "PING":
+                await websocket.send_json({"msg_type": "PONG", "ts": int(time.time())})
                 continue
             if isinstance(msg, dict) and msg.get("msg_type") == "ACK" and "command_id" in msg:
                 ack_status = msg.get("status", "EXECUTED")

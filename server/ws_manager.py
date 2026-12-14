@@ -40,6 +40,17 @@ class ConnectionManager:
             self._active.pop(device_id, None)
             return False
 
+    async def close_device(self, device_id: str, code: int = 4003) -> bool:
+        """Đóng ngay kết nối WebSocket đang mở của thiết bị (ví dụ khi bị REVOKED -> mã 4003)."""
+        ws = self._active.pop(device_id, None)
+        if ws is None:
+            return False
+        try:
+            await ws.close(code=code)
+        except Exception:
+            pass
+        return True
+
 
 ws_manager = ConnectionManager()
 

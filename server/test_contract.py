@@ -147,6 +147,9 @@ def run_api_tests() -> None:
 
             # --- Test 5: Dual Delivery (WebSocket + Heartbeat fallback) ---
             with client.websocket_connect("/api/v1/ws/agent", headers=headers) as ws:
+                ws.send_json({"msg_type": "PING"})
+                pong_msg = ws.receive_json()
+                assert pong_msg["msg_type"] == "PONG" and isinstance(pong_msg["ts"], int)
                 res_ws = asyncio.run(dispatch_command(device_id, "LOCK", {"reason": "Test khóa khẩn"}))
                 assert res_ws["delivered_ws"] is True
                 cmd_msg = ws.receive_json()

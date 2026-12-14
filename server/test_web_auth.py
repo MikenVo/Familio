@@ -145,7 +145,21 @@ def run_web_auth_tests() -> None:
                 json={"daily_quota_min": {"weekday": 45, "weekend": 90}, "expected_version": old_ver},
             )
             assert pol_conflict.status_code == 409 and pol_conflict.json()["error_code"] == "POLICY_VERSION_CONFLICT", pol_conflict.text
-            print("[PASS] Test 6: Xem & cập nhật Policy từ xa (expected_version + chống xung đột 409)")
+
+            # Kiểm tra chặn lịch tuần sai kích thước (422 INVALID_SCHEDULE) và quota âm (422 INVALID_QUOTA)
+            bad_sched = client.put(
+                "/api/v1/web/children/3/policy",
+                headers={"X-CSRF-Token": csrf_token},
+                json={"weekly_schedule": [[1, 0]]},
+            )
+            assert bad_sched.status_code == 422 and bad_sched.json()["error_code"] == "INVALID_SCHEDULE", bad_sched.text
+            bad_quota = client.put(
+                "/api/v1/web/children/3/policy",
+                headers={"X-CSRF-Token": csrf_token},
+                json={"daily_quota_min": {"weekday": -10, "weekend": 120}},
+            )
+            assert bad_quota.status_code == 422 and bad_quota.json()["error_code"] == "INVALID_QUOTA", bad_quota.text
+            print("[PASS] Test 6: Xem & cập nhật Policy từ xa (expected_version + chống xung đột 409 + kiểm tra lịch/quota 422)")
 
             # Gửi lệnh khẩn từ Web (LOCK) có CSRF & đọc trạng thái lệnh qua GET /commands
             cmd_resp = client.post(
@@ -191,7 +205,10 @@ def run_web_auth_tests() -> None:
             assert rep_data["top_domains"][0]["subject"] == "wikipedia.org"
             assert rep_data["blocked_summary"]["blocked_domain"] == 1
             assert len(rep_data["unlock_requests"]) == 1
-            print("[PASS] Test 8: Tự xóa sự kiện quá 90 ngày & Báo cáo thống kê (Top app/domain, blocked, unlock_request)")
+            # Đảm bảo unlock_request (900s) KHÔNG cộng dồn sai vào tổng thời lượng sử dụng (chỉ 1200s của winword.exe)
+            assert rep_data["today_duration_sec"] == 1200, rep_data
+            assert rep_data["period_duration_sec"] == 1200, rep_data
+            print("[PASS] Test 8: Tự xóa sự kiện quá 90 ngày & Báo cáo thống kê (Top app/domain, blocked, unlock_request, chuẩn duration)")
 
             # Test 9: Xuất báo cáo CSV (Mục F3 - NÊN CÓ)
             csv_resp = client.get("/api/v1/web/children/3/reports/export?days=7")
@@ -280,6 +297,8 @@ def run_web_auth_tests() -> None:
             # Test 13: Logout có CSRF -> 200, sau đó /me và /admin/dispatch đều bị 401
             logout_ok = client.post("/api/v1/web/auth/logout", headers={"X-CSRF-Token": csrf_token})
             assert logout_ok.status_code == 200, logout_ok.text
+            logout_cookie = logout_ok.headers.get("set-cookie", "").lower()
+            assert "httponly" in logout_cookie and "secure" in logout_cookie and "samesite=lax" in logout_cookie, logout_cookie
             me_after = client.get("/api/v1/web/auth/me")
             assert me_after.status_code == 401, me_after.text
             unauth_admin = client.post(
@@ -287,7 +306,21 @@ def run_web_auth_tests() -> None:
                 json={"device_id": dev_id, "type": "LOCK", "payload": {}},
             )
             assert unauth_admin.status_code == 401, unauth_admin.text
-            print("[PASS] Test 13: Logout hủy phiên phía server & chặn /admin/dispatch không xác thực")
+            print("[PASS] Test 13: Logout hủy phiên phía server, xóa cookie đúng cờ & chặn /admin/dispatch không xác thực")
+
+            # Test 17: Kiểm tra CORS expose Retry-After & Content-Disposition + parser unlock_request không lý do
+            from main import _parse_unlock_request_subject
+            assert _parse_unlock_request_subject("ext-empty:20m", 1200) == ("ext-empty", 20, "")
+            assert _parse_unlock_request_subject("ext-full:15m:Làm bài", 900) == ("ext-full", 15, "Làm bài")
+            cors_resp = client.get(
+                "/health",
+                headers={"Origin": "http://localhost:5173"},
+            )
+            assert cors_resp.status_code == 200
+            assert cors_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+            exposed = cors_resp.headers.get("access-control-expose-headers", "").lower()
+            assert "retry-after" in exposed and "content-disposition" in exposed, cors_resp.headers
+            print("[PASS] Test 17: CORS expose Retry-After/Content-Disposition & parser unlock_request 2/3 phần")
 
             # Test 14: Phân quyền 3 vai trò (child-view & admin) + chống IDOR
             child_login = client.post(
@@ -350,4 +383,4 @@ def run_web_auth_tests() -> None:
 
 if __name__ == "__main__":
     run_web_auth_tests()
-    print("\n=== TAT CA 16/16 TEST WEB API & AUTH PASS! ===")
+    print("\n=== TAT CA 17/17 TEST WEB API & AUTH PASS! ===")
