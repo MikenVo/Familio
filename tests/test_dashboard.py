@@ -641,3 +641,58 @@ class DashboardTests(unittest.TestCase):
             self.assertFalse(dialog.password.text())
             self.assertEqual(dialog.password.echoMode(), QLineEdit.EchoMode.Password)
             self.assertEqual(access.state, "idle")
+
+    def test_enrollment_dialog_validation_and_submit(self):
+        from agent.tray_ui.dialogs.enrollment import EnrollmentDialog, normalize_enroll_code
+
+        self.assertEqual(normalize_enroll_code("a7k9m2p4"), "A7K9-M2P4")
+        called = []
+        dlg = EnrollmentDialog(
+            self.window,
+            is_demo=False,
+            enroll_handler=lambda url, code: (called.append((url, code)) or {"device_id": "12-uuid", "child_id": 3}),
+            default_server="https://192.168.1.10:8443",
+        )
+        dlg.show()
+        # Short code -> rejected with inline message
+        dlg.code_input.setText("AB12")
+        dlg.primary.click()
+        self.assertEqual(called, [])
+        self.assertIn("8 ký tự", dlg.status_label.text())
+
+        # Valid code -> auto-formatted and submitted
+        dlg.code_input.setText("a7k9m2p4")
+        self.assertEqual(dlg.code_input.text(), "A7K9-M2P4")
+        enrolled_results = []
+        dlg.enrolled.connect(enrolled_results.append)
+        dlg.primary.click()
+        self.assertEqual(called, [("https://192.168.1.10:8443", "A7K9-M2P4")])
+        self.assertEqual(len(enrolled_results), 1)
+        self.assertEqual(enrolled_results[0]["device_id"], "12-uuid")
+
+    def test_web_block_app_block_lock_countdown_and_unlimited_budget(self):
+        from agent.tray_ui.mock_dashboard import Budget
+
+        w = self.window
+        c = w.client
+        c.simulate_blocked_domain("tiktok.com", "social_media")
+        self.assertEqual(w.alert.mode, "blocked_domain")
+        self.assertIn("tiktok.com", w.alert.highlight.text())
+        self.assertIn("tiktok.com", c.notices[0].title)
+        w.alert.reject()
+
+        c.simulate_app_blocked("game_x.exe", "blacklist")
+        self.assertEqual(w.alert.mode, "app_blocked")
+        self.assertIn("game_x.exe", w.alert.highlight.text())
+        w.alert.reject()
+
+        c.simulate_lock_countdown(grace_sec=60, reason="quota_exceeded")
+        self.assertEqual(w.alert.mode, "lock_countdown")
+        self.assertIn("Khóa sau", w.alert.highlight.text())
+        w.alert.reject()
+
+        # Verify BudgetPage renders unlimited (total=None) groups cleanly
+        c.budgets = (Budget("Học tập", "study", None, 600), Budget("Trò chơi", "game", 1800, 300))
+        w.pages["budget"].refresh()
+        self.assertEqual(w.pages["budget"].rows[0][1].text(), "Không giới hạn")
+        self.assertEqual(w.pages["budget"].rows[0][2][0].text(), "Không giới hạn")

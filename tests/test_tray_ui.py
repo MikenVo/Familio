@@ -184,6 +184,134 @@ class QtContractTests(unittest.TestCase):
         tray.sync_action.trigger()
         self.wait_for(lambda: "Đã cập nhật" in self.window.sync_status.text())
 
+    def test_hybrid_idle_report_activity_and_windows_helpers(self):
+        from unittest.mock import MagicMock, patch
+        from agent.tray_ui.main import _acquire_windows_lock
+
+        idle_client = AgentClient(
+            partial(TcpClient, self.mock.server_address),
+            self.audio,
+            idle_provider=lambda: 42.5,
+        )
+        idle_client.start()
+        try:
+            self.wait_for(lambda: self.mock.last_reported_idle_sec == 42.5, timeout=3.5)
+        finally:
+            idle_client.close()
+
+        # Verify Windows lock helper uses Path cleanly (regression for missing Path import)
+        lock, acquired = _acquire_windows_lock(background=True)
+        if lock is not None:
+            lock.unlock()
+        self.assertIsInstance(acquired, bool)
+
+        # Verify WinAudio defensive pycaw resolver handles both 20240210 & newer EndpointVolume API
+        if os.name == "nt":
+            from agent.tray_ui.audio import win_audio
+
+            fake_ep = MagicMock()
+            fake_ep.GetMute.return_value = 0
+            wrapper_dev = MagicMock()
+            wrapper_dev.EndpointVolume = fake_ep
+            with patch.object(win_audio.AudioUtilities, "GetSpeakers", return_value=wrapper_dev):
+                self.assertFalse(win_audio._set_mute(True))
+                fake_ep.SetMute.assert_called_with(1, None)
+
+            with patch.object(win_audio.AudioUtilities, "GetSpeakers", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    win_audio._set_mute(True)
+
+
+class LiveDashboardIpcTests(unittest.TestCase):
+    """End-to-end tests of the official Figma DashboardWindow wired to LiveDashboardClient + MockAgent."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+        from agent.tray_ui.components.dashboard import load_fonts
+        load_fonts()
+        cls.app.setStyleSheet((ROOT / "styles" / "theme.qss").read_text(encoding="utf-8"))
+
+    def setUp(self):
+        from agent.tray_ui.dashboard_window import MainWindow as DashboardWindow
+        from agent.tray_ui.ipc_dashboard import LiveDashboardClient
+
+        self.mock = MockAgent(("127.0.0.1", 0))
+        self.mock_thread = Thread(target=self.mock.serve_forever, daemon=True)
+        self.mock_thread.start()
+        self.audio = MockAudio()
+        self.ipc = AgentClient(
+            partial(TcpClient, self.mock.server_address),
+            self.audio,
+            idle_provider=lambda: 7.0,
+        )
+        self.live = LiveDashboardClient(self.ipc)
+        self.window = DashboardWindow(self.live)
+        self.window.show()
+        self.live.start()
+        self.addCleanup(self.finish)
+        self.wait_for(lambda: self.live.connected and self.live.quota == 7200)
+
+    def finish(self):
+        self.live.close()
+        self.window.close()
+        self.window.deleteLater()
+        self.mock.shutdown()
+        self.mock.drop_clients()
+        self.mock.server_close()
+        self.mock_thread.join(timeout=1)
+        QTest.qWait(15)
+
+    def wait_for(self, predicate, timeout=3.0):
+        until = monotonic() + timeout
+        while not predicate() and monotonic() < until:
+            QTest.qWait(15)
+        self.assertTrue(predicate(), "Không nhận được trạng thái mong đợi trên Dashboard IPC V2")
+
+    def test_live_dashboard_status_sync_extra_time_alerts_and_audio(self):
+        self.assertEqual(len(self.live.budgets), 3)
+        self.assertEqual(self.window.home.total.text(), "2 giờ")
+        self.wait_for(lambda: self.mock.last_reported_idle_sec == 7.0)
+
+        # Force sync updates policy_version
+        self.window.force_sync()
+        self.wait_for(lambda: self.live.policy_version == "v12")
+        self.assertEqual(self.window.pages["settings"].policy_field.text(), "v12")
+
+        # Flexible extra-time request (20 minutes) + parent approval
+        self.window.alert.open_form()
+        self.window.alert.minutes.setValue(20)
+        self.window.alert.reason.setText("Làm bài tập Toán")
+        self.window.alert.primary.click()
+        self.wait_for(lambda: self.live.request_state == "pending")
+        self.mock.console("yes")
+        self.wait_for(lambda: self.live.request_state == "approved")
+        self.assertEqual(self.window.alert.mode, "approved")
+        self.assertIn("+20 phút", self.window.alert.highlight.text())
+
+        # App block & Website block (blocked_domain) transparent alerts
+        self.mock.console("block")
+        self.wait_for(lambda: self.window.alert.mode == "app_blocked")
+        self.assertIn("Solitaire.exe", self.window.alert.highlight.text())
+
+        self.mock.console("web")
+        self.wait_for(lambda: self.window.alert.mode == "blocked_domain")
+        self.assertIn("tiktok.com", self.window.alert.highlight.text())
+        self.assertIn("Mạng xã hội", self.window.alert.body.text())
+
+        # 60s lock countdown alert
+        self.mock.console("lock")
+        self.wait_for(lambda: self.window.alert.mode == "lock_countdown")
+        self.assertIn("Khóa sau", self.window.alert.highlight.text())
+        self.window.alert.reject()
+
+        # Audio delegation
+        self.mock.console("mute")
+        self.wait_for(lambda: self.audio.muted)
+        self.mock.console("restore")
+        self.wait_for(lambda: not self.audio.muted)
+
 
 if __name__ == "__main__":
     unittest.main()

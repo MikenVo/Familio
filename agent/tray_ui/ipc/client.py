@@ -1,16 +1,48 @@
 """Own the live connection and its request queue outside the Qt event loop."""
 
+import ctypes
 import logging
+import math
 from queue import Empty, Queue
+import sys
 from threading import Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, Signal
 
-from .base import ACTIONS, POLL_SEC, RECONNECT_SEC, Decoder, encode, error, reply, timestamp
+from .base import (
+    ACTIONS,
+    ACTIVITY_POLL_SEC,
+    POLL_SEC,
+    RECONNECT_SEC,
+    Decoder,
+    encode,
+    error,
+    reply,
+    timestamp,
+)
 
 LOG = logging.getLogger(__name__)
+
+
+def get_windows_idle_sec() -> float | None:
+    """Return user idle duration in seconds on Windows via GetLastInputInfo (Hybrid Idle)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        class _LastInputInfo(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+        lii = _LastInputInfo()
+        lii.cbSize = ctypes.sizeof(_LastInputInfo)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        tick_now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+        elapsed_ms = (tick_now - (lii.dwTime & 0xFFFFFFFF)) & 0xFFFFFFFF
+        return max(0.0, float(elapsed_ms) / 1000.0)
+    except Exception:
+        return None
 
 
 class AgentClient(QObject):
@@ -18,10 +50,15 @@ class AgentClient(QObject):
     response = Signal(str, object)
     event_received = Signal(object)
 
-    def __init__(self, connect, audio):
+    def __init__(self, connect, audio, idle_provider=None):
         super().__init__()
         self._connect = connect
         self._audio = audio
+        self._idle_provider = (
+            idle_provider
+            if idle_provider is not None
+            else (get_windows_idle_sec if sys.platform == "win32" else None)
+        )
         self._queue = Queue()
         self._connected = False
         self._lock = Lock()
@@ -29,11 +66,13 @@ class AgentClient(QObject):
         self._thread = Thread(target=self._run, name="familio-ipc", daemon=True)
 
     def start(self):
-        self._thread.start()
+        if not self._thread.is_alive():
+            self._thread.start()
 
     def close(self):
         self._stop.set()
-        self._thread.join(timeout=0.5)
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.5)
 
     def request(self, action, payload=None):
         if action not in ACTIONS:
@@ -75,6 +114,8 @@ class AgentClient(QObject):
     def _session(self, transport, pending):
         decoder = Decoder()
         next_poll = 0.0
+        next_activity = 0.0
+        activity_supported = self._idle_provider is not None
         while not self._stop.is_set():
             now = monotonic()
             if any(now >= deadline for _, deadline in pending.values()):
@@ -82,6 +123,21 @@ class AgentClient(QObject):
             if now >= next_poll and not any(action == "get_status" for action, _ in pending.values()):
                 self._send(transport, pending, "get_status", {})
                 next_poll = now + POLL_SEC
+            if (
+                activity_supported
+                and self._connected
+                and now >= next_activity
+                and not any(action == "report_activity" for action, _ in pending.values())
+            ):
+                try:
+                    idle_val = self._idle_provider()
+                except Exception:
+                    idle_val = None
+                if isinstance(idle_val, (int, float)) and not isinstance(idle_val, bool):
+                    idle_f = float(idle_val)
+                    if not math.isnan(idle_f) and not math.isinf(idle_f) and idle_f >= 0.0:
+                        self._send(transport, pending, "report_activity", {"idle_sec": round(idle_f, 2)})
+                next_activity = now + ACTIVITY_POLL_SEC
             try:
                 action, payload = self._queue.get_nowait()
             except Empty:
@@ -114,6 +170,13 @@ class AgentClient(QObject):
                     if not isinstance(frame.get(body), dict):
                         raise ValueError(f"Phản hồi thiếu đối tượng {body}")
                     action, _ = pending.pop(frame_id)
+                    if (
+                        action == "report_activity"
+                        and not frame["ok"]
+                        and frame["error"].get("code") == "UNKNOWN_ACTION"
+                    ):
+                        activity_supported = False
+                        continue
                     if action == "get_status" and frame["ok"] and not self._connected:
                         with self._lock:
                             self._connected = True
@@ -121,7 +184,7 @@ class AgentClient(QObject):
                     self.response.emit(action, frame)
 
     def _request_interrupted(self, action):
-        if action not in {"get_status", "ping"}:
+        if action not in {"get_status", "ping", "report_activity"}:
             self.response.emit(action, error(
                 "", "DISCONNECTED", "Mất kết nối. Chưa xác nhận kết quả với Agent.",
             ))

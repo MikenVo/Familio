@@ -1,0 +1,199 @@
+"""Figma-styled Device Enrollment dialog for Child Tray UI (Contract v1 §2.1)."""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Callable
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import QDialog, QFrame, QLineEdit, QPushButton
+
+from ..components.dashboard import label
+from ..resources import stylesheet
+
+_CODE_ALNUM_RE = re.compile(r"^[A-Z0-9]{8}$")
+
+
+def normalize_enroll_code(raw: str) -> str:
+    """Normalize an 8-character enrollment code to XXXX-XXXX format."""
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", (raw or "").strip()).upper()
+    if len(cleaned) > 8:
+        cleaned = cleaned[:8]
+    if len(cleaned) > 4:
+        return f"{cleaned[:4]}-{cleaned[4:]}"
+    return cleaned
+
+
+def validate_enroll_inputs(server_url: str, enroll_code: str) -> tuple[str | None, str, str]:
+    """Validate server URL and 8-char enroll code. Returns (error_msg, clean_url, clean_code)."""
+    url = (server_url or "").strip().rstrip("/")
+    if not url or not (url.startswith("https://") or url.startswith("http://")):
+        return "Địa chỉ máy chủ phải bắt đầu bằng https:// (ví dụ https://192.168.1.10:8443).", url, ""
+    code = normalize_enroll_code(enroll_code)
+    alnum = code.replace("-", "")
+    if not _CODE_ALNUM_RE.match(alnum):
+        return "Mã ghép đôi phải gồm đúng 8 ký tự chữ hoặc số (dạng XXXX-XXXX).", url, code
+    return None, url, code
+
+
+def default_live_enroll(server_url: str, enroll_code: str) -> dict:
+    """Invoke Agent AuthManager.enroll() lazily (Windows live mode only)."""
+    from agent.network.auth_manager import AuthError, AuthManager, DeviceRevokedError
+    from agent.network.tls_client import CertificatePinningError
+
+    auth = AuthManager(server_url=server_url)
+    try:
+        return auth.enroll(server_url=server_url, enroll_code=enroll_code)
+    except CertificatePinningError as exc:
+        raise RuntimeError(f"Chứng chỉ máy chủ không khớp Root CA đã ghim: {exc}") from exc
+    except (AuthError, DeviceRevokedError) as exc:
+        raise RuntimeError(str(exc)) from exc
+    finally:
+        auth.close()
+
+
+class EnrollmentDialog(QDialog):
+    """Modal dialog allowing parents to pair a child device with an 8-char enrollment code."""
+
+    enrolled = Signal(object)
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        is_demo: bool = False,
+        enroll_handler: Callable[[str, str], dict] | None = None,
+        default_server: str | None = None,
+    ):
+        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
+        self.setWindowModality(Qt.WindowModal)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(460, 430)
+        self.setStyleSheet(stylesheet("child_alert.qss"))
+        self.setWindowTitle("Familio · Ghép đôi thiết bị")
+
+        self.is_demo = is_demo
+        self._enroll_handler = enroll_handler
+        self._formatting = False
+
+        panel = QFrame(self)
+        panel.setObjectName("childAlert")
+        panel.setGeometry(self.rect())
+
+        label(panel, "Familio", "brand", 29, 25, 200, 25)
+        close = QPushButton("×", panel)
+        close.setObjectName("close")
+        close.setAccessibleName("Đóng")
+        close.setGeometry(403, 23, 30, 30)
+        close.clicked.connect(self.reject)
+        label(panel, "", "divider", 29, 62, 402, 1)
+
+        self.tag = label(panel, "GHÉP ĐÔI THIẾT BỊ", "tag", 29, 75, 148, 26, True)
+        self.tag.setFixedWidth(self.tag.fontMetrics().horizontalAdvance("GHÉP ĐÔI THIẾT BỊ") + 24)
+        self.title = label(panel, "Kích hoạt thiết bị trẻ", "title", 29, 108, 402, 32)
+        self.body = label(
+            panel,
+            "Nhập địa chỉ máy chủ Familio và mã ghép đôi 8 ký tự do phụ huynh tạo.",
+            "body",
+            29,
+            144,
+            402,
+            38,
+        )
+        self.body.setWordWrap(True)
+        self.body.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+
+        label(panel, "Địa chỉ máy chủ (OGK-Server)", "caption", 29, 188, 402, 20)
+        self.server_input = QLineEdit(panel)
+        self.server_input.setAccessibleName("Địa chỉ máy chủ")
+        self.server_input.setPlaceholderText("https://192.168.1.10:8443")
+        self.server_input.setText(
+            default_server
+            if default_server is not None
+            else os.getenv("FAMILIO_SERVER_URL", "https://127.0.0.1:8443")
+        )
+        self.server_input.setGeometry(29, 210, 402, 40)
+
+        label(panel, "Mã ghép đôi (8 ký tự)", "caption", 29, 258, 402, 20)
+        self.code_input = QLineEdit(panel)
+        self.code_input.setAccessibleName("Mã ghép đôi")
+        self.code_input.setPlaceholderText("VD: A7K9-M2P4")
+        self.code_input.setMaxLength(9)
+        self.code_input.setGeometry(29, 280, 402, 40)
+        self.code_input.textChanged.connect(self._format_code)
+
+        self.status_label = label(
+            panel,
+            "Chế độ mô phỏng: ghép đôi sẽ được xác nhận cục bộ." if is_demo else "Mã ghép đôi có hiệu lực trong 10 phút.",
+            "hint",
+            29,
+            328,
+            402,
+            26,
+        )
+        self.status_label.setWordWrap(True)
+
+        self.secondary = QPushButton("Hủy", panel)
+        self.secondary.setGeometry(29, 366, 195, 40)
+        self.secondary.clicked.connect(self.reject)
+
+        self.primary = QPushButton("Ghép đôi ngay", panel)
+        self.primary.setObjectName("primary")
+        self.primary.setGeometry(236, 366, 195, 40)
+        self.primary.clicked.connect(self.submit)
+
+        for btn in (close, self.secondary, self.primary):
+            btn.setAutoDefault(False)
+            btn.setCursor(Qt.PointingHandCursor)
+        self.code_input.returnPressed.connect(self.submit)
+
+    def _format_code(self, text: str):
+        if self._formatting:
+            return
+        self._formatting = True
+        try:
+            formatted = normalize_enroll_code(text)
+            if formatted != text:
+                self.code_input.setText(formatted)
+                self.code_input.setCursorPosition(len(formatted))
+        finally:
+            self._formatting = False
+
+    def _set_feedback(self, message: str, tone: str = "default"):
+        self.status_label.setText(message)
+        color = {"danger": "#b91c1c", "success": "#15803d"}.get(tone, "#64748b")
+        self.status_label.setStyleSheet(f"color: {color};")
+
+    def submit(self):
+        err, clean_url, clean_code = validate_enroll_inputs(
+            self.server_input.text(), self.code_input.text()
+        )
+        if err:
+            self._set_feedback(err, "danger")
+            return
+
+        self.primary.setEnabled(False)
+        self._set_feedback("Đang ghép đôi thiết bị với máy chủ…")
+        try:
+            if self._enroll_handler is not None:
+                result = self._enroll_handler(clean_url, clean_code)
+            elif self.is_demo:
+                result = {
+                    "device_id": f"demo-{clean_code.lower()}",
+                    "child_id": 3,
+                    "server_url": clean_url,
+                    "demo": True,
+                }
+            else:
+                result = default_live_enroll(clean_url, clean_code)
+        except Exception as exc:
+            self.primary.setEnabled(True)
+            self._set_feedback(f"Ghép đôi thất bại: {exc}", "danger")
+            return
+
+        self.primary.setEnabled(True)
+        dev_id = result.get("device_id", "—") if isinstance(result, dict) else "—"
+        self._set_feedback(f"Ghép đôi thành công! Mã thiết bị: {dev_id}", "success")
+        self.enrolled.emit(result)
+        self.accept()

@@ -42,6 +42,7 @@ class MockAgent(ThreadingTCPServer):
         self.empty = False
         self.server_up = True
         self.was_muted = False
+        self.last_reported_idle_sec = None
 
     def status(self):
         used = min(self.quota, self.used_at_start + monotonic() - self.started)
@@ -68,6 +69,12 @@ class MockAgent(ThreadingTCPServer):
                 return reply(frame_id, {"status": "alive"})
             if action == "get_status":
                 return reply(frame_id, self.status())
+            if action == "report_activity":
+                idle_sec = payload.get("idle_sec")
+                if not isinstance(idle_sec, (int, float)) or isinstance(idle_sec, bool) or idle_sec < 0:
+                    return error(frame_id, "INVALID_JSON", "idle_sec phải là số không âm.")
+                self.last_reported_idle_sec = float(idle_sec)
+                return reply(frame_id, {"accepted": True, "idle_sec": float(idle_sec)})
             if action == "request_extra_time":
                 minutes, reason = payload.get("requested_minutes"), payload.get("reason")
                 if type(minutes) is not int or not 5 <= minutes <= 120 or not isinstance(reason, str) or len(reason) > 200:
@@ -143,6 +150,10 @@ class MockAgent(ThreadingTCPServer):
         elif key == "block":
             self.event("app_blocked", app_name="Solitaire.exe", reason="group_budget_exceeded",
                        message="Agent đã đóng ứng dụng.")
+        elif key == "web":
+            self.event("blocked_domain", domain="tiktok.com", reason="blocked_category",
+                       category="social_media",
+                       message="Trang web tiktok.com đã bị chặn do thuộc danh mục 'Mạng xã hội'.")
         elif key in {"yes", "no"}:
             self.resolve(key == "yes")
         elif key == "mute":

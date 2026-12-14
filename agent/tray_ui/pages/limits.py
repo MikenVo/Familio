@@ -92,36 +92,70 @@ class BudgetPage(ReadOnlyPage):
         super().__init__(client, "Ngân sách thời gian",
                          "Hạn mức riêng cho các ứng dụng và danh mục của em.", False)
         self.rows = []
-        for i, budget in enumerate(client.budgets):
+        self._row_keys = None
+        self.empty_hint = label(
+            self,
+            "Chưa có hạn mức danh mục nào được thiết lập.",
+            "subtitle",
+            32,
+            130,
+            672,
+            28,
+        )
+        self.empty_hint.hide()
+        label(self, "Ngân sách danh mục không làm tăng hạn mức thiết bị hằng ngày.",
+              "summary", 32, 606, 660, 24)
+        client.changed.connect(self.refresh)
+        self.refresh()
+
+    def _rebuild_rows(self, budgets):
+        for card, *_ in self.rows:
+            card.hide()
+            card.deleteLater()
+        self.rows = []
+        self._row_keys = tuple((b.name, b.asset, b.kind) for b in budgets)
+        self.empty_hint.setVisible(not budgets)
+        for i, budget in enumerate(budgets[:3]):
             card = self.card(32, 112 + i * 161, 672, 145)
             tile = label(card, "", "tile", 20, 20, 40, 40)
             Picture(tile, budget.asset, 10, 10, 20)
             label(card, budget.name, "heading", 72, 17, 390, 23)
             label(card, budget.kind, "summary", 72, 40, 390, 20)
-            badge = label(card, "", "state", 580, 21, 66, 25, True)
+            badge = label(card, "", "state", 554, 21, 94, 25, True)
             fields = []
             for j, title in enumerate(("Được cấp", "Đã dùng", "Còn lại")):
                 x = 24 + 168 * j
                 label(card, title, "summary", x, 69, 160, 20)
                 fields.append(label(card, "", "rowTitle", x, 88, 166, 22))
             fields[2].setObjectName("budgetLeft")
-            self.rows.append((card, badge, fields, progress(card, 124)))
-        label(self, "Ngân sách danh mục không làm tăng hạn mức thiết bị hằng ngày.",
-              "summary", 32, 606, 660, 24)
-        client.changed.connect(self.refresh)
-        self.refresh()
+            bar = progress(card, 124)
+            card.show()
+            self.rows.append((card, badge, fields, bar))
 
     def refresh(self):
-        for budget, (card, badge, fields, bar) in zip(self.client.budgets, self.rows):
+        budgets = self.client.budgets
+        keys = tuple((b.name, b.asset, b.kind) for b in budgets)
+        if keys != self._row_keys:
+            self._rebuild_rows(budgets)
+        for budget, (card, badge, fields, bar) in zip(budgets, self.rows):
             state = budget.state
-            if card.property("status") != state:
+            unlimited = budget.total is None
+            badge_text = "Không giới hạn" if unlimited else {"normal": "Chỉ xem", "warning": "Sắp hết", "empty": "Đã hết"}[state]
+            if card.property("status") != state or badge.text() != badge_text:
                 card.setProperty("status", state)
-                badge.setText({"normal": "Chỉ xem", "warning": "Sắp hết", "empty": "Đã hết"}[state])
+                badge.setText(badge_text)
                 for widget in card.findChildren(QWidget):
                     widget.style().unpolish(widget)
                     widget.style().polish(widget)
-            fields[0].setText(duration(budget.total))
-            fields[1].setText(duration(budget.used))
-            fields[2].setText(duration(budget.remaining + 59))
-            bar.setRange(0, max(1, budget.total))
-            bar.setValue(budget.used)
+            if unlimited:
+                fields[0].setText("Không giới hạn")
+                fields[1].setText(duration(budget.used))
+                fields[2].setText("Không giới hạn")
+                bar.setRange(0, 1)
+                bar.setValue(0)
+            else:
+                fields[0].setText(duration(budget.total))
+                fields[1].setText(duration(budget.used))
+                fields[2].setText(duration(budget.remaining + 59))
+                bar.setRange(0, max(1, budget.total))
+                bar.setValue(min(budget.used, budget.total))

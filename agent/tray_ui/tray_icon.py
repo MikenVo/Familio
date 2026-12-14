@@ -50,7 +50,7 @@ class TrayIcon(WindowTray):
 
 
 class DashboardTray(WindowTray):
-    """Menu for the standalone mock dashboard only."""
+    """System tray menu for the official Figma Child Dashboard (both live IPC and demo)."""
 
     def __init__(self, window, logo):
         from .components.dashboard import icon
@@ -66,16 +66,43 @@ class DashboardTray(WindowTray):
             ("time", "Xem thời gian còn lại", lambda: self.open_page("home")),
             ("bell", "Thông báo", lambda: self.open_page("bell")),
             ("settings", "Cài đặt", lambda: self.open_page("settings")),
-            ("exit", "Thoát", self.quit_preview),
         ):
             action = self.menu.addAction(icon(asset), name)
             action.triggered.connect(callback)
+        self.sync_action = self.menu.addAction(icon("history"), "Đồng bộ ngay")
+        self.sync_action.triggered.connect(self.trigger_sync)
+        self.menu.addSeparator()
+        quit_action = self.menu.addAction(icon("exit"), "Thoát")
+        quit_action.triggered.connect(self.quit_preview)
         clock = window.client
         clock.changed.connect(self.update_time)
+        clock.state_changed.connect(self.update_connection)
+        self.update_connection()
         self.update_time(clock.remaining)
 
+    def update_connection(self):
+        connected = bool(self.window.client.connected)
+        self.sync_action.setEnabled(connected)
+        if getattr(self.window.client, "is_live", False) and not connected:
+            self.setToolTip("Familio · Đang kết nối dịch vụ bảo vệ...")
+
     def update_time(self, seconds):
-        self.setToolTip(f"Familio · Mô phỏng · Còn lại {seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02}")
+        secs = max(0, int(seconds or 0))
+        if getattr(self.window.client, "is_live", False):
+            if not self.window.client.connected:
+                self.setToolTip("Familio · Đang kết nối dịch vụ bảo vệ...")
+            else:
+                self.setToolTip(f"Familio · Còn lại {secs // 3600}:{secs // 60 % 60:02}:{secs % 60:02}")
+        else:
+            self.setToolTip(f"Familio · Mô phỏng · Còn lại {secs // 3600}:{secs // 60 % 60:02}:{secs % 60:02}")
+
+    def trigger_sync(self):
+        if hasattr(self.window, "force_sync"):
+            self.window.force_sync()
+
+    def notify(self, title, message):
+        if self.supportsMessages():
+            self.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 8000)
 
     def open_page(self, page):
         self.window.navigate(page)

@@ -4,26 +4,35 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QMainWindow, QScrollArea, QStackedWidget, QWidget
 
 from .components.dashboard import Picture, label
+from .components.sidebar import Sidebar
 from .dialogs.child_alert import ChildAlert
 from .dialogs.time_warning import TimeWarning
-from .mock_dashboard import MockAgentClient
-from .pages.limits import BudgetPage, QuotaPage
-from .pages.week import WeekPage
-from .components.sidebar import Sidebar
-from .pages.home_page import HomePage
+from .mock_dashboard import DashboardSample, MockAgentClient
 from .pages.activity import ActivityPage
-from .pages.notifications import NotificationsPage
 from .pages.history import HistoryPage
+from .pages.home_page import HomePage
+from .pages.limits import BudgetPage, QuotaPage
+from .pages.notifications import NotificationsPage
 from .pages.settings import SettingsPage
+from .pages.week import WeekPage
 
 
 class MainWindow(QMainWindow):
-    """Standalone Child Dashboard preview, using only local mock data."""
+    """Official Figma Child Dashboard — works seamlessly with LiveDashboardClient (IPC V2) or MockAgentClient (--demo)."""
 
-    def __init__(self, data, now=datetime.now):
+    def __init__(self, data_or_client, now=datetime.now):
         super().__init__()
         self.tray = None
-        self.setWindowTitle("Familio · Dữ liệu mô phỏng (không kết nối Agent)")
+        if isinstance(data_or_client, DashboardSample):
+            self.client = MockAgentClient(data_or_client, self, now)
+        else:
+            self.client = data_or_client
+            if self.client.parent() is None:
+                self.client.setParent(self)
+        is_live = bool(getattr(self.client, "is_live", False))
+        self.setWindowTitle(
+            "Familio" if is_live else "Familio · Dữ liệu mô phỏng (không kết nối Agent)"
+        )
         self.resize(960, 680)
         # Keep the Figma canvas centered, with scrolling on smaller screens.
         self.viewport = QScrollArea()
@@ -38,7 +47,6 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.client = MockAgentClient(data, self, now)
         self.sidebar = Sidebar(self.client)
         layout.addWidget(self.sidebar)
         self.stack = QStackedWidget()
@@ -48,10 +56,16 @@ class MainWindow(QMainWindow):
         self.warning_popup = TimeWarning(self.client)
         self.warning_popup.request_extra.connect(self.alert.open_form)
         self.destroyed.connect(self.warning_popup.deleteLater)
-        self.pages = {"home": self.home, "calendar": WeekPage(self.client),
-                      "quota": QuotaPage(self.client), "budget": BudgetPage(self.client),
-                      "activity": ActivityPage(self.client), "bell": NotificationsPage(self.client),
-                      "history": HistoryPage(self.client), "settings": SettingsPage(self.client)}
+        self.pages = {
+            "home": self.home,
+            "calendar": WeekPage(self.client),
+            "quota": QuotaPage(self.client),
+            "budget": BudgetPage(self.client),
+            "activity": ActivityPage(self.client),
+            "bell": NotificationsPage(self.client),
+            "history": HistoryPage(self.client),
+            "settings": SettingsPage(self.client),
+        }
         for name, page in self.pages.items():
             self.stack.addWidget(page)
             if name in ("quota", "calendar", "budget", "history"):
@@ -66,6 +80,21 @@ class MainWindow(QMainWindow):
         self.toast_timer = QTimer(self)
         self.toast_timer.setSingleShot(True)
         self.toast_timer.timeout.connect(self.toast.hide)
+
+        if hasattr(self.client, "sync_status_changed"):
+            self.client.sync_status_changed.connect(self._on_sync_status)
+
+    def _on_sync_status(self, message: str):
+        if self.tray and not self.isVisible():
+            self.tray.notify("Đồng bộ chính sách", message)
+
+    def force_sync(self):
+        if hasattr(self.client, "force_sync"):
+            self.client.force_sync()
+
+    def open_enrollment(self):
+        self.navigate("settings")
+        self.pages["settings"].open_enrollment()
 
     def navigate(self, page):
         self.toast_timer.stop()

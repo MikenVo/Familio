@@ -1,14 +1,20 @@
-"""Non-blocking dialog for the local child dashboard, including tray-only mode."""
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLineEdit, QPushButton
+"""Non-blocking dialog for the child dashboard, supporting live IPC V2 alerts and demo mode."""
+from __future__ import annotations
 
-from ..resources import stylesheet
+import math
+from time import monotonic
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLineEdit, QPushButton, QSpinBox
+
 from ..components.dashboard import label
+from ..pages.overview import GROUP_NAMES, LOCK_REASONS, allowed_time, duration
+from ..resources import stylesheet
 
 
-# Figma 18:54–18:228. No OS commands or actual device restrictions.
+# Figma 18:54–18:228 + Contract V2 transparent alerts (app_blocked, blocked_domain, lock_countdown, group_warning).
 MESSAGES = {
-    "form": ("LÝ DO", "Xin thêm 15 phút", "Gửi lời nhắn cho bố mẹ để xin thêm thời gian sử dụng."),
+    "form": ("LÝ DO", "Xin thêm thời gian", "Gửi lời nhắn cho bố mẹ để xin thêm thời gian sử dụng."),
     "pending": ("ĐANG CHỜ PHẢN HỒI", "Đã gửi yêu cầu",
                 "Bố mẹ sẽ xem lời nhắn của em sớm nhé. Trong lúc chờ, em không cần gửi lại."),
     "approved": ("ĐÃ PHÊ DUYỆT", "Bố mẹ đã đồng ý!",
@@ -21,7 +27,16 @@ MESSAGES = {
                 "Thiết bị đang trong khoảng thời gian nghỉ. Em có thể quay lại vào khung giờ tiếp theo."),
     "emergency": ("KHÓA KHẨN CẤP", "Thiết bị đang tạm khóa",
                   "Bố mẹ đã tạm khóa thiết bị. Em hãy liên hệ với bố mẹ để biết thêm nhé."),
-    "break": ("TẠM NGHỈ", "Đã bật chế độ tạm nghỉ", "Bố mẹ đã tạm ngưng các giới hạn. Các giới hạn sẽ tiếp tục khi hết thời gian tạm nghỉ."),
+    "break": ("TẠM NGHỈ", "Đã bật chế độ tạm nghỉ",
+              "Bố mẹ đã tạm ngưng các giới hạn. Các giới hạn sẽ tiếp tục khi hết thời gian tạm nghỉ."),
+    "app_blocked": ("ỨNG DỤNG BỊ CHẶN", "Ứng dụng đã được đóng",
+                    "Ứng dụng này hiện không được phép mở theo chính sách bảo vệ của gia đình."),
+    "blocked_domain": ("TRANG WEB BỊ CHẶN", "Trang web bị hạn chế",
+                       "Trang web này đã bị chặn theo bộ lọc an toàn của phụ huynh."),
+    "group_warning": ("HẠN MỨC NHÓM", "Nhóm ứng dụng sắp hết giờ",
+                      "Nhóm ứng dụng này đã hết hạn mức hôm nay và sẽ sớm được đóng lại."),
+    "lock_countdown": ("MÁY SẮP KHÓA", "Hãy lưu lại bài làm ngay",
+                       "Đã hết thời gian sử dụng. Máy tính sẽ tự động khóa sau ít giây nữa."),
 }
 
 
@@ -36,6 +51,12 @@ class ChildAlert(QDialog):
         self.dashboard = dashboard
         self.client = dashboard.client
         self.mode = None
+        self._event_data: dict = {}
+        self._countdown_deadline = 0.0
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(250)
+        self._countdown_timer.timeout.connect(self._tick_countdown)
+
         panel = QFrame(self)
         panel.setObjectName("childAlert")
         panel.setGeometry(self.rect())
@@ -56,9 +77,23 @@ class ChildAlert(QDialog):
         self.reason.setMaxLength(200)
         self.reason.setAccessibleName("Lý do của em")
         self.reason.setPlaceholderText("Con muốn hoàn thành bài tập đang làm.")
-        self.reason.setGeometry(29, 221, 402, 43)
-        self.form = (self.reason, label(panel, "Lý do của em", "caption", 29, 189, 402, 22),
-                     label(panel, "Bố mẹ sẽ nhận được yêu cầu xin thêm 15 phút.", "hint", 29, 273, 402, 22))
+        self.reason.setGeometry(29, 221, 304, 43)
+        self.minutes = QSpinBox(panel)
+        self.minutes.setRange(5, 120)
+        self.minutes.setSingleStep(5)
+        self.minutes.setValue(15)
+        self.minutes.setSuffix(" phút")
+        self.minutes.setAccessibleName("Số phút xin thêm")
+        self.minutes.setGeometry(341, 221, 90, 43)
+        self.minutes.valueChanged.connect(self._update_form_hint)
+        self.form_hint = label(panel, "Bố mẹ sẽ nhận được yêu cầu xin thêm 15 phút.", "hint", 29, 273, 402, 22)
+        self.form = (
+            self.reason,
+            self.minutes,
+            label(panel, "Lý do của em", "caption", 29, 189, 290, 22),
+            label(panel, "Thời lượng", "caption", 341, 189, 90, 22),
+            self.form_hint,
+        )
         self.secondary = QPushButton(panel)
         self.primary = QPushButton(panel)
         self.primary.setObjectName("primary")
@@ -70,8 +105,15 @@ class ChildAlert(QDialog):
         self.secondary.clicked.connect(self.reject)
         self.client.request_changed.connect(self.request_update)
         self.client.restriction_changed.connect(self.restriction_update)
+        if hasattr(self.client, "alert_event"):
+            self.client.alert_event.connect(self.present_event)
         dashboard.home.extra.clicked.connect(self.open_form)
         dashboard.destroyed.connect(self.deleteLater)
+
+    def _update_form_hint(self, mins: int):
+        self.form_hint.setText(f"Bố mẹ sẽ nhận được yêu cầu xin thêm {mins} phút.")
+        if self.mode == "form":
+            self.title.setText(f"Xin thêm {mins} phút")
 
     def request_update(self, state):
         if state == "idle":
@@ -90,18 +132,69 @@ class ChildAlert(QDialog):
         elif self.mode in ("outside", "break", "emergency"):
             self.hide()
 
+    def present_event(self, kind: str, payload: dict):
+        if kind not in MESSAGES or not isinstance(payload, dict):
+            return
+        self._event_data = dict(payload)
+        self.present(kind)
+
     def open_form(self):
         self.present("pending" if self.client.request_state == "pending" else "form")
 
+    def _tick_countdown(self):
+        if self.mode != "lock_countdown" or not self.isVisible():
+            self._countdown_timer.stop()
+            return
+        secs = max(0, math.ceil(self._countdown_deadline - monotonic()))
+        next_at = allowed_time(self._event_data.get("next_allowed_time"))
+        suffix = f" · Mở lại: {next_at}" if next_at and next_at != "Chưa rõ" else ""
+        self.highlight.setText(f"Khóa sau {duration(secs)}{suffix}")
+        if secs <= 0:
+            self._countdown_timer.stop()
+
     def present(self, mode):
+        self._countdown_timer.stop()
         self.mode = mode
         tag, title, body = MESSAGES[mode]
+        req_mins = getattr(self.client, "requested_minutes", self.minutes.value())
+        granted_mins = getattr(self.client, "last_granted_minutes", 15)
+
+        if mode == "form":
+            title = f"Xin thêm {self.minutes.value()} phút"
+        elif mode == "approved":
+            body = f"Em được thêm {granted_mins} phút. Hãy sử dụng khoảng thời gian này thật hợp lý nhé!"
+        elif mode == "error" and getattr(self.client, "last_error_message", ""):
+            body = self.client.last_error_message
+        elif mode == "app_blocked":
+            app_name = self._event_data.get("app_name") or "Ứng dụng"
+            reason_txt = self._event_data.get("reason_text") or self._event_data.get("message") or body
+            body = str(self._event_data.get("message") or f"{app_name} đã bị đóng: {reason_txt}")
+        elif mode == "blocked_domain":
+            domain = self._event_data.get("domain") or "trang web"
+            cat_label = self._event_data.get("category_label") or ""
+            default_body = (
+                f"Trang web {domain} thuộc danh mục '{cat_label}' bị hạn chế theo chính sách gia đình."
+                if cat_label
+                else f"Trang web {domain} nằm trong danh sách hạn chế của phụ huynh."
+            )
+            body = str(self._event_data.get("message") or default_body)
+        elif mode == "group_warning":
+            body = str(self._event_data.get("message") or body)
+        elif mode == "lock_countdown":
+            reason_key = self._event_data.get("reason")
+            reason_vi = LOCK_REASONS.get(reason_key, reason_key or "")
+            base_msg = str(self._event_data.get("message") or body)
+            body = f"{base_msg} ({reason_vi})" if reason_vi and reason_vi not in base_msg else base_msg
+
         self.setWindowTitle(f"Familio · {title}")
         self.tag.setText(tag)
         self.tag.setFixedWidth(self.tag.fontMetrics().horizontalAdvance(tag) + 22)
-        tone = ("danger" if mode in ("error", "emergency") else
-                "warning" if mode in ("rejected", "outside") else
-                "success" if mode == "approved" else "default")
+        tone = (
+            "danger" if mode in ("error", "emergency", "app_blocked", "lock_countdown")
+            else "warning" if mode in ("rejected", "outside", "blocked_domain", "group_warning")
+            else "success" if mode == "approved"
+            else "default"
+        )
         self.tag.setProperty("tone", tone)
         self.tag.style().unpolish(self.tag)
         self.tag.style().polish(self.tag)
@@ -109,13 +202,37 @@ class ChildAlert(QDialog):
         self.body.setText(body)
         for widget in self.form:
             widget.setVisible(mode == "form")
-        info = {"pending": "Xin thêm 15 phút", "approved": "+15 phút"}.get(mode)
+
+        info = {
+            "pending": f"Xin thêm {req_mins} phút",
+            "approved": f"+{granted_mins} phút",
+        }.get(mode)
         if mode == "outside":
             info = "Tiếp theo · " + self.client.next_text()
+        elif mode == "app_blocked":
+            info = f"Ứng dụng · {self._event_data.get('app_name', '—')}"
+        elif mode == "blocked_domain":
+            cat = self._event_data.get("category_label")
+            dom = self._event_data.get("domain", "—")
+            info = f"Trang web · {dom}" + (f" ({cat})" if cat else "")
+        elif mode == "group_warning":
+            grp = GROUP_NAMES.get(str(self._event_data.get("group", "")), str(self._event_data.get("group", "Nhóm")))
+            grace = int(self._event_data.get("grace_sec") or 60)
+            info = f"Nhóm {grp} · Đóng sau {grace} giây"
+        elif mode == "lock_countdown":
+            raw_grace = self._event_data.get("grace_sec", 60)
+            grace = raw_grace if isinstance(raw_grace, (int, float)) and not isinstance(raw_grace, bool) and 0 <= raw_grace < math.inf else 60
+            self._countdown_deadline = monotonic() + float(grace)
+            next_at = allowed_time(self._event_data.get("next_allowed_time"))
+            suffix = f" · Mở lại: {next_at}" if next_at and next_at != "Chưa rõ" else ""
+            info = f"Khóa sau {duration(math.ceil(grace))}{suffix}"
+            self._countdown_timer.start()
+
         self.highlight.setVisible(bool(info))
         self.highlight.setText(info or "")
         primary, secondary = {
-            "form": ("Gửi yêu cầu", "Hủy"), "error": ("Thử lại", "Để sau"),
+            "form": ("Gửi yêu cầu", "Hủy"),
+            "error": ("Thử lại", "Để sau"),
             "approved": ("Tuyệt quá", ""),
         }.get(mode, ("Đã hiểu", ""))
         y = 305 if mode == "form" else 264 if info else 213
@@ -136,12 +253,17 @@ class ChildAlert(QDialog):
 
     def confirm(self):
         if self.mode == "form":
-            self.client.request_extra(self.reason.text())
+            self.client.request_extra(self.reason.text(), self.minutes.value())
         elif self.mode == "error":
             self.open_form()
         else:
             self.accept()
 
+    def hideEvent(self, event):
+        self._countdown_timer.stop()
+        super().hideEvent(event)
+
     def reject(self):
+        self._countdown_timer.stop()
         self.reason.clear()
         super().reject()

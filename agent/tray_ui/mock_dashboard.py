@@ -19,16 +19,20 @@ WEEK = (((30, 34), (38, 40)),) * 5 + (((18, 22), (30, 34), (38, 40)),) * 2
 class Budget:
     name: str
     asset: str
-    total: int
+    total: int | None
     used: int
     kind: str = "Danh mục"
 
     @property
     def remaining(self):
+        if self.total is None:
+            return None
         return max(0, self.total - self.used)
 
     @property
     def state(self):
+        if self.total is None:
+            return "normal"
         if not self.remaining:
             return "empty"
         return "warning" if self.remaining <= 300 else "normal"
@@ -65,6 +69,8 @@ def interval(start, end):
 
 
 class MockAgentClient(QObject):
+    is_live = False
+
     changed = Signal(int)
     minute_changed = Signal()
     state_changed = Signal()
@@ -72,6 +78,8 @@ class MockAgentClient(QObject):
     request_changed = Signal(str)
     warning = Signal(int)
     restriction_changed = Signal(str)
+    alert_event = Signal(str, object)
+    sync_status_changed = Signal(str)
 
     def __init__(self, sample, parent=None, now=datetime.now):
         super().__init__(parent)
@@ -87,6 +95,10 @@ class MockAgentClient(QObject):
         self.extra_seconds = 0
         self.request_state = "idle"
         self.reason = ""
+        self.requested_minutes = 15
+        self.last_granted_minutes = 15
+        self.last_error_message = ""
+        self.policy_version = sample.policy_version
         self.demo_result = "pending"
         self.response_due = None
         self.restriction_override = None
@@ -163,10 +175,12 @@ class MockAgentClient(QObject):
         if minute_changed:
             self.minute_changed.emit()
 
-    def request_extra(self, reason):
+    def request_extra(self, reason, minutes=15):
         if self.request_state == "pending":
             return
         self.reason = reason.strip()[:200]
+        self.requested_minutes = max(5, min(120, int(minutes)))
+        self.last_error_message = ""
         if self.state in ("error", "offline") or self.demo_result == "error":
             self.request_state = "error"
         else:
@@ -174,6 +188,39 @@ class MockAgentClient(QObject):
             if self.demo_result in ("approved", "rejected"):
                 self.response_due = monotonic() + 3
         self.request_changed.emit(self.request_state)
+
+    def force_sync(self):
+        self.last_sync = self._now()
+        self.state_changed.emit()
+        self.sync_status_changed.emit("Đã đồng bộ dữ liệu mô phỏng.")
+
+    def simulate_blocked_domain(self, domain="tiktok.com", category="social_media", message=None):
+        msg = message or f"Trang web {domain} đã bị chặn theo chính sách bảo vệ của phụ huynh."
+        payload = {
+            "domain": domain,
+            "reason": "blocked_category" if category else "blocked_domain",
+            "category": category,
+            "message": msg,
+        }
+        self.add_notice(Notice(f"Trang web {domain} bị chặn", msg, self.now, "globe"))
+        self.alert_event.emit("blocked_domain", payload)
+
+    def simulate_app_blocked(self, app_name="Solitaire.exe", reason="group_budget_exceeded", message=None):
+        msg = message or f"Ứng dụng {app_name} đã bị đóng theo chính sách bảo vệ của phụ huynh."
+        payload = {"app_name": app_name, "reason": reason, "message": msg}
+        self.add_notice(Notice(f"Ứng dụng {app_name} bị đóng", msg, self.now, "shield"))
+        self.alert_event.emit("app_blocked", payload)
+
+    def simulate_lock_countdown(self, grace_sec=60, reason="quota_exceeded", next_allowed_time=None, message=None):
+        msg = message or f"Đã hết thời gian sử dụng hôm nay. Máy sẽ tự động khóa sau {grace_sec} giây."
+        payload = {
+            "grace_sec": int(grace_sec),
+            "reason": reason,
+            "next_allowed_time": next_allowed_time,
+            "message": msg,
+        }
+        self.add_notice(Notice("Máy sắp khóa", msg, self.now, "lock"))
+        self.alert_event.emit("lock_countdown", payload)
 
     def resolve_request(self, result):
         """Apply a simulated response once. Only the local fixture owns the quota."""
