@@ -7,11 +7,12 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Virtual environments
+# Virtual environments & Node dependencies
 .venv/
 .server-venv/
 venv/
 ENV/
+node_modules/
 
 # IDE & OS metadata
 .vscode/
@@ -37,9 +38,11 @@ dist/
 
 # Khóa bí mật, dữ liệu DPAPI, SQLite cục bộ và nhật ký chạy nền
 *.db
+*.db*
 *.db-wal
 *.db-shm
 *.key
+*.pem
 *.dpapi
 *.meta.json
 *.log
