@@ -1,0 +1,212 @@
+============================================================
+NHẬT KÝ KỸ THUẬT - PHẦN MÁY CHỦ (OGK-Server)
+Thành viên: Trưn Đăng (Bên B)
+Branch: server
+Hợp đồng tuân thủ: docs/api_contract_v1.md
+============================================================
+
+[2026-11-26 19:11]
+- Clone repository Familio từ GitHub (https://github.com/MikenVo/Familio) về máy tại D:\MangMayTinh\Familio.
+
+[2026-11-26 19:12]
+- Tạo và chuyển sang branch riêng `server` (`git checkout -b server`) để làm việc độc lập, tránh xung đột với các thành viên khác.
+
+[2026-11-26 19:20]
+- Đọc và phân tích đặc tả hợp đồng giao tiếp mạng v1.0 (`api_contract_v1.md`), chốt lộ trình triển khai:
+  1. Tạo Self-signed Root CA (`root_ca.crt`), chứng chỉ Server và mã băm `ROOT_CA_SHA256`.
+  2. Dựng khung FastAPI Mock chạy HTTPS/WSS cổng 8443 (6 REST endpoint + 1 WebSocket).
+  3. Tích hợp SQLite (WAL) và các logic nghiệp vụ thật (JWT, HMAC-SHA256, Idempotency, Dual Delivery).
+- Khởi tạo file `log_server.txt` để ghi nhận các thay đổi kỹ thuật theo mốc thời gian.
+
+[2026-11-26 19:24]
+- Tạo thư mục `server/` và các file nền tảng cho Giai đoạn 1 & Giai đoạn 2:
+  + `server/requirements.txt`: Khai báo thư viện FastAPI, Uvicorn, Cryptography, Pydantic.
+  + `server/gen_certs.py`: Script sinh Self-signed Root CA (`root_ca.crt`), chứng chỉ Server (`server.crt`, `server.key`) có gắn SAN IP LAN, và xuất `ROOT_CA_SHA256`.
+  + `server/main.py`: Khung FastAPI Mock chạy HTTPS/WSS cổng 8443, đủ 6 REST endpoint + 1 WebSocket (`/api/v1/ws/agent`), custom exception handler chuẩn `{error_code, message}`, và hàm ký HMAC-SHA256 chuẩn Canonical JSON cho `GET /api/v1/policy`.
+
+[2026-11-26 20:24]
+- Tạo `.gitignore` ở thư mục gốc repo để loại trừ `__pycache__/`, file database tạm (`*.db*`), và private key (`server/certs/*.key`) khi push lên GitHub.
+- Tạo `server/database.py` (Giai đoạn 3): Thiết kế schema SQLite bật `PRAGMA journal_mode=WAL` gồm các bảng `enroll_codes`, `devices`, `refresh_tokens`, `policies`, `event_batches`, `events`, `commands`, kèm dữ liệu seed mặc định để kiểm thử.
+
+[2026-11-26 20:38]
+- Thêm `PyJWT>=2.9.0` vào `server/requirements.txt`.
+- Tạo `server/auth.py`: Xây dựng xác thực JWT `access_token` (15 phút), `refresh_token` (7 ngày, chỉ lưu SHA-256 hash), `policy_secret` (32-byte hex), dependency `get_current_device`, kiểm tra chống IDOR (`verify_device_id`), và xác thực WebSocket handshake (`verify_ws_token`, trả mã `4001`/`4003`).
+- Cập nhật `server/main.py`: Tự động gọi `init_db()` khi khởi động; nối `POST /api/v1/enroll` và `POST /api/v1/auth/refresh` vào SQLite thật; gắn bảo vệ JWT + chống IDOR cho `/heartbeat`, `/policy`, `/events/batch`, `/commands/{id}/ack` và `/ws/agent`.
+
+[2026-11-26 20:59]
+- Tạo `server/ws_manager.py`: Xây dựng `ConnectionManager` quản lý các kết nối WebSocket đang online, hàm `dispatch_command` (Dual Delivery: lưu `PENDING` vào SQLite + đẩy ngay qua WSS nếu online), và hàm `mark_command_ack`.
+- Hoàn thiện `server/main.py` nối toàn bộ 6 REST API & 1 WebSocket vào SQLite thật theo đúng 100% `api_contract_v1.md`:
+  + Validate chặt các giá trị enum (`status` của Heartbeat, 9 `type` & đúng 7 trường của Event, `EXECUTED`/`FAILED` của ACK).
+  + `GET /api/v1/policy`: lấy policy thật từ bảng `policies` và ký HMAC-SHA256 bằng `policy_secret` của thiết bị.
+  + `POST /api/v1/events/batch`: kiểm tra `idempotency_key` chống trùng và lưu sự kiện vào SQLite.
+  + `POST /api/v1/heartbeat`: cập nhật trạng thái máy con, ghi Audit Log khi lệch đồng hồ > 120s, trả về `latest_policy_version` và `pending_commands`.
+  + `POST /api/v1/commands/{command_id}/ack` và WebSocket `ACK` + `PING` 30s / `PONG` 10s.
+
+[2026-11-26 21:07]
+- Tạo `server/test_contract.py`: Bộ kiểm thử tự động 5 tiêu chí trong Mục 5 của `api_contract_v1.md` (chứng chỉ TLS & ROOT_CA_SHA256, Enroll/JWT/Refresh/Chống IDOR, HMAC-SHA256 Policy tiếng Việt có dấu, Idempotency chống trùng, và Dual Delivery qua WebSocket & Heartbeat) chạy trên DB tạm để không ảnh hưởng dữ liệu thật.
+
+[2026-11-26 21:17]
+- Cải tiến `server/database.py`: Chuyển `get_connection()` sang `@contextmanager` để tự động commit/rollback và `conn.close()` sau mỗi truy vấn, tránh rò rỉ kết nối SQLite trên Windows.
+- Cập nhật `server/test_contract.py` (`ignore_cleanup_errors=True` cho `TemporaryDirectory`).
+
+[2026-11-30 07:55]
+- Test tích hợp thực tế với OGK-Agent (nhánh agent của N) THÀNH CÔNG ở chế độ --once:
+  + TLS Pinning: PASS (Agent kết nối thành công qua IP 10.122.4.242:8443)
+  + Enroll: PASS (device_id=2-f913545b-..., child_id=3)
+  + Heartbeat: PASS (ok=True, clock_skew=0, offline=False)
+  + Policy HMAC-SHA256: PASS (hmac_valid=True, policy_version=5)
+  + Events Batch: PASS (ok=True)
+  + Thời gian thực thi: 94.0ms
+
+[2026-11-30 08:05]
+- Test tích hợp --live với OGK-Agent THÀNH CÔNG:
+  + Dual Delivery (Heartbeat fallback - Đường 2): PASS
+    → Vòng #18: pending_cmds=3 (nhận 3 lệnh SYNC_POLICY, ADD_TIME, LOCK qua Heartbeat)
+    → Agent thực thi giả lập lệnh LOCK (safe_mode) thành công
+    → Vòng #19: pending_cmds=0 (đã ACK xong cả 3 lệnh)
+  + Idempotency: PASS (đã xác nhận bởi test_contract.py Test 4)
+  + Phát hiện issue: WebSocket ngắt kết nối định kỳ (close_code=1006, ~40s/lần)
+    → Nguyên nhân: Server gửi PING JSON sau 30s, chờ PONG 10s không nhận được → timeout → đóng kết nối
+    → Agent tự kết nối lại sau 1s (exponential backoff đúng hợp đồng mục 3)
+    → Cần sửa: Server không nên đóng kết nối khi PONG timeout, chỉ log warning
+
+[2026-11-30 10:42]
+- Sửa lỗi WebSocket PING/PONG trong `server/main.py`:
+  + Trước: Server tự đóng kết nối (1006) khi Agent không PONG trong 10s → Agent phải reconnect mỗi ~40s.
+  + Sau: Server chỉ log warning và tiếp tục vòng lặp — đúng 100% hợp đồng Mục 3 (hợp đồng không yêu cầu Server đóng kết nối khi timeout PONG, chỉ yêu cầu Server gửi PING mỗi 30s).
+  + Nếu Agent thực sự mất kết nối, `WebSocketDisconnect` sẽ được raise bình thường ở vòng `receive_text()` tiếp theo.
+
+---
+[2026-11-30 10:48] THÊM TÍNH NĂNG: endpoint POST /admin/dispatch
+- Mục đích: test Dual Delivery đường 1 (WebSocket < 5s) từ bên trong tiến trình Server
+- Lý do: dispatch_command() cần dùng chung memory ws_manager với main.py
+- Vị trí: main.py dòng ~402, trước @app.websocket
+- Request body: {device_id, type (enum 5 loại), payload}
+- Không yêu cầu JWT (chỉ dùng nội bộ LAN nhóm)
+- Tuân thủ contract: đây là endpoint admin phụ trợ, không thuộc 6 REST endpoint chính
+
+[2026-11-30 10:48] FIX: WebSocket PING/PONG timeout
+- Cũ: Server đóng kết nối khi Agent không trả text PONG trong 10s
+- Mới: Chỉ log warning, giữ kết nối tiếp tục vòng lặp
+- Lý do: Agent trả native WS PONG frame (không phải text JSON), contract không yêu cầu Server đóng kết nối
+
+[2026-11-30 10:48] TẠO enroll code mới cho N
+- Code: NPOW-7BSI | child_id=3 | hết hạn 11:18:43
+
+---
+[2026-11-30 10:56] TEST KET QUA: DUAL DELIVERY DUONG 1 (WEBSOCKET) PASS
+- command_id=4 LOCK:        delivered_ws=True | Agent ACK: EXECUTED [SAFE_MODE] Workstation locked
+- command_id=5 ADD_TIME:    delivered_ws=True | Agent ACK: EXECUTED Added 15 minutes to daily quota
+- command_id=6 SYNC_POLICY: delivered_ws=True | Agent ACK: EXECUTED Synchronized policy immediately (version=6)
+- Thoi gian: 10:55:59 -> 10:56:05 (< 7 giay tong 3 lenh, moi lenh < 2 giay)
+- Ket luan: Dual Delivery duong 1 (WebSocket < 5s) PASS theo contract muc 3
+
+[2026-11-30 10:56] CANH BAO (khong phai loi server): Events HTTP 403
+- Agent (N) gui events voi device_id khong khop voi JWT claim
+- Server tra 403 DEVICE_ID_MISMATCH (dung contract)
+- Day la loi phia Agent (N can sua), Server hoat dong chinh xac
+
+---
+[2026-11-30 11:03] REVERT: WebSocket PONG timeout -> dong ket noi (theo yeu cau N)
+- Truoc: timeout PONG -> log warning, giu ket noi
+- Sau: timeout PONG -> close(code=1001), Agent tu reconnect (Exponential Backoff)
+- Ly do: N muon behavior chuan; se cap nhat contract de ro rang sau
+- Note: Agent hien dang gui native WS PONG thay vi JSON PONG text
+  -> Agent se reconnect moi ~40s cho den khi N sua Agent gui JSON PONG
+
+---
+[2026-12-08 08:38] MO RONG SCHEMA & XAC THUC WEB PHU HUYNH (Muc F5)
+- Cap nhat `server/database.py`: them 5 bang `parents`, `children`, `web_sessions`, `login_attempts`, `audit_logs` (ho tro mo hinh 1 phu huynh : n tre : m thiet bi).
+- Tao `server/seed.py`: tao tai khoan phu huynh demo (`parent@familio.local` / `Familio@2026!`, bam bang `scrypt`) va tre mau `child_id=3`.
+- Tich hop xac thuc Web Phu huynh trong `server/main.py` (`POST /api/v1/web/auth/login`, `POST /api/v1/web/auth/logout`, `GET /api/v1/web/auth/me`):
+  + Khoa tam 15 phut sau 5 lan dang nhap sai (`login_attempts`).
+  + Cookie phien `HttpOnly`, `Secure`, `SameSite=Lax`, han 12 gio (`web_sessions`).
+  + Chong CSRF bang header `X-CSRF-Token` va huy phien phia server khi logout.
+- Tao `server/test_web_auth.py`: kiem thu tu dong 4 kich ban xac thuc Web (4/4 PASS).
+- Ket qua chay lai `server/test_contract.py`: 5/5 PASS (giu nguyen 100% tuan thu `docs/api_contract_v1.md`).
+
+---
+[2026-12-08 09:06] HOÀN THIỆN BỘ API QUẢN TRỊ PHỤ HUYNH, BÁO CÁO, AUDIT LOGS & XÓA DỮ LIỆU 90 NGÀY (Mục F3, F4, F5)
+- Dọn dẹp file trùng lặp `server/web_auth.py` (giữ `server/auth_web.py` và `server/rate_limit.py` đang dùng trong `server/main.py`).
+- Bổ sung đầy đủ các API quản trị Web trong `server/main.py` (tất cả đều tách riêng dưới `/api/v1/web/...`, giữ nguyên 100% hợp đồng Agent `docs/api_contract_v1.md`, có bảo vệ Cookie HttpOnly/Secure/SameSite=Lax, chống CSRF và chống IDOR):
+  + Nhóm 1 (Quản lý trẻ & ghép đôi): `GET /api/v1/web/children`, `POST /api/v1/web/children/{child_id}/enroll-code` (sinh mã 8 ký tự `XXXX-XXXX` hạn 10 phút).
+  + Nhóm 2 (Quản lý thiết bị): `GET /api/v1/web/children/{child_id}/devices`, `POST /api/v1/web/devices/{device_id}/revoke` (đổi trạng thái `REVOKED` + hủy toàn bộ `refresh_tokens`).
+  + Nhóm 3 (Chính sách từ xa): `GET /api/v1/web/children/{child_id}/policy`, `PUT /api/v1/web/children/{child_id}/policy` (tự tăng `policy_version` để Agent đồng bộ qua Heartbeat trong 60s).
+  + Nhóm 4 (Lệnh khẩn có xác thực): `POST /api/v1/web/devices/{device_id}/command` (gửi `LOCK`, `UNLOCK`, `ADD_TIME`, `SYNC_POLICY`, `WIPE_LOCAL_DATA` qua Dual Delivery).
+  + Nhóm 5 (Báo cáo, Minh bạch & Quyền riêng tư):
+    * `GET /api/v1/web/children/{child_id}/reports` (thời lượng ngày/tuần, Top 10 ứng dụng, Top 10 tên miền, số lần bị chặn, danh sách `unlock_request`).
+    * `GET /api/v1/web/children/{child_id}/audit-logs` (nhật ký kiểm toán có phân trang cho phụ huynh và trẻ xem minh bạch theo NT5).
+    * `DELETE /api/v1/web/children/{child_id}/data` (xóa toàn bộ sự kiện trên Server + phát lệnh `WIPE_LOCAL_DATA` xuống các thiết bị `ACTIVE`).
+    * `cleanup_old_events_90d()` tự động xóa `events` và `event_batches` quá 90 ngày khi khởi động Server.
+- Cập nhật `server/test_web_auth.py` lên 11 kịch bản kiểm thử tự động bao phủ toàn bộ xác thực Web, chống IDOR, CSRF, quản lý thiết bị, Policy, lệnh khẩn, báo cáo, audit logs, xóa 90 ngày và wipe dữ liệu.
+
+---
+[2026-12-08 09:16] HOÀN TẤT PHÂN QUYỀN 3 VAI TRÒ, THÊM TRẺ, XUẤT CSV, CORS & TÀI LIỆU BÀN GIAO SERVER
+- Mở rộng phân quyền 3 vai trò (`parent`, `child-view`, `admin`) theo Mục F5 (giữ nguyên phạm vi Server, không động vào phần Agent của N và UI của V):
+  + `server/database.py`: thêm cột `linked_child_id` vào bảng `parents` kèm migration tự động (`ALTER TABLE`) cho DB cũ.
+  + `server/auth_web.py`: thêm `require_parent_or_admin()` chặn `child-view` thực hiện các thao tác ghi/sửa/xóa, và mở rộng `verify_child_ownership()` chống IDOR cho cả 3 vai trò.
+  + `server/seed.py`: bổ sung tài khoản mẫu `child@familio.local` (`child-view`, gắn `child_id=3`) và `admin@familio.local` (`admin`).
+- Bổ sung vào `server/main.py`:
+  + `CORSMiddleware` (hỗ trợ `allow_credentials=True`, tùy chỉnh qua `OGK_CORS_ORIGINS`) để Frontend của V gọi API thuận tiện.
+  + `POST /api/v1/web/children`: thêm hồ sơ trẻ mới (mô hình 1 phụ huynh : n trẻ : m thiết bị) và tự tạo Policy v1 + ghi `audit_logs`.
+  + `GET /api/v1/web/children/{child_id}/reports/export`: xuất báo cáo hoạt động ra file CSV (UTF-8 BOM tiếng Việt có dấu — Mục F3 NÊN CÓ).
+  + Sửa tên cột `id AS event_id` trong câu truy vấn `unlock_requests` của `GET /api/v1/web/children/{child_id}/reports`.
+- Tạo `server/README.md`: hướng dẫn cài đặt/chạy Server, bảng tài khoản demo và đặc tả nhanh bộ Web API `/api/v1/web/*` bàn giao cho V.
+- Kết quả chạy tự động toàn bộ 19 bài kiểm thử Server:
+  + `server/test_contract.py`: 5/5 PASS (100% tuân thủ `docs/api_contract_v1.md`).
+  + `server/test_web_auth.py`: 14/14 PASS (bao gồm phân quyền 3 vai trò, chống IDOR/CSRF, thêm trẻ, xuất CSV, báo cáo, audit logs, xóa 90 ngày & wipe dữ liệu).
+
+---
+[2026-12-08 09:22] RÀ SOÁT TOÀN BỘ HỢP ĐỒNG LẦN CUỐI & CHỐT KIỂM THỬ 19/19 PASS
+- Đối chiếu từng mục trong `docs/api_contract_v1.md` và chỉnh khớp 100% 2 chi tiết schema trong `server/main.py`:
+  + Chuẩn hóa trường lọc DNS trong `WebPolicyUpdateRequest` và `web_create_child` thành `dns_control` (đủ 6 nhóm `category_domains` đúng Mục 2.4).
+  + Chuẩn hóa payload lệnh `WIPE_LOCAL_DATA` trong `DELETE /api/v1/web/children/{child_id}/data` thành `{"wipe_before_ts": now}` (đúng Mục 3.1).
+- Chạy lại toàn bộ 19 bài kiểm thử tự động: `test_contract.py` 5/5 PASS & `test_web_auth.py` 14/14 PASS.
+
+---
+[2026-12-08 09:25] RÀ SOÁT BẢO MẬT & CÀI ĐẶT MÁY SẠCH LẦN CUỐI
+- `server/main.py` (`POST /api/v1/heartbeat`): bổ sung ghi sự kiện `CLOCK_SKEW_DETECTED` trực tiếp vào bảng `audit_logs` khi phát hiện lệch đồng hồ > 120s (đúng Mục 1.5 hợp đồng & F1/M6).
+- `server/main.py` (`POST /api/v1/events/batch`): bổ sung kiểm tra `item.child_id == current_device["child_id"]` (trả 403 `CHILD_ID_MISMATCH`) để bịt triệt để lỗ hổng IDOR giả mạo `child_id`.
+- `server/requirements.txt`: bổ sung `httpx>=0.27.0` để chạy `test_contract.py` và `test_web_auth.py` ngay lập tức trên máy Windows sạch.
+- Chạy lại toàn bộ kiểm thử: `test_contract.py` 5/5 PASS & `test_web_auth.py` 14/14 PASS.
+
+--------------------------------------------------------------------------------
+[2026-12-13 14:19] [SERVER] Sửa 2 lỗi Blocker WebSocket và 3 điểm tinh chỉnh ghép nối Agent ↔ Server
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Cập nhật `server/main.py` (`ws_agent()` và `uvicorn.run()`):
+     + Gọi `await websocket.accept()` trước `await websocket.close(code=close_code or 4001)` để trả chính xác WebSocket close code `4001` / `4003` thay vì từ chối handshake bằng HTTP `403`.
+     + Gỡ bỏ vòng gửi JSON text `{"msg_type": "PING"}` tự chế; cấu hình WebSocket control frame PING/PONG chuẩn RFC 6455 qua `ws_ping_interval=30.0`, `ws_ping_timeout=10.0`.
+   - Cập nhật `server/main.py` (`refresh()`, `http_exception_handler()`, `health_check()`, `admin_dispatch()`):
+     + Đảo kiểm tra `row["device_status"] == "REVOKED"` lên trước trong `POST /api/v1/auth/refresh` để luôn trả `HTTP 403 (DEVICE_REVOKED)`.
+     + Truyền `headers=exc.headers` trong `http_exception_handler()` để bảo toàn header `Retry-After` khi trả `HTTP 429`.
+     + Thêm endpoint `GET /health` trả `{"status": "ok"}`, tạo tệp `.env.example` (`OGK_JWT_SECRET`, `OGK_CORS_ORIGINS`), và gắn xác thực `parent`/`admin` + chống CSRF/IDOR + `audit_logs` cho `POST /admin/dispatch`.
+   - Bổ sung kiểm thử hồi quy trong `server/test_contract.py` (Test 6) và `server/test_web_auth.py` (Test 1, 5, 13); cập nhật `server/README.md`.
+   - Kiểm chứng toàn bộ 10 tệp Python bằng `py_compile` (0 lỗi) và chạy bộ test tự động:
+     + `.\.server-venv\Scripts\python.exe server\test_contract.py`: PASS 6/6.
+     + `.\.server-venv\Scripts\python.exe server\test_web_auth.py`: PASS 14/14.
+
+2. Lý do thực hiện:
+   - Theo chuẩn ASGI/Uvicorn, đóng WebSocket trước khi `accept()` khiến Agent nhận HTTP `403` (`close_code=None`) thay vì `4001`, làm Agent hiểu nhầm token hết hạn là bị thu hồi thiết bị (`REVOKED`) và tự xóa DPAPI.
+   - Chuyển sang control frame `PING`/`PONG` chuẩn RFC 6455 trên Uvicorn đáp ứng đúng Mục 3 của Hợp đồng 1 (`docs/api_contract_v1.md`) và khắc phục hiện tượng rớt WebSocket mỗi 40 giây.
+   - Đảo thứ tự kiểm tra `REVOKED`, bảo toàn header `Retry-After`, bổ sung `/health`, `.env.example` và khóa xác thực `/admin/dispatch` giúp đáp ứng đầy đủ Mục 4 của Hợp đồng 1 và tiêu chuẩn bảo mật Mục F5 của Familio trước khi ghép nối liên phân hệ.
+
+--------------------------------------------------------------------------------
+[2026-12-14 18:17] [SERVER] Bổ sung 4 nhóm API sẵn sàng ghép nối Parent UI P6 (Real Client)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Cập nhật `server/database.py`: bổ sung bảng `unlock_request_decisions` (nâng tổng số bảng SQLite WAL lên 13 bảng) mà không thay đổi lược đồ 7 trường của bảng `events`.
+   - Cập nhật `server/main.py`:
+     + `PUT /api/v1/web/children/{child_id}/policy`: hỗ trợ trường tùy chọn `expected_version` để chống ghi đè đồng thời (trả `HTTP 409 POLICY_VERSION_CONFLICT` khi lệch version; loại trừ `expected_version` khỏi `policy_json` để giữ nguyên 100% Hợp đồng 1).
+     + `GET /api/v1/web/devices/{device_id}/commands`: cho phép Parent UI đọc lịch sử lệnh và trạng thái ACK (`PENDING` / `EXECUTED` / `FAILED`) của thiết bị.
+     + `GET /api/v1/web/children/{child_id}/unlock-requests` và `POST /api/v1/web/unlock-requests/{request_id}/decision`: quản lý vòng đời yêu cầu thêm giờ (`PENDING` / `APPROVED` / `REJECTED`), phân tích định dạng `{client_request_id}:{minutes}m:{reason}` từ Agent, chống duyệt trùng `HTTP 409 ALREADY_DONE`, tự động phát lệnh `ADD_TIME` qua Dual Delivery khi duyệt và ghi `audit_logs`.
+     + `POST /api/v1/web/auth/change-password`: kiểm tra mật khẩu hiện tại (`scrypt`), yêu cầu mật khẩu mới ≥ 10 ký tự, hủy các phiên đăng nhập khác và ghi `audit_logs`.
+     + Cập nhật `cleanup_old_events_90d()` và `DELETE /api/v1/web/children/{child_id}/data` dọn đồng bộ bảng `unlock_request_decisions`.
+   - Cập nhật `server/README.md` (đủ 19 Web API cho V) và mở rộng `server/test_web_auth.py` lên 16 kịch bản.
+   - Chạy kiểm chứng tự động:
+     + `.\.server-venv\Scripts\python.exe server\test_contract.py`: PASS 6/6.
+     + `.\.server-venv\Scripts\python.exe server\test_web_auth.py`: PASS 16/16.
+
+2. Lý do thực hiện:
+   - Đáp ứng trực tiếp 4 điểm đối chiếu tích hợp P6 mà phân hệ UI (`origin/parent-ui`, `docs/PARENT_UI_DEV_LOG.txt`) cần trước khi chuyển từ `MockClient` sang `RealClient` gọi HTTPS thật.
+   - Tách riêng trạng thái duyệt sang bảng `unlock_request_decisions` giúp giữ nguyên lược đồ 7 trường tối giản của `events` theo Mục F3 và giữ nguyên 100% tương thích ngược với Hợp đồng 1 (`docs/api_contract_v1.md`) phía Agent của Familio.

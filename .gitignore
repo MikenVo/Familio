@@ -8,6 +8,7 @@ __pycache__/
 
 # Virtual environments
 .venv/
+.server-venv/
 venv/
 ENV/
 
@@ -26,3 +27,11 @@ dist/
 !.vscode/
 .vscode/*
 !.vscode/settings.json
+
+# Khóa riêng và DB cục bộ của server
+/server/certs/*.key
+/server/*.db
+/server/*.db-wal
+/server/*.db-shm
+
+.env
