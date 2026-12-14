@@ -190,3 +190,23 @@ Hợp đồng tuân thủ: docs/api_contract_v1.md
    - Theo chuẩn ASGI/Uvicorn, đóng WebSocket trước khi `accept()` khiến Agent nhận HTTP `403` (`close_code=None`) thay vì `4001`, làm Agent hiểu nhầm token hết hạn là bị thu hồi thiết bị (`REVOKED`) và tự xóa DPAPI.
    - Chuyển sang control frame `PING`/`PONG` chuẩn RFC 6455 trên Uvicorn đáp ứng đúng Mục 3 của Hợp đồng 1 (`docs/api_contract_v1.md`) và khắc phục hiện tượng rớt WebSocket mỗi 40 giây.
    - Đảo thứ tự kiểm tra `REVOKED`, bảo toàn header `Retry-After`, bổ sung `/health`, `.env.example` và khóa xác thực `/admin/dispatch` giúp đáp ứng đầy đủ Mục 4 của Hợp đồng 1 và tiêu chuẩn bảo mật Mục F5 của Familio trước khi ghép nối liên phân hệ.
+
+--------------------------------------------------------------------------------
+[2026-12-14 18:17] [SERVER] Bổ sung 4 nhóm API sẵn sàng ghép nối Parent UI P6 (Real Client)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - Cập nhật `server/database.py`: bổ sung bảng `unlock_request_decisions` (nâng tổng số bảng SQLite WAL lên 13 bảng) mà không thay đổi lược đồ 7 trường của bảng `events`.
+   - Cập nhật `server/main.py`:
+     + `PUT /api/v1/web/children/{child_id}/policy`: hỗ trợ trường tùy chọn `expected_version` để chống ghi đè đồng thời (trả `HTTP 409 POLICY_VERSION_CONFLICT` khi lệch version; loại trừ `expected_version` khỏi `policy_json` để giữ nguyên 100% Hợp đồng 1).
+     + `GET /api/v1/web/devices/{device_id}/commands`: cho phép Parent UI đọc lịch sử lệnh và trạng thái ACK (`PENDING` / `EXECUTED` / `FAILED`) của thiết bị.
+     + `GET /api/v1/web/children/{child_id}/unlock-requests` và `POST /api/v1/web/unlock-requests/{request_id}/decision`: quản lý vòng đời yêu cầu thêm giờ (`PENDING` / `APPROVED` / `REJECTED`), phân tích định dạng `{client_request_id}:{minutes}m:{reason}` từ Agent, chống duyệt trùng `HTTP 409 ALREADY_DONE`, tự động phát lệnh `ADD_TIME` qua Dual Delivery khi duyệt và ghi `audit_logs`.
+     + `POST /api/v1/web/auth/change-password`: kiểm tra mật khẩu hiện tại (`scrypt`), yêu cầu mật khẩu mới ≥ 10 ký tự, hủy các phiên đăng nhập khác và ghi `audit_logs`.
+     + Cập nhật `cleanup_old_events_90d()` và `DELETE /api/v1/web/children/{child_id}/data` dọn đồng bộ bảng `unlock_request_decisions`.
+   - Cập nhật `server/README.md` (đủ 19 Web API cho V) và mở rộng `server/test_web_auth.py` lên 16 kịch bản.
+   - Chạy kiểm chứng tự động:
+     + `.\.server-venv\Scripts\python.exe server\test_contract.py`: PASS 6/6.
+     + `.\.server-venv\Scripts\python.exe server\test_web_auth.py`: PASS 16/16.
+
+2. Lý do thực hiện:
+   - Đáp ứng trực tiếp 4 điểm đối chiếu tích hợp P6 mà phân hệ UI (`origin/parent-ui`, `docs/PARENT_UI_DEV_LOG.txt`) cần trước khi chuyển từ `MockClient` sang `RealClient` gọi HTTPS thật.
+   - Tách riêng trạng thái duyệt sang bảng `unlock_request_decisions` giúp giữ nguyên lược đồ 7 trường tối giản của `events` theo Mục F3 và giữ nguyên 100% tương thích ngược với Hợp đồng 1 (`docs/api_contract_v1.md`) phía Agent của Familio.

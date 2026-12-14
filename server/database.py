@@ -155,6 +155,19 @@ def init_db() -> None:
                 new_value_json TEXT,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS unlock_request_decisions (
+                event_id INTEGER PRIMARY KEY,
+                child_id INTEGER NOT NULL,
+                device_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                granted_minutes INTEGER NOT NULL DEFAULT 0,
+                decided_by INTEGER NOT NULL,
+                decided_at INTEGER NOT NULL,
+                command_id INTEGER,
+                note TEXT,
+                FOREIGN KEY (event_id) REFERENCES events(id)
+            );
             """
         )
 

@@ -131,22 +131,34 @@ def run_web_auth_tests() -> None:
             pol_put = client.put(
                 "/api/v1/web/children/3/policy",
                 headers={"X-CSRF-Token": csrf_token},
-                json={"daily_quota_min": {"weekday": 60, "weekend": 120}},
+                json={"daily_quota_min": {"weekday": 60, "weekend": 120}, "expected_version": old_ver},
             )
             assert pol_put.status_code == 200, pol_put.text
             assert pol_put.json()["policy_version"] == old_ver + 1
             assert pol_put.json()["daily_quota_min"]["weekday"] == 60
-            print("[PASS] Test 6: Xem & cập nhật Policy từ xa (tăng policy_version)")
+            assert "expected_version" not in pol_put.json()
 
-            # Gửi lệnh khẩn từ Web (LOCK) có CSRF & chống IDOR
+            # Gửi lại expected_version cũ -> phải trả 409 POLICY_VERSION_CONFLICT
+            pol_conflict = client.put(
+                "/api/v1/web/children/3/policy",
+                headers={"X-CSRF-Token": csrf_token},
+                json={"daily_quota_min": {"weekday": 45, "weekend": 90}, "expected_version": old_ver},
+            )
+            assert pol_conflict.status_code == 409 and pol_conflict.json()["error_code"] == "POLICY_VERSION_CONFLICT", pol_conflict.text
+            print("[PASS] Test 6: Xem & cập nhật Policy từ xa (expected_version + chống xung đột 409)")
+
+            # Gửi lệnh khẩn từ Web (LOCK) có CSRF & đọc trạng thái lệnh qua GET /commands
             cmd_resp = client.post(
                 f"/api/v1/web/devices/{dev_id}/command",
                 headers={"X-CSRF-Token": csrf_token},
                 json={"type": "LOCK", "payload": {"reason": "Đến giờ ngủ"}},
             )
             assert cmd_resp.status_code == 200, cmd_resp.text
-            assert "command_id" in cmd_resp.json()
-            print("[PASS] Test 7: Gửi lệnh khẩn từ Web (LOCK) có xác thực & CSRF")
+            cmd_id = cmd_resp.json()["command_id"]
+            cmds_list = client.get(f"/api/v1/web/devices/{dev_id}/commands")
+            assert cmds_list.status_code == 200, cmds_list.text
+            assert any(c["command_id"] == cmd_id and c["status"] == "PENDING" and c["type"] == "LOCK" for c in cmds_list.json()["commands"])
+            print("[PASS] Test 7: Gửi lệnh khẩn (LOCK) & đọc trạng thái ACK lệnh cho Parent UI")
 
             # Test 8: Báo cáo hoạt động (Top app, Top domain, blocked, unlock_request)
             now = int(time.time())
@@ -164,7 +176,7 @@ def run_web_auth_tests() -> None:
                         ("batch-rep-1", now - 60, dev_id, "app_stop", "winword.exe", 1200),
                         ("batch-rep-1", now - 50, dev_id, "domain_query", "wikipedia.org", 0),
                         ("batch-rep-1", now - 40, dev_id, "blocked_domain", "game.example", 0),
-                        ("batch-rep-1", now - 30, dev_id, "unlock_request", "Xin thêm 15 phút làm bài", 0),
+                        ("batch-rep-1", now - 30, dev_id, "unlock_request", "req-42:15m:Xin thêm 15 phút làm bài", 900),
                         ("batch-rep-1", now - 95 * 86400, dev_id, "app_stop", "old_app.exe", 600),
                     ],
                 )
@@ -206,6 +218,53 @@ def run_web_auth_tests() -> None:
             new_pol = client.get(f"/api/v1/web/children/{new_child_id}/policy")
             assert new_pol.status_code == 200 and new_pol.json()["policy_version"] == 1
             print("[PASS] Test 11: Thêm trẻ mới (1 phụ huynh : n trẻ) & tạo Policy mặc định v1")
+
+            # Test 11b: Vòng đời duyệt yêu cầu thêm giờ (PENDING -> APPROVED + bắn ADD_TIME + chống duyệt trùng 409)
+            req_list_resp = client.get("/api/v1/web/children/3/unlock-requests")
+            assert req_list_resp.status_code == 200, req_list_resp.text
+            reqs = req_list_resp.json()["unlock_requests"]
+            assert len(reqs) == 1 and reqs[0]["status"] == "PENDING"
+            assert reqs[0]["client_request_id"] == "req-42" and reqs[0]["requested_minutes"] == 15
+            req_id = reqs[0]["request_id"]
+
+            dec_resp = client.post(
+                f"/api/v1/web/unlock-requests/{req_id}/decision",
+                headers={"X-CSRF-Token": csrf_token},
+                json={"approve": True, "minutes": 15, "note": "Đồng ý cho làm nốt bài"},
+            )
+            assert dec_resp.status_code == 200, dec_resp.text
+            assert dec_resp.json()["status"] == "APPROVED" and dec_resp.json()["command_id"] is not None
+
+            # Duyệt lại lần 2 -> 409 ALREADY_DONE
+            dup_dec = client.post(
+                f"/api/v1/web/unlock-requests/{req_id}/decision",
+                headers={"X-CSRF-Token": csrf_token},
+                json={"approve": False},
+            )
+            assert dup_dec.status_code == 409 and dup_dec.json()["error_code"] == "ALREADY_DONE", dup_dec.text
+
+            # Kiểm tra lệnh ADD_TIME kèm request_id đã được đẩy vào bảng commands
+            cmds_after = client.get(f"/api/v1/web/devices/{dev_id}/commands").json()["commands"]
+            assert any(
+                c["type"] == "ADD_TIME" and c["payload"] == {"minutes": 15, "request_id": "req-42"}
+                for c in cmds_after
+            ), cmds_after
+            print("[PASS] Test 15: Vòng đời duyệt yêu cầu thêm giờ (PENDING -> APPROVED + ADD_TIME + chống trùng 409)")
+
+            # Test 16: Đổi mật khẩu phụ huynh (sai mật khẩu cũ -> 400; đúng -> 200 & đăng nhập bằng mật khẩu mới)
+            bad_pw = client.post(
+                "/api/v1/web/auth/change-password",
+                headers={"X-CSRF-Token": csrf_token},
+                json={"current_password": "WrongOldPassword!", "new_password": "FamilioNew@2026!"},
+            )
+            assert bad_pw.status_code == 400 and bad_pw.json()["error_code"] == "INVALID_CURRENT_PASSWORD"
+            ok_pw = client.post(
+                "/api/v1/web/auth/change-password",
+                headers={"X-CSRF-Token": csrf_token},
+                json={"current_password": "Familio@2026!", "new_password": "FamilioNew@2026!"},
+            )
+            assert ok_pw.status_code == 200 and ok_pw.json() == {"ok": True}
+            print("[PASS] Test 16: Đổi mật khẩu phụ huynh (scrypt + kiểm tra mật khẩu cũ + hủy phiên khác)")
 
             # Test 12: Xóa toàn bộ dữ liệu của con tôi (DELETE /data)
             wipe_resp = client.delete(
@@ -271,7 +330,24 @@ def run_web_auth_tests() -> None:
             assert len(all_children) >= 2
             print("[PASS] Test 14: Phân quyền 3 vai trò (parent, child-view, admin) & chống IDOR")
 
+            # Xác nhận mật khẩu cũ không đăng nhập được nữa và mật khẩu mới đăng nhập thành công
+            client.post("/api/v1/web/auth/logout", headers={"X-CSRF-Token": admin_login.json()["csrf_token"]})
+            assert (
+                client.post(
+                    "/api/v1/web/auth/login",
+                    json={"email": "parent@familio.local", "password": "Familio@2026!"},
+                ).status_code
+                == 401
+            )
+            assert (
+                client.post(
+                    "/api/v1/web/auth/login",
+                    json={"email": "parent@familio.local", "password": "FamilioNew@2026!"},
+                ).status_code
+                == 200
+            )
+
 
 if __name__ == "__main__":
     run_web_auth_tests()
-    print("\n=== TAT CA 14/14 TEST WEB API & AUTH PASS! ===")
+    print("\n=== TAT CA 16/16 TEST WEB API & AUTH PASS! ===")

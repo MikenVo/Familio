@@ -55,14 +55,18 @@ python server\main.py
 | `POST` | `/api/v1/web/auth/login` | Public | Đăng nhập (`{email, password}` ≥ 10 ký tự), trả `csrf_token` + set cookie |
 | `POST` | `/api/v1/web/auth/logout` | Tất cả | Hủy phiên phía server + xóa cookie |
 | `GET` | `/api/v1/web/auth/me` | Tất cả | Lấy thông tin người dùng hiện tại & `csrf_token` |
+| `POST` | `/api/v1/web/auth/change-password` | Tất cả | Đổi mật khẩu (`{current_password, new_password}` ≥ 10 ký tự), băm `scrypt`, hủy các phiên cũ khác |
 | `GET` | `/api/v1/web/children` | Tất cả | Danh sách trẻ thuộc quyền xem |
 | `POST` | `/api/v1/web/children` | `parent`, `admin` | Thêm hồ sơ trẻ mới (`{name, age_group}`), tự tạo Policy v1 |
 | `POST` | `/api/v1/web/children/{child_id}/enroll-code` | `parent`, `admin` | Tạo mã ghép đôi 8 ký tự (`XXXX-XXXX`), hạn 10 phút |
 | `GET` | `/api/v1/web/children/{child_id}/devices` | Tất cả | Danh sách thiết bị của trẻ (ẩn `policy_secret`) |
 | `POST` | `/api/v1/web/devices/{device_id}/revoke` | `parent`, `admin` | Thu hồi thiết bị (`REVOKED`) + hủy toàn bộ `refresh_tokens` |
 | `GET` | `/api/v1/web/children/{child_id}/policy` | Tất cả | Xem chính sách hiện hành của trẻ |
-| `PUT` | `/api/v1/web/children/{child_id}/policy` | `parent`, `admin` | Cập nhật chính sách từ xa → tự tăng `policy_version` |
+| `PUT` | `/api/v1/web/children/{child_id}/policy` | `parent`, `admin` | Cập nhật chính sách từ xa → tự tăng `policy_version` (hỗ trợ tùy chọn `expected_version`, lệch trả `409 POLICY_VERSION_CONFLICT`) |
 | `POST` | `/api/v1/web/devices/{device_id}/command` | `parent`, `admin` | Gửi lệnh khẩn (`LOCK`, `UNLOCK`, `ADD_TIME`, `SYNC_POLICY`, `WIPE_LOCAL_DATA`) qua Dual Delivery |
+| `GET` | `/api/v1/web/devices/{device_id}/commands?limit=50` | Tất cả | Đọc danh sách lệnh & trạng thái ACK (`PENDING` / `EXECUTED` / `FAILED`) của thiết bị |
+| `GET` | `/api/v1/web/children/{child_id}/unlock-requests?limit=50` | Tất cả | Danh sách yêu cầu xin thêm giờ kèm trạng thái vòng đời (`PENDING` / `APPROVED` / `REJECTED`) |
+| `POST` | `/api/v1/web/unlock-requests/{request_id}/decision` | `parent`, `admin` | Duyệt/từ chối yêu cầu thêm giờ (`{approve, minutes, note}`), chống trùng `409 ALREADY_DONE`, tự gửi `ADD_TIME` khi duyệt |
 | `GET` | `/api/v1/web/children/{child_id}/reports?days=7` | Tất cả | Thống kê thời lượng ngày/tuần, Top 10 app/domain, số lần bị chặn, yêu cầu `unlock_request` |
 | `GET` | `/api/v1/web/children/{child_id}/reports/export?days=7` | Tất cả | Tải báo cáo hoạt động định dạng CSV (UTF-8 BOM) |
 | `GET` | `/api/v1/web/children/{child_id}/audit-logs?limit=50&offset=0` | Tất cả | Nhật ký kiểm toán minh bạch (ai sửa, lúc nào, IP nào, giá trị cũ/mới) |
@@ -70,12 +74,12 @@ python server\main.py
 
 ---
 
-## 4. Chạy bộ kiểm thử tự động (20/20 PASS)
+## 4. Chạy bộ kiểm thử tự động (22/22 PASS)
 
 ```powershell
 # 1. Kiểm thử hợp đồng Agent ↔ Server (6/6 PASS, gồm WS close code 4001/4003, /health, Refresh REVOKED 403)
 .\.server-venv\Scripts\python.exe server\test_contract.py
 
-# 2. Kiểm thử xác thực Web, RBAC 3 vai trò, chống IDOR/CSRF, Retry-After, quản trị & báo cáo (14/14 PASS)
+# 2. Kiểm thử xác thực Web, RBAC 3 vai trò, chống IDOR/CSRF, Retry-After, P6 Parent UI APIs & báo cáo (16/16 PASS)
 .\.server-venv\Scripts\python.exe server\test_web_auth.py
 ```

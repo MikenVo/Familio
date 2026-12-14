@@ -39,6 +39,7 @@ from auth_web import (
     clear_login_failures,
     create_web_session,
     get_current_parent,
+    hash_password_scrypt,
     record_login_failure,
     require_parent_or_admin,
     revoke_web_session,
@@ -56,6 +57,10 @@ def cleanup_old_events_90d() -> int:
     """Xóa tự động các sự kiện và batch quá 90 ngày theo mục F3."""
     cutoff = int(time.time()) - (90 * 86400)
     with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM unlock_request_decisions WHERE event_id IN (SELECT id FROM events WHERE ts < ?)",
+            (cutoff,),
+        )
         cur = conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
         conn.execute("DELETE FROM event_batches WHERE created_at < ?", (cutoff,))
         return cur.rowcount
@@ -481,6 +486,7 @@ class WebPolicyUpdateRequest(BaseModel):
     dns_control: dict[str, Any] | None = None
     offline_fail_open_days: int | None = None
     clock_skew_threshold_sec: int | None = None
+    expected_version: int | None = None
 
 
 class WebCommandRequest(BaseModel):
@@ -491,6 +497,17 @@ class WebCommandRequest(BaseModel):
 class WebCreateChildRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     age_group: Literal["6-11", "12-15", "16-18"] = "6-11"
+
+
+class WebChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=10, max_length=128)
+
+
+class WebUnlockDecisionRequest(BaseModel):
+    approve: bool
+    minutes: int = Field(default=15, ge=1, le=180)
+    note: str = Field(default="", max_length=200)
 
 
 @app.post("/api/v1/web/auth/login")
@@ -552,6 +569,58 @@ async def web_me(current_parent: dict[str, Any] = Depends(get_current_parent)) -
         "linked_child_id": current_parent.get("linked_child_id"),
         "csrf_token": current_parent["csrf_token"],
     }
+
+
+@app.post("/api/v1/web/auth/change-password")
+async def web_change_password(
+    body: WebChangePasswordRequest,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Đổi mật khẩu tài khoản Web (kiểm tra mật khẩu hiện tại, ≥ 10 ký tự, hủy các phiên cũ khác)."""
+    parent_id = int(current_parent["parent_id"])
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM parents WHERE parent_id = ?",
+            (parent_id,),
+        ).fetchone()
+        if row is None or not verify_password_scrypt(body.current_password, row["password_hash"]):
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": "INVALID_CURRENT_PASSWORD", "message": "Mật khẩu hiện tại không đúng"},
+            )
+        if body.new_password == body.current_password:
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": "PASSWORD_UNCHANGED", "message": "Mật khẩu mới phải khác mật khẩu hiện tại"},
+            )
+
+        now = int(time.time())
+        client_ip = request.client.host if request.client else "unknown"
+        conn.execute(
+            "UPDATE parents SET password_hash = ? WHERE parent_id = ?",
+            (hash_password_scrypt(body.new_password), parent_id),
+        )
+        # Hủy toàn bộ phiên đăng nhập cũ khác của tài khoản này, giữ phiên hiện tại
+        conn.execute(
+            "UPDATE web_sessions SET revoked = 1 WHERE parent_id = ? AND session_id != ?",
+            (parent_id, current_parent["session_id"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'CHANGE_PASSWORD', ?, NULL, ?, ?)
+            """,
+            (
+                parent_id,
+                current_parent["role"],
+                current_parent.get("linked_child_id"),
+                client_ip,
+                json.dumps({"other_sessions_revoked": True}, ensure_ascii=False),
+                now,
+            ),
+        )
+    return {"ok": True}
 
 
 @app.get("/api/v1/web/children")
@@ -821,11 +890,21 @@ async def web_update_policy(
                 detail={"error_code": "POLICY_NOT_FOUND", "message": "No policy configured for child"},
             )
 
+        current_version = int(row["policy_version"])
+        if body.expected_version is not None and current_version != body.expected_version:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error_code": "POLICY_VERSION_CONFLICT",
+                    "message": f"Policy version conflict: expected {body.expected_version}, current is {current_version}",
+                },
+            )
+
         old_body = json.loads(row["policy_json"])
         new_body = dict(old_body)
-        updates = body.model_dump(exclude_none=True)
+        updates = body.model_dump(exclude_none=True, exclude={"expected_version"})
         new_body.update(updates)
-        new_version = int(row["policy_version"]) + 1
+        new_version = current_version + 1
 
         cursor = conn.execute(
             """
@@ -903,6 +982,222 @@ async def web_dispatch_command(
             ),
         )
     return result
+
+
+@app.get("/api/v1/web/devices/{device_id}/commands")
+async def web_list_device_commands(
+    device_id: str,
+    limit: int = 50,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Đọc danh sách lệnh và trạng thái ACK (PENDING / EXECUTED / FAILED) cho Parent UI."""
+    limit = max(1, min(limit, 200))
+    with get_connection() as conn:
+        dev_row = conn.execute(
+            "SELECT device_id, child_id FROM devices WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
+        if dev_row is None:
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
+            )
+        verify_child_ownership(int(dev_row["child_id"]), current_parent)
+        cmd_rows = conn.execute(
+            """
+            SELECT command_id, device_id, type, payload_json, status, issued_at, executed_at, detail
+            FROM commands
+            WHERE device_id = ?
+            ORDER BY command_id DESC
+            LIMIT ?
+            """,
+            (device_id, limit),
+        ).fetchall()
+
+    commands = [
+        {
+            "command_id": int(r["command_id"]),
+            "device_id": r["device_id"],
+            "type": r["type"],
+            "payload": json.loads(r["payload_json"]),
+            "status": r["status"],
+            "issued_at": int(r["issued_at"]),
+            "executed_at": int(r["executed_at"]) if r["executed_at"] is not None else None,
+            "detail": r["detail"] or "",
+        }
+        for r in cmd_rows
+    ]
+    return {"device_id": device_id, "commands": commands}
+
+
+def _parse_unlock_request_subject(subject: str, duration_sec: int) -> tuple[str | None, int, str]:
+    """
+    Tách thông tin từ subject của sự kiện unlock_request:
+    - Định dạng Agent v2: '{client_request_id}:{minutes}m:{reason}'
+    - Dự phòng chuỗi thường: dùng duration_sec (hoặc mặc định 15 phút) và nguyên văn subject.
+    """
+    parts = subject.split(":", 2)
+    if len(parts) == 3 and parts[1].endswith("m") and parts[1][:-1].isdigit():
+        return parts[0] or None, max(1, int(parts[1][:-1])), parts[2]
+    fallback_min = max(1, duration_sec // 60) if duration_sec > 0 else 15
+    return None, fallback_min, subject
+
+
+@app.get("/api/v1/web/children/{child_id}/unlock-requests")
+async def web_list_unlock_requests(
+    child_id: int,
+    limit: int = 50,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Lấy danh sách yêu cầu xin thêm giờ kèm trạng thái vòng đời (PENDING / APPROVED / REJECTED)."""
+    verify_child_ownership(child_id, current_parent)
+    limit = max(1, min(limit, 200))
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT e.id AS request_id, e.ts, e.device_id, e.subject, e.duration_sec, e.policy_id,
+                   d.status AS decision_status, d.granted_minutes, d.decided_by, d.decided_at,
+                   d.command_id, d.note
+            FROM events e
+            LEFT JOIN unlock_request_decisions d ON e.id = d.event_id
+            WHERE e.child_id = ? AND e.type = 'unlock_request'
+            ORDER BY e.ts DESC, e.id DESC
+            LIMIT ?
+            """,
+            (child_id, limit),
+        ).fetchall()
+
+    items = []
+    for r in rows:
+        client_req_id, req_minutes, reason = _parse_unlock_request_subject(r["subject"], int(r["duration_sec"]))
+        items.append(
+            {
+                "request_id": int(r["request_id"]),
+                "client_request_id": client_req_id,
+                "device_id": r["device_id"],
+                "ts": int(r["ts"]),
+                "requested_minutes": req_minutes,
+                "reason": reason,
+                "status": r["decision_status"] or "PENDING",
+                "granted_minutes": int(r["granted_minutes"]) if r["granted_minutes"] is not None else 0,
+                "decided_by": int(r["decided_by"]) if r["decided_by"] is not None else None,
+                "decided_at": int(r["decided_at"]) if r["decided_at"] is not None else None,
+                "command_id": int(r["command_id"]) if r["command_id"] is not None else None,
+                "note": r["note"] or "",
+            }
+        )
+    return {"child_id": child_id, "unlock_requests": items}
+
+
+@app.post("/api/v1/web/unlock-requests/{request_id}/decision")
+async def web_decide_unlock_request(
+    request_id: int,
+    body: WebUnlockDecisionRequest,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Phụ huynh duyệt/từ chối yêu cầu xin thêm giờ (chống duyệt trùng 409 ALREADY_DONE; duyệt tự bắn ADD_TIME)."""
+    require_parent_or_admin(current_parent)
+    with get_connection() as conn:
+        ev = conn.execute(
+            """
+            SELECT id, child_id, device_id, subject, duration_sec
+            FROM events
+            WHERE id = ? AND type = 'unlock_request'
+            """,
+            (request_id,),
+        ).fetchone()
+        if ev is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "REQUEST_NOT_FOUND", "message": "Unlock request not found"},
+            )
+        child_id = int(ev["child_id"])
+        verify_child_ownership(child_id, current_parent)
+
+        existing = conn.execute(
+            "SELECT status FROM unlock_request_decisions WHERE event_id = ?",
+            (request_id,),
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "ALREADY_DONE", "message": f"Request already {existing['status']}"},
+            )
+
+        now = int(time.time())
+        status = "APPROVED" if body.approve else "REJECTED"
+        granted_minutes = body.minutes if body.approve else 0
+        conn.execute(
+            """
+            INSERT INTO unlock_request_decisions (
+                event_id, child_id, device_id, status, granted_minutes,
+                decided_by, decided_at, command_id, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (
+                request_id,
+                child_id,
+                ev["device_id"],
+                status,
+                granted_minutes,
+                int(current_parent["parent_id"]),
+                now,
+                body.note.strip(),
+            ),
+        )
+
+    command_id = None
+    delivered_ws = False
+    if body.approve:
+        client_req_id, _, _ = _parse_unlock_request_subject(ev["subject"], int(ev["duration_sec"]))
+        cmd_payload: dict[str, Any] = {"minutes": granted_minutes}
+        if client_req_id:
+            cmd_payload["request_id"] = client_req_id
+        res = await dispatch_command(ev["device_id"], "ADD_TIME", cmd_payload)
+        command_id = int(res["command_id"])
+        delivered_ws = bool(res["delivered_ws"])
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE unlock_request_decisions SET command_id = ? WHERE event_id = ?",
+                (command_id, request_id),
+            )
+
+    client_ip = request.client.host if request.client else "unknown"
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'DECIDE_UNLOCK_REQUEST', ?, ?, ?, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                child_id,
+                client_ip,
+                json.dumps({"request_id": request_id, "status": "PENDING"}, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "request_id": request_id,
+                        "status": status,
+                        "granted_minutes": granted_minutes,
+                        "command_id": command_id,
+                        "note": body.note.strip(),
+                    },
+                    ensure_ascii=False,
+                ),
+                now,
+            ),
+        )
+
+    return {
+        "request_id": request_id,
+        "status": status,
+        "granted_minutes": granted_minutes,
+        "command_id": command_id,
+        "delivered_ws": delivered_ws,
+        "decided_at": now,
+    }
 
 
 @app.get("/api/v1/web/children/{child_id}/reports")
@@ -1093,6 +1388,7 @@ async def web_wipe_child_data(
         device_ids = [r["device_id"] for r in dev_rows]
         active_device_ids = [r["device_id"] for r in dev_rows if r["status"] == "ACTIVE"]
 
+        conn.execute("DELETE FROM unlock_request_decisions WHERE child_id = ?", (child_id,))
         del_events_cur = conn.execute("DELETE FROM events WHERE child_id = ?", (child_id,))
         deleted_events = del_events_cur.rowcount
         for did in device_ids:
