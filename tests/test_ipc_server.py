@@ -644,3 +644,74 @@ def test_05_clean_stop_without_hang_and_cli_no_runtime_warning(tmp_path: Path) -
     assert "IpcPipeServer" in dir(ipc_pkg)
     with pytest.raises(AttributeError):
         _ = getattr(ipc_pkg, "non_existent_ipc_symbol")
+
+
+def test_06_dns_proxy_blocked_domain_pushes_ipc_event_with_dedup(
+    tmp_path: Path,
+) -> None:
+    """
+    Xác minh LocalDnsProxy nối callback `on_decision` qua `IpcPipeServer.attach_enforcer_callbacks()`
+    tự động đẩy sự kiện `blocked_domain` (F1/F2 minh bạch) sang Tray UI kèm lọc trùng 5 giây.
+    """
+    from agent.enforcer.dns_proxy import LocalDnsProxy
+
+    storage = LocalStorage(db_path=tmp_path / "dns_ipc.db")
+    clock = {"mono": 100.0}
+    dns_proxy = LocalDnsProxy(
+        storage=storage,
+        host="127.0.0.1",
+        port=0,
+        policy={
+            "policy_id": 55,
+            "dns_control": {
+                "enforce_safesearch": True,
+                "blocked_categories": ["social_media"],
+                "blocked_domains": ["example-blocked.test"],
+                "allowed_domains": [],
+                "category_domains": {
+                    "social_media": ["tiktok.com"],
+                },
+            },
+        },
+        monotonic_fn=lambda: clock["mono"],
+    )
+
+    pushed: list[tuple[str, dict[str, Any]]] = []
+    srv = IpcPipeServer(
+        pipe_name=_make_unique_pipe_name(),
+        storage=storage,
+        dns_proxy=dns_proxy,
+        monotonic_fn=lambda: clock["mono"],
+        auto_wire_enforcer_callbacks=True,
+    )
+    srv.broadcast_event = lambda ev_type, pl: (  # type: ignore[method-assign]
+        pushed.append((ev_type, pl)) or 1
+    )
+
+    from dnslib import DNSRecord
+
+    q_tiktok = DNSRecord.question("m.tiktok.com", "A").pack()
+    dns_proxy.handle_raw_query(q_tiktok)
+    assert len(pushed) == 1
+    ev_type, ev_pl = pushed[0]
+    assert ev_type == "blocked_domain"
+    assert ev_pl["domain"] == "tiktok.com"
+    assert ev_pl["reason"] == "blocked_category"
+    assert ev_pl["category"] == "social_media"
+    assert "Mạng xã hội" in ev_pl["message"]
+
+    # Truy vấn lại trong cửa sổ 5 giây -> lọc trùng, không spam thêm sự kiện
+    clock["mono"] += 2.0
+    dns_proxy.handle_raw_query(q_tiktok)
+    assert len(pushed) == 1
+
+    # Qua 5 giây -> phát lại bình thường; đồng thời kiểm tra blocked_domains trực tiếp
+    clock["mono"] += 4.0
+    q_direct = DNSRecord.question("example-blocked.test", "A").pack()
+    dns_proxy.handle_raw_query(q_direct)
+    assert len(pushed) == 2
+    assert pushed[1][0] == "blocked_domain"
+    assert pushed[1][1]["domain"] == "example-blocked.test"
+    assert pushed[1][1]["reason"] == "blocked_domain"
+    assert pushed[1][1]["category"] is None
+    storage.close()

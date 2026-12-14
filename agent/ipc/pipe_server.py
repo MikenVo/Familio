@@ -115,12 +115,13 @@ FORBIDDEN_ACTIONS: frozenset[str] = frozenset({
     "audio_restore",
 })
 
-# Các loại sự kiện đẩy Agent -> Tray UI (Mục 4.2 Hợp đồng 2 + policy_updated nội bộ)
+# Các loại sự kiện đẩy Agent -> Tray UI (Mục 4.2 Hợp đồng 2 + policy_updated & blocked_domain nội bộ)
 VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
     "quota_warning",
     "lock_countdown",
     "group_warning",
     "app_blocked",
+    "blocked_domain",
     "extra_time_result",
     "policy_updated",
 })
@@ -156,11 +157,20 @@ _DISCONNECT_WINERRORS: frozenset[int] = frozenset({
     winerror.ERROR_INVALID_HANDLE,
 })
 
-# Tên nhóm ứng dụng tiếng Việt thân thiện cho thông báo sự kiện
+# Tên nhóm ứng dụng & danh mục web tiếng Việt thân thiện cho thông báo sự kiện
 _GROUP_LABELS_VI: dict[str, str] = {
     "games": "Trò chơi",
     "creative": "Sáng tạo",
     "study": "Học tập",
+}
+
+_WEB_CATEGORY_LABELS_VI: dict[str, str] = {
+    "social_media": "Mạng xã hội",
+    "inappropriate": "Nội dung không phù hợp",
+    "games": "Trò chơi",
+    "entertainment": "Giải trí",
+    "education": "Giáo dục",
+    "uncategorized": "Chưa phân loại",
 }
 
 
@@ -462,6 +472,7 @@ class IpcPipeServer:
         self._last_reported_idle_sec: float | None = None
         self._last_idle_report_mono: float | None = None
         self._last_extra_time_request_id: str | None = None
+        self._domain_block_notify_dedup: dict[str, float] = {}
 
         if auto_wire_enforcer_callbacks:
             self.attach_enforcer_callbacks()
@@ -587,6 +598,54 @@ class IpcPipeServer:
             self.app_controller.on_group_warning = _chained_on_group_warning
             self.app_controller.on_block = _chained_on_block
             setattr(self.app_controller, "_ipc_callbacks_attached", True)
+
+        if self.dns_proxy is not None and not getattr(
+            self.dns_proxy, "_ipc_callbacks_attached", False
+        ):
+            orig_on_decision = getattr(self.dns_proxy, "on_decision", None)
+
+            def _chained_on_decision(decision: dict[str, Any]) -> None:
+                if callable(orig_on_decision):
+                    orig_on_decision(decision)
+                if not isinstance(decision, dict):
+                    return
+                if str(decision.get("action") or "").upper() != "BLOCK":
+                    return
+                domain = str(
+                    decision.get("subject") or decision.get("qname") or ""
+                ).strip().lower()
+                if not domain:
+                    return
+                now_m = float(self.monotonic_fn())
+                with self._state_lock:
+                    last_m = self._domain_block_notify_dedup.get(domain)
+                    if last_m is not None and (now_m - last_m) < 5.0:
+                        return
+                    self._domain_block_notify_dedup[domain] = now_m
+                    if len(self._domain_block_notify_dedup) > 256:
+                        cutoff = now_m - 60.0
+                        self._domain_block_notify_dedup = {
+                            k: v
+                            for k, v in self._domain_block_notify_dedup.items()
+                            if v >= cutoff
+                        }
+
+                raw_reason = str(decision.get("reason") or "blocked_domain").strip()
+                category: str | None = None
+                if raw_reason.startswith("category:"):
+                    cat_part = raw_reason[len("category:") :].strip()
+                    category = cat_part.split(" ", 1)[0].strip() or None
+                    reason_code = "blocked_category"
+                else:
+                    reason_code = "blocked_domain"
+                self.push_domain_blocked(
+                    domain=domain,
+                    reason=reason_code,
+                    category=category,
+                )
+
+            self.dns_proxy.on_decision = _chained_on_decision
+            setattr(self.dns_proxy, "_ipc_callbacks_attached", True)
 
     # -------------------------------------------------------------------------
     # Vòng đời Named Pipe Server (`start` / `stop` không treo)
@@ -1914,6 +1973,43 @@ class IpcPipeServer:
         return self.broadcast_event(
             "app_blocked",
             {"app_name": clean_app, "reason": clean_reason, "message": msg},
+        )
+
+    def push_domain_blocked(
+        self,
+        domain: str,
+        reason: str = "blocked_domain",
+        *,
+        category: str | None = None,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `blocked_domain` (thông báo minh bạch F1/F2 khi DNS Proxy chặn trang web)."""
+        clean_domain = str(domain).strip().lower()
+        clean_reason = str(reason).strip() or "blocked_domain"
+        clean_category = str(category).strip() if category else ""
+        if message is not None:
+            msg = message
+        elif clean_category:
+            cat_label = _WEB_CATEGORY_LABELS_VI.get(
+                clean_category.lower(), clean_category
+            )
+            msg = (
+                f"Trang web {clean_domain} đã bị chặn do thuộc danh mục "
+                f"'{cat_label}' theo chính sách bảo vệ của phụ huynh."
+            )
+        else:
+            msg = (
+                f"Trang web {clean_domain} đã bị chặn theo danh sách hạn chế "
+                "của phụ huynh."
+            )
+        return self.broadcast_event(
+            "blocked_domain",
+            {
+                "domain": clean_domain,
+                "reason": clean_reason,
+                "category": clean_category or None,
+                "message": msg,
+            },
         )
 
     def push_extra_time_result(
