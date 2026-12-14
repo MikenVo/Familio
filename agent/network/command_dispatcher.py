@@ -399,6 +399,23 @@ class CommandDispatcher:
             self.execution_counts["LOCK"] = (
                 self.execution_counts.get("LOCK", 0) + 1
             )
+            if self.pipe_server is not None and hasattr(
+                self.pipe_server, "push_lock_countdown"
+            ):
+                try:
+                    raw_grace = payload.get("grace_sec", 0)
+                    grace_sec = max(0, int(raw_grace)) if isinstance(raw_grace, (int, float)) and not isinstance(raw_grace, bool) else 0
+                    self.pipe_server.push_lock_countdown(
+                        grace_sec=grace_sec,
+                        reason="parent_lock",
+                        message=f"Phụ huynh đã tạm khóa máy: {reason}",
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Không thể đẩy sự kiện lock_countdown sang Tray UI (command_id=%s): %s",
+                        command_id,
+                        exc,
+                    )
             detail_msg = (
                 f"[SAFE_MODE] Workstation locked ({reason})"
                 if self.safe_mode

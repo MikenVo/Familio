@@ -878,3 +878,137 @@ def test_06_extra_time_reason_f3_add_time_pipe_event_and_ws_json_ping_pong(
         assert sent_frames[0]["ts"] > 0
     finally:
         auth_mgr.close()
+
+
+# ==============================================================================
+# 8. [Phase 2 — 1.2] Thống nhất app_control.mode = BLOCKLIST / ALLOWLIST (+ alias BLACKLIST)
+# ==============================================================================
+def test_08_app_control_mode_blocklist_allowlist_unification(tmp_path: Path) -> None:
+    storage = LocalStorage(db_path=tmp_path / "mode_unify.db")
+    env = FakeAppEnv(start_mono=300.0)
+
+    # 1. Mặc định & chuẩn BLOCKLIST
+    ctrl_default = AppController(storage=storage, policy_dict={}, dry_run=True)
+    assert ctrl_default.app_control_mode == "BLOCKLIST"
+
+    ctrl_block = AppController(
+        storage=storage,
+        policy_dict={
+            "app_control": {
+                "mode": "BLOCKLIST",
+                "blocked_apps": ["blocked_game.exe"],
+                "allowed_apps": [],
+            }
+        },
+        scan_interval_sec=0.0,
+        process_iter_fn=env.list_running_processes,
+        monotonic_fn=lambda: env.mono,
+        wall_time_fn=lambda: env.wall,
+        on_block=env.on_block,
+    )
+    assert ctrl_block.app_control_mode == "BLOCKLIST"
+
+    # 2. Tương thích ngược khóa cũ "BLACKLIST" -> chuẩn hóa "BLOCKLIST"
+    ctrl_legacy = AppController(
+        storage=storage,
+        policy_dict={
+            "app_control": {
+                "mode": "BLACKLIST",
+                "blocked_apps": ["blocked_game.exe"],
+            }
+        },
+        scan_interval_sec=0.0,
+        process_iter_fn=env.list_running_processes,
+        monotonic_fn=lambda: env.mono,
+        wall_time_fn=lambda: env.wall,
+        on_block=env.on_block,
+    )
+    assert ctrl_legacy.app_control_mode == "BLOCKLIST"
+
+    p_bad = FakeProcess(pid=3001, name="blocked_game.exe", exe_path=r"C:\Games\blocked_game.exe")
+    p_ok = FakeProcess(pid=3002, name="notes.exe", exe_path=r"C:\Apps\notes.exe")
+    env.processes = [p_bad, p_ok]
+    env.advance(1.0)
+    snap = ctrl_block.tick(
+        now_mono=env.mono,
+        delta=1.0,
+        is_counting=True,
+        fail_open=False,
+        today_str=env.today_str,
+    )
+    assert p_bad.alive is False
+    assert p_ok.alive is True
+    assert len(snap["blocked_apps"]) == 1
+    assert snap["blocked_apps"][0]["app_name"] == "blocked_game.exe"
+
+    # 3. Nạp nóng chuyển sang ALLOWLIST -> giữ notes.exe, chặn other_app.exe
+    ctrl_block.reload_policy(
+        {
+            "app_control": {
+                "mode": "ALLOWLIST",
+                "allowed_apps": ["notes.exe"],
+                "blocked_apps": [],
+            }
+        }
+    )
+    assert ctrl_block.app_control_mode == "ALLOWLIST"
+    p_other = FakeProcess(pid=3003, name="other_app.exe", exe_path=r"C:\Apps\other_app.exe")
+    env.processes = [p_ok, p_other]
+    env.advance(1.0)
+    snap2 = ctrl_block.tick(
+        now_mono=env.mono,
+        delta=1.0,
+        is_counting=True,
+        fail_open=False,
+        today_str=env.today_str,
+    )
+    assert p_ok.alive is True
+    assert p_other.alive is False
+    assert len(snap2["blocked_apps"]) == 1
+    assert snap2["blocked_apps"][0]["reason"] == "allowlist_not_permitted"
+
+
+# ==============================================================================
+# 9. [Phase 2 — Live Bug Fix] Lệnh LOCK khẩn cấp từ phụ huynh không bị tick()/reload_policy() tự gỡ
+# ==============================================================================
+def test_09_manual_parent_lock_persists_across_ticks_until_unlock(tmp_path: Path) -> None:
+    storage = LocalStorage(db_path=tmp_path / "manual_lock.db")
+    clock = {"mono": 500.0, "wall": 1795514400.0}  # Giờ ban ngày trong khung lịch mở
+    policy = {
+        "policy_id": 901,
+        "daily_quota_min": {"weekday": 120, "weekend": 120},
+        "weekly_schedule": [[1] * 48 for _ in range(7)],
+    }
+    st = ScreenTimeEnforcer(
+        storage=storage,
+        policy_dict=policy,
+        dry_run=True,
+        monotonic_fn=lambda: clock["mono"],
+        wall_time_fn=lambda: clock["wall"],
+        is_locked_fn=lambda: False,
+        idle_sec_fn=lambda: 0.0,
+    )
+
+    # Phụ huynh gửi LOCK khẩn khi trẻ vẫn còn quota & trong khung giờ cho phép
+    st.lock_now(reason="Phụ huynh yêu cầu tạm nghỉ", safe_mode=True)
+    assert st.lock_active is True
+
+    # Các nhịp tick() kế tiếp và reload_policy() KHÔNG được tự động mở khóa
+    for _ in range(3):
+        clock["mono"] += 1.0
+        clock["wall"] += 1.0
+        snap = st.tick()
+        assert snap["lock_active"] is True
+        assert st.lock_active is True
+
+    st.reload_policy(policy)
+    assert st.lock_active is True
+
+    # Chỉ khi phụ huynh gửi UNLOCK mới gỡ khóa
+    st.unlock_now(reason="parent_unlock", safe_mode=True)
+    assert st.lock_active is False
+    clock["mono"] += 1.0
+    clock["wall"] += 1.0
+    snap_after = st.tick()
+    assert snap_after["lock_active"] is False
+    storage.close()

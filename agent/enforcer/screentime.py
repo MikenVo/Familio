@@ -676,6 +676,7 @@ class ScreenTimeEnforcer:
         self._grace_start_mono: float | None = None
         self._grace_reason: str | None = None
         self._is_locked_by_enforcer: bool = False
+        self._manual_lock_active: bool = False
         self.lock_active: bool = False
         self.lock_remaining_sec: float = 0.0
         self.lock_reason: str = ""
@@ -768,7 +769,11 @@ class ScreenTimeEnforcer:
                 quota_exceeded = (
                     self.quota_used_sec >= self._resolve_daily_quota_sec(now_wall_dt)
                 )
-                if quota_exceeded or not allowed_by_schedule:
+                is_manual_lock = bool(
+                    saved_lock_reason
+                    and saved_lock_reason not in ("quota_exceeded", "outside_schedule", "schedule_restricted")
+                )
+                if quota_exceeded or not allowed_by_schedule or is_manual_lock:
                     self.lock_active = True
                     self.lock_remaining_sec = 0.0
                     self.lock_reason = saved_lock_reason or (
@@ -776,6 +781,7 @@ class ScreenTimeEnforcer:
                         if quota_exceeded
                         else "schedule_restricted"
                     )
+                    self._manual_lock_active = is_manual_lock
                     self.was_muted_before_lock = saved_was_muted
                     self.audio_controller.was_muted_before_lock = saved_was_muted
                     self._is_locked_by_enforcer = True
@@ -946,7 +952,7 @@ class ScreenTimeEnforcer:
             allowed_by_schedule = bool(self.schedule_7x48[weekday][slot] == 1)
             quota_exceeded = self.quota_used_sec >= daily_quota_sec
 
-            if not quota_exceeded and allowed_by_schedule:
+            if not getattr(self, "_manual_lock_active", False) and not quota_exceeded and allowed_by_schedule:
                 self._exit_lock_and_restore_audio(
                     now_utc_ts=now_utc_ts,
                     unlock_reason="policy_updated",
@@ -1034,6 +1040,7 @@ class ScreenTimeEnforcer:
         self._grace_start_mono = None
         self._grace_reason = None
         self._is_locked_by_enforcer = False
+        self._manual_lock_active = False
         self.lock_active = False
         self.lock_remaining_sec = 0.0
         self.lock_reason = ""
@@ -1113,6 +1120,7 @@ class ScreenTimeEnforcer:
         self._grace_start_mono = None
         self._grace_reason = None
         self._is_locked_by_enforcer = True
+        self._manual_lock_active = True
         self.lock_active = True
         self.lock_reason = clean_reason
         self.lock_remaining_sec = (
@@ -1161,6 +1169,7 @@ class ScreenTimeEnforcer:
         self.lock_remaining_sec = 0.0
         self.lock_reason = ""
         self._is_locked_by_enforcer = False
+        self._manual_lock_active = False
         self._grace_start_mono = None
         self._grace_reason = None
         self._last_relock_mono = None
@@ -1226,6 +1235,7 @@ class ScreenTimeEnforcer:
             self.lock_remaining_sec = 0.0
             self.lock_reason = ""
             self._is_locked_by_enforcer = False
+            self._manual_lock_active = False
             self._grace_start_mono = None
             self._grace_reason = None
             self._last_relock_mono = None
@@ -1461,8 +1471,13 @@ class ScreenTimeEnforcer:
                         state_changed_should_persist = False
             else:
                 # Chế độ Chuẩn Đồ án (lock_duration_sec is None): duy trì khóa tới khi hết điều kiện chặn
+                # (Khóa khẩn cấp từ phụ huynh `_manual_lock_active` chỉ mở khi nhận lệnh UNLOCK / Fail-Open / qua ngày mới)
                 quota_exceeded_now = self.quota_used_sec >= daily_quota_sec
-                still_violated = quota_exceeded_now or (not allowed_by_schedule)
+                still_violated = (
+                    getattr(self, "_manual_lock_active", False)
+                    or quota_exceeded_now
+                    or (not allowed_by_schedule)
+                )
                 if not still_violated:
                     unlocked_this_tick = True
                     self._exit_lock_and_restore_audio(
