@@ -1,0 +1,248 @@
+--------------------------------------------------------------------------------
+[2026-12-13 21:04] [Parentio] P1 — Nền tảng desktop, xác thực và khung điều hướng
+--------------------------------------------------------------------------------
+Nhánh parent-ui, macOS arm64, Python 3.11.18, PySide6 6.12.1, Qt Widgets + QSS.
+Chạy từ root trong virtualenv bằng python -m parent_ui.main --demo
+
+Nguồn thiết kế
+Đã tham chiếu ảnh desktop trong docs/design/parent/ gồm Bàn giao thiết kế,
+Đăng nhập, Tạm khóa, Thiết lập và Thiết bị. Dùng Be Vietnam Pro, #6366F1,
+#EEF2FF, #1E293B, #64748B, #F8FAFC, #E2E8F0, bo góc 10/16 px.
+Dùng tên Parentio theo yêu cầu, vẽ lại biểu tượng nhà và tim theo ảnh export.
+Chưa có ảnh Tổng quan riêng. Hai thẻ tổng hợp chỉ minh họa dữ liệu Demo.
+
+Tệp tạo trong parent_ui/
+- main.py, requirements.txt, resources.py, windows/main.py (DemoWindow).
+- assets/fonts/ gồm Regular, SemiBold, Bold và OFL.txt. assets/icons/ gồm 11 SVG.
+  Sao chép font và một số icon sẵn có để Parentio chạy độc lập với Child.
+- styles/theme.qss, components/widgets.py (Input, Card, Sidebar, Dropdown, button).
+- pages/auth.py và pages/dashboard.py. Tổng quan và 9 trang giữ chỗ.
+- models/__init__.py (ParentSession, ChildProfile, Device, ApiError).
+- api/base.py (ParentClient), api/mock_client.py (MockClient, Scenario).
+- services/auth.py, services/overview.py, state/session.py, tests/test_p1.py.
+- dialogs/ để trống cho giai đoạn có dialog. Git không lưu thư mục rỗng.
+
+Hoạt động
+Chọn kịch bản trong menu Demo. Với email hợp lệ chưa thiết lập, dùng mật khẩu
+giả bất kỳ khác rỗng. Thiết lập chỉ lưu trong bộ nhớ tới khi đóng ứng dụng.
+Sau 5 lần sai, Mock khóa theo email 900 giây. Chọn kịch bản tạm khóa để xem
+ngay bộ đếm, hoặc hết phiên để tự đăng xuất sau 5 giây. Retry-After được
+mô phỏng bằng số giây trong ApiError. Chưa có HTTPS client, cookie hoặc
+CSRF thật. Không gọi Server, Agent hay IPC. Không lưu thông tin đăng nhập ra đĩa.
+Khi tích hợp cần dùng /api/v1/web/, cookie session, X-CSRF-Token, kiểm tra
+quyền tại Server và thực hiện I/O bất đồng bộ.
+
+Kiểm chứng
+- QT_QPA_PLATFORM=offscreen python -m parent_ui.main --demo
+  Khởi động thành công, dừng tiến trình thử sau 2 giây.
+- python -m unittest discover -s parent_ui/tests
+  PASS 8/8 với QT_SCALE_FACTOR=1 và 8/8 với QT_SCALE_FACTOR=2.
+  Kiểm tra form, loading, ẩn/hiện, xác thực, thiết lập, lỗi, khóa, hết phiên,
+  logout, resize, điều hướng, font, icon và hình học popup.
+- QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_dashboard.py
+  PASS 29/29 Child Dashboard. Git diff không có thay đổi Agent và contract.
+- Đã xem render offscreen của đăng nhập, thiết lập và Tổng quan rộng/hẹp.
+  Plugin offscreen cảnh báo về raise, grab keyboard và propagateSizeHints.
+  Chưa kiểm tra cửa sổ native, Windows 10/11 x64 hoặc Server thực.
+
+2026-12-13 — P1.1 Tổng quan
+Đối chiếu ba PNG Tổng quan mới. Tạo pages/overview.py và thêm assets/avatar.png
+từ tài nguyên có sẵn. Cập nhật Dashboard, Sidebar, QSS, dữ liệu và dịch vụ Demo.
+Chọn trẻ cập nhật bốn chỉ số, biểu đồ, yêu cầu và thiết bị. Cửa sổ hẹp hiển
+thị thiết bị trước biểu đồ. Các lệnh điều khiển và duyệt yêu cầu vẫn vô hiệu.
+Kiểm tra render Qt offscreen rộng 1440 và 390. Chạy python -m unittest discover
+-s parent_ui/tests với QT_SCALE_FACTOR=1 và 2, cả hai PASS 9/9.
+
+P2 — Hồ sơ trẻ, thiết bị và ghép đôi
+Đã kiểm tra P1 (9/9) và đối chiếu origin/server:server/main.py tại 31ecbe8.
+Interface children/create_child/devices/enroll_code/revoke tương ứng GET và POST
+/web/children, GET /web/children/{id}/devices, POST /web/children/{id}/enroll-code
+và POST /web/devices/{id}/revoke dưới /api/v1. Các thao tác chạy bằng Mock Client.
+Tên và nhóm tuổi được kiểm tra trước khi thêm. Mã ghép đôi 8 ký tự, phân cách
+bằng dấu gạch, hết hạn theo expires_at. Nút giả lập đại diện thao tác nhập mã
+trên máy trẻ. Dialog kiểm tra danh sách mỗi 2 giây và dừng khi đóng/hết phiên.
+Trạng thái online/offline là dữ liệu Demo. Heartbeat hiển thị theo giờ máy.
+Tổng số thiết bị gồm cả thiết bị thu hồi. Số online/offline loại trừ thiết bị đó.
+Thiết bị gần đây sắp theo heartbeat. Dữ liệu gia đình nằm trong bộ nhớ theo email.
+Tên/OS do thiết bị cung cấp. Dialog thu hồi dùng xác nhận theo route hiện có.
+Thiết kế tham chiếu các ảnh desktop Thiết bị, Thêm thiết bị, Ghép nối thiết bị
+và Xác nhận xóa thiết bị. Desktop dùng bảng, kích thước hẹp dùng thẻ.
+
+Tạo parent_ui/state/family.py, pages/devices.py, dialogs/devices.py, tests/test_p2.py.
+Sửa parent_ui/main.py, windows/main.py, models/__init__.py, api/base.py,
+api/mock_client.py, services/overview.py, pages/dashboard.py, pages/overview.py,
+components/widgets.py, styles/theme.qss.
+Chạy python -m parent_ui.main --demo. Có thể thêm --demo-family empty hoặc single.
+Kiểm thử offscreen macOS arm64. unittest discover -s parent_ui/tests đạt 13/13
+ở hệ số DPI 1 và 2. Child Dashboard test_dashboard.py đạt 29/29.
+Chưa kiểm thử Windows native, Server HTTPS hoặc ghép đôi phần cứng thật.
+
+P3 — Hạn mức, ngân sách danh mục và lịch tuần (Demo)
+Đầu giai đoạn chạy lại 13/13 test P1–P2. Tham chiếu ảnh Hạn mức và Lịch sử dụng
+desktop, docs/api_contract_v1.md và origin/server:server/main.py tại 31ecbe8.
+Hai trang nằm trong Dashboard Shell. Hạn mức thời gian chứa cả ngân sách theo
+danh mục. Lịch dùng 7 hàng từ thứ Hai đến Chủ nhật, 48 cột nửa giờ UTC+7.
+Bố cục hẹp cuộn ngang bên trong bảng lịch. Lịch minh họa Tổng quan kết thúc
+ở thứ Hai nên chỉ số hôm nay trong Demo dùng quota ngày thường đã lưu.
+
+get_policy(child_id) tương ứng GET /api/v1/web/children/{child_id}/policy.
+update_policy tương ứng PUT cùng đường dẫn. Chỉ gửi các trường cấp cao có đổi;
+app_control giữ toàn bộ các thuộc tính con, kể cả apps và trường chưa hỗ trợ.
+expected_version là điều kiện nội bộ của Mock Client. Route thật chưa nhận
+expected_version hoặc If-Match. Version do Mock Client trả về. Chế độ lỗi
+và phiên cập nhật đồng thời chọn bằng dropdown Demo của trang chính sách.
+Lưu thành công tạo một bản ghi audit trong bộ nhớ. Khi có xung đột, UI giữ
+bản nháp và cho phép tải lại sau khi xác nhận bỏ nháp của hồ sơ đó.
+Chưa có dữ liệu sử dụng theo group_id hoặc xác nhận Agent áp dụng trong response
+của route policy. Không tổng hợp các số này từ báo cáo ứng dụng.
+
+Tạo parent_ui/models/policy.py, state/policy.py, components/schedule.py,
+pages/policy.py, tests/test_p3.py. Cập nhật api/base.py, api/mock_client.py,
+pages/dashboard.py, services/overview.py và windows/main.py trong parent_ui/.
+Chạy python -m parent_ui.main --demo. Kiểm thử macOS arm64 Qt offscreen:
+python -m unittest discover -s parent_ui/tests đạt 17/17 tại QT_SCALE_FACTOR=1
+và 17/17 tại QT_SCALE_FACTOR=2. Kiểm tra serialize, audit, lưu từng phần,
+bảo toàn trường không hỗ trợ, cách ly bản nháp, lỗi và xung đột, click/kéo
+lịch, sao chép, hoàn tác, viewport hẹp và hồi quy P1/P2.
+
+P3.1 — Parentio Light Theme
+Header/viewport, viền ô và scrollbar trước đây dùng mặc định của Qt. Cột
+48 px khiến lịch rộng tối thiểu 2304 px. ScheduleGrid giữ mapping indexAt
+và header ngày cố định, dùng delegate vẽ ô bo góc, header giờ thưa và
+chiều rộng cột theo viewport (tối thiểu 12 logical px).
+Dropdown dùng chung ParentioComboBox với SVG, menu Qt giữ lựa chọn và
+điều hướng phím. ParentioDialog/ConfirmDialog dùng frameless, overlay,
+focus, nút đóng và shadow. Áp dụng cho form thiết bị và xác nhận policy.
+Tệp thay đổi: components/widgets.py, components/schedule.py, resources.py,
+styles/theme.qss, dialogs/devices.py, pages/policy.py. Thêm components/dialog.py,
+assets/icons/chevron.svg và tests/screenshots/{weekly-schedule,day-dropdown,confirm-week}.png.
+Đã mở Qt Cocoa trên macOS với NSApplication appearance Aqua và Dark Aqua
+trong tiến trình Parentio. Kiểm tra cuộn tới CN 23:30 sau resize, click đúng ô.
+Ảnh chụp từ widget Qt Cocoa, ghép popup/modal vào ảnh cửa sổ cha.
+Hồi quy unittest discover -s parent_ui/tests: 17/17 ở DPI 1 và 2 (offscreen).
+Chưa chạy Windows native.
+
+P3.2 — Hoàn thiện dropdown, bộ nhập số và trạng thái không giới hạn
+Popup QMenu trước đây có viền QSS bo tròn nhưng bề mặt cửa sổ hình chữ nhật.
+RoundedMenu dùng nền trong suốt và mask theo kích thước cửa sổ. Các action,
+dữ liệu và signal lựa chọn được giữ nguyên. Theme chung định nghĩa subcontrol
+tăng/giảm bằng SVG, indicator checkbox/radio và trạng thái focus/disabled.
+Trang hạn mức ẩn ô phút khi null, nhớ giá trị vừa nhập theo trẻ và group_id
+trong phiên giao diện. Giá trị 0 vẫn được lưu là số 0 khi bỏ chọn không giới hạn.
+Source sửa: components/widgets.py, resources.py, pages/policy.py, styles/theme.qss.
+Thêm SVG increase, check-white, radio-dot và tests/test_p32.py.
+Qt Cocoa macOS arm64: mở trang hạn mức và popup với Aqua/Dark Aqua; ô số cao
+42 logical px. Ảnh trong tests/screenshots/p32-limits.png và p32-popup.png
+chụp từ widget Cocoa (popup ghép theo mask). Qt offscreen DPI 1 và 2:
+python -m unittest discover -s parent_ui/tests đạt 18/18 ở mỗi tỉ lệ.
+Có kiểm thử chuột, nhập số, checkbox disabled, null/0, phục hồi hạn mức
+sau chuyển trang, mask, availableGeometry và điều hướng menu bằng bàn phím.
+Windows native chưa kiểm thử. Kết thúc P3.2.
+
+P4 — Lệnh thiết bị, yêu cầu thêm giờ và tạm nghỉ (Demo)
+Đầu giai đoạn: 18/18 bài kiểm thử Parentio đạt. Tham chiếu ảnh desktop
+Yêu cầu thêm giờ, Khóa khẩn cấp và Chế độ tạm nghỉ trong docs/design/parent/.
+Dữ liệu P4 dùng chung theo tài khoản trong bộ nhớ. Hồ sơ chọn lấy từ FamilyState,
+thiết bị chọn theo từng trẻ. Requests hỗ trợ lọc, sắp xếp, xác nhận, lỗi và
+bảo vệ khỏi quyết định trùng. Overview, Devices, sidebar và trung tâm thông
+báo cùng đọc trạng thái. Audit mô phỏng ghi actor, timestamp, target, action,
+old_value, new_value. Không tạo IP. Số phút quota cấu hình giữ nguyên khi duyệt.
+LOCK/UNLOCK theo POST /api/v1/web/devices/{device_id}/command (origin/server
+31ecbe8). API Agent ACK khác API đọc trạng thái cho Parent; Parent thiếu API
+đọc ACK. Demo chỉ đổi trạng thái khóa sau ACK mô phỏng. Lệnh thiết bị offline
+chờ kết nối theo mô hình hàng đợi của Contract V1. ADD_TIME có trong contract,
+nhưng reports.unlock_requests chưa tạo thành vòng đời duyệt/từ chối theo ID.
+Chưa có contract Pause, thời hạn hết hiệu lực request hay luồng notification
+cho Parent. Pause 15/30/60/120 phút là minh họa theo thiết bị; countdown từ
+expires_at. Kết thúc sớm hoặc hết hạn phát một audit và thông báo. Pause và
+Emergency Lock độc lập. Contract chưa quy định Pause ưu tiên so với quota,
+lịch tuần và ngân sách nhóm. UI không thực thi các chính sách đó.
+Kiểm thử: python -m unittest discover -s parent_ui/tests đạt 22/22 ở
+QT_SCALE_FACTOR=1 và 2; Qt Cocoa macOS Aqua và Dark Aqua đã mở ba trang mới
+ở chiều rộng 1220 và 430, kiểm tra viewport không tràn ngang. Windows native,
+Server và thiết bị vật lý chưa kiểm thử.
+Tạo parent_ui/api/remote_demo.py, pages/remote.py, tests/test_p4.py.
+Sửa api/mock_client.py, pages/dashboard.py, pages/devices.py, pages/overview.py,
+services/overview.py, windows/main.py và tests/test_p1.py trong parent_ui/.
+Chạy python -m parent_ui.main --demo. Trong trang Điều khiển thiết bị, sau khi
+gửi lệnh, dùng nút Demo xác nhận hoặc báo lỗi từ Agent. Kết thúc P4.
+
+2026-12-14 — P3.3, quản lý danh mục ứng dụng động
+Trang Ứng dụng và website sử dụng draft theo child_id của PolicyState. Thêm/xóa
+nhóm, sửa hạn mức, nhập/sửa/bỏ quy tắc và chuyển nguyên quy tắc giữa hai nhóm.
+Hai nhóm mẫu chỉ thuộc hồ sơ Minh Anh của bộ dữ liệu Demo có sẵn. Hồ sơ mới
+có danh sách rỗng. ID cố định, null và 0 có ý nghĩa riêng. Diff đối chiếu theo
+group_id và thành viên. Giữ nguyên thứ tự nhóm và toàn bộ app_control.
+Ảnh giao diện Qt offscreen: parent_ui/tests/screenshots/p33-categories.png.
+Nguồn thay đổi: pages/categories.py, services/categories.py, pages/policy.py,
+pages/dashboard.py, api/mock_client.py, tests/test_categories.py trong parent_ui/.
+Kiểm thử QT_SCALE_FACTOR=1 và 2: python -m unittest discover -s parent_ui/tests,
+25/25 ở mỗi cấu hình, gồm hồi quy P1–P4. Chưa chạy Agent Windows thực tế.
+
+Checklist tích hợp
+[ ] Xác nhận build Agent tương đương origin/agent d3e75e7 về group_id và null.
+    Parser trong working tree parent-ui cũ hơn. Kiểm thử nhóm mới có một app
+    và ba trường hợp 0, hạn mức hữu hạn, null trước khi triển khai thực.
+[ ] Dùng GET/PUT /api/v1/web/children/{child_id}/policy của origin/server
+    31ecbe8; kiểm tra app_control đầy đủ, dns_control, version và UPDATE_POLICY
+    old/new. expected_version là bảo đảm Mock, Server chưa có conditional PUT.
+[ ] Kiểm tra heartbeat, tải policy và reload trên Agent. Qua IPC get_status,
+    xác minh group_usage có đúng ID, used_sec, limit_sec và remaining_sec.
+    Chạy executable, quan sát thời gian thực tế và đối chiếu Kidio qua IPC.
+[ ] Sau khi chuyển hoặc xóa nhóm, xác minh thành viên, group_usage và quy tắc
+    còn hiệu lực; thử tạo lại cùng ID trong ngày để đối chiếu bộ đếm cũ.
+    Kidio Preview dùng Mock không phải kết quả kiểm thử tích hợp.
+Giới hạn: nhập thủ công vì chưa có inventory API. Không suy ra tên từ hash
+hoặc ngược lại khi không có dữ liệu liên kết. Quy tắc có cùng tên dự phòng
+có thể chồng lấn dù hash khác nhau. Không ký policy hay tạo endpoint mới.
+
+2026-12-14 — Badge yêu cầu thêm giờ trên sidebar
+PendingBadge gắn vào mép phải của nút điều hướng và dùng số request PENDING
+từ Dashboard.refresh_badges(). Badge ẩn khi bằng 0, cao 24 logical px, hiển
+thị tối đa 99+. Chừa chỗ cố định để tên menu và icon giữ nguyên vị trí.
+Sửa components/widgets.py, pages/dashboard.py, styles/theme.qss, tests/test_p4.py.
+Qt offscreen: toàn bộ Parentio 26/26 đạt; bộ P4 ở scale 2 đạt 5/5, gồm kiểm tra
+các mốc 0, 9, 10, 99, 100, vị trí badge và cập nhật sau duyệt/từ chối.
+Chưa kiểm tra lần thay đổi này trên Windows native.
+
+2026-12-14 — P5: báo cáo tuần, nhật ký và bảo mật (Demo)
+Kiểm tra trước triển khai: 26/26 PASS, gồm P3.3, P4 và pending badge.
+Báo cáo và Tổng quan dùng cùng nguồn UsageSample theo tài khoản, trẻ, thiết bị
+và ngày UTC+7. Lịch sử mẫu được tạo một lần cho mỗi gia đình Demo. Ngày thiếu
+là None, khác 0; trung bình chỉ chia cho số ngày có dữ liệu. Biểu đồ 7 ngày
+và tooltip dùng chung. Thanh danh mục độc lập; ID đã xóa vẫn còn nếu có lịch sử.
+Không suy luận số ngày vượt hạn mức từ policy hiện hành.
+Nhật ký chỉ đọc, lọc tại client trên dữ liệu Demo đã tải và phân trang 10 dòng.
+P2/P3/P3.3/P4 và sự kiện đăng nhập Demo được tổng hợp theo tài khoản/child_id.
+Chi tiết có thay đổi theo đường dẫn, diễn giải group_budgets và JSON trước/sau
+đã lọc các trường bí mật. Audit Demo không có bảo đảm chống sửa đổi.
+Thông báo thiết bị/bảo mật và P4 dùng chung danh sách theo tài khoản, giữ cờ
+đã đọc. Badge Yêu cầu thêm giờ chỉ đếm pending. Mật khẩu Demo chỉ đổi cho tài
+khoản đã thiết lập, có kiểm tra mật khẩu hiện tại, độ dài, xác nhận và dọn form.
+Account hiển thị phiên hiện tại. Các lỗi khóa đăng nhập vẫn qua client P1.
+
+Đối chiếu P6:
+- origin/server 31ecbe8 server/main.py:908,1010 GET reports?days= và
+  reports/export?days= (CSV sự kiện có device_id). Reports là cửa sổ trượt,
+  ngày tổng hợp theo localtime của Server, today_duration_sec là 24 giờ qua.
+  Chốt timezone, tuần lịch, khoảng thiếu và ý nghĩa duration trước nối chart.
+- GET /api/v1/web/children/{child_id}/audit-logs?limit=&offset= có thật.
+  Khi tích hợp, lọc đúng phạm vi trang đã tải, parse old_value_json/new_value_json
+  và lọc bí mật trước khi hiển thị. Không gửi bộ lọc Demo làm query Server.
+- Auth login/logout/me có thật. Lockout theo IP/email; đọc Retry-After.
+  Chưa có API đổi mật khẩu, danh sách phiên, TOTP, cảnh báo đăng nhập, uninstall.
+- Agent origin/agent d3e75e7 có group_usage trong snapshot IPC cho Tray.
+  Chưa có API Parent trả lịch sử nhóm, membership ứng dụng tại thời điểm sử dụng
+  hoặc quota lịch sử. Thống nhất nguồn bản ghi và quyền sở hữu qua Server.
+- Kiểm thử HTTPS, CA tin cậy, cookie + CSRF, 401/403, role và ownership bằng
+  Server staging trước khi bật Real Client. Hiện các màn hình đều là Demo.
+
+Tạo parent_ui/services/reports.py, components/usage_chart.py, pages/insights.py,
+tests/test_p5.py và tests/screenshots/p5-{6,7,8,9,audit-detail}.png.
+Sửa api/base.py, api/mock_client.py, api/remote_demo.py, services/overview.py,
+pages/dashboard.py, pages/overview.py, tests/test_p1.py trong parent_ui/.
+Không bổ sung dependency. Chạy python -m parent_ui.main --demo.
+Test Qt offscreen macOS: QT_SCALE_FACTOR=1 và 2, python -m unittest discover
+-s parent_ui/tests: PASS 31/31 ở mỗi mức. Kiểm tra runtime Qt Cocoa Aqua và
+Dark Aqua (appearance của tiến trình), chiều rộng 430 và 1220, viewport không
+tràn ngang; mở detail dialog và chụp ảnh. Chưa chạy Windows native/Server thật.

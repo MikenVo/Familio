@@ -1,0 +1,237 @@
+from PySide6.QtCore import QTimer, Signal, Qt
+from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
+
+from parent_ui.components.widgets import Card, Dropdown, PendingBadge, Sidebar, button, label
+
+from parent_ui.pages.overview import Overview
+from parent_ui.pages.insights import Insights
+from parent_ui.pages.categories import CategoryPage
+from parent_ui.pages.devices import Devices
+from parent_ui.pages.remote import RemotePage
+from parent_ui.api.remote_demo import RequestStatus
+from parent_ui.pages.policy import PolicyPage
+from parent_ui.state.policy import PolicyState
+from parent_ui.services.overview import summary
+from parent_ui.models import DeviceStatus
+
+ENTRIES = [
+    ("Tổng quan", "home_idle"), ("Quản lý thiết bị", "activity"),
+    ("Thời gian sử dụng", "time"), ("Lịch sử dụng", "calendar"),
+    ("Ứng dụng và website", "game"), ("Yêu cầu thêm giờ", "bell"),
+    ("Báo cáo thống kê", "study"), ("Nhật ký kiểm toán", "history"),
+    ("Sự kiện bảo mật", "lock"), ("Cài đặt", "settings"),
+    ("Điều khiển thiết bị", "lock"), ("Thông báo", "bell"),
+]
+
+
+class Dashboard(QWidget):
+    logout = Signal()
+
+    def __init__(self, session, family):
+        super().__init__(objectName="workspace")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setMinimumWidth(1)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.sidebar = Sidebar(ENTRIES, session)
+        self.request_badge = PendingBadge(self.sidebar.buttons[5])
+        layout.addWidget(self.sidebar)
+        content = self.content = QVBoxLayout()
+        content.setContentsMargins(24, 24, 24, 24)
+        layout.addLayout(content, 1)
+        top = QHBoxLayout()
+        self.heading = label("KHÔNG GIAN PHỤ HUYNH   ·   DEMO")
+        self.heading.setWordWrap(False)
+        top.addWidget(self.heading)
+        top.addStretch()
+        self.role = label("Phụ huynh", "role")
+        top.addWidget(self.role)
+        self.exit_button = button("Đăng xuất")
+        self.exit_button.clicked.connect(self.logout.emit)
+        top.addWidget(self.exit_button)
+        content.addLayout(top)
+        self.menu = Dropdown([name for name, _ in ENTRIES])
+        content.addWidget(self.menu)
+        self.draft_notice = label("", "caption")
+        self.draft_notice.hide()
+        content.addWidget(self.draft_notice)
+        self.stack = QStackedWidget(objectName="workspace")
+        content.addWidget(self.stack, 1)
+        self.family = family
+        self.session = session
+        self.policies = PolicyState(family.client)
+        self.last_child = family.child_id
+        self.remote = family.client.remote_demo()
+        self.devices = Devices(family, self.remote)
+        self.remote_pages = {i: RemotePage(family,self.remote,ENTRIES[i][0]) for i in (5,10,11)}
+        for page in self.remote_pages.values():
+            page.changed.connect(self.update_remote)
+            page.expired.connect(self.devices.expired.emit)
+            family.selected.connect(page.render)
+            family.changed.connect(page.render)
+        self.devices.control.connect(self.open_device)
+        self.overview = None
+        self.build_overview()
+        self.stack.addWidget(self.devices)
+        family.changed.connect(self.build_overview)
+        family.changed.connect(self.refresh_badges)
+        family.selected.connect(self.sync_selection)
+        self.editors = [PolicyPage(family, self.policies, schedule, self.devices.expired.emit, self.policy_saved)
+                        for schedule in (False, True)]
+        for editor in self.editors:
+            self.stack.addWidget(editor)
+        family.changed.connect(self.warn_switch)
+        family.selected.connect(self.warn_switch)
+        self.categories = CategoryPage(family, self.policies, self.devices.expired.emit, self.policy_saved)
+        self.stack.addWidget(self.categories)
+        self.insights = {i:Insights(self,i) for i in (6,7,8,9)}
+        family.selected.connect(self.refresh_insights)
+        family.changed.connect(self.refresh_insights)
+        for i,(title, _) in enumerate(ENTRIES[5:],start=5):
+            if i in self.insights:
+                self.stack.addWidget(self.insights[i])
+                continue
+            if i in self.remote_pages:
+                self.stack.addWidget(self.remote_pages[i])
+                continue
+            page = QWidget(objectName="page")
+            body = QVBoxLayout(page)
+            body.addWidget(label(title, "title"))
+            body.addWidget(Card("Chưa triển khai", "Trang này sẽ được bổ sung sau P1."))
+            body.addStretch()
+            self.stack.addWidget(page)
+        self.sidebar.selected.connect(self.menu.choose)
+        self.menu.selected.connect(self.navigate)
+        self.refresh_badges()
+        self.clock = QTimer(self,interval=500)
+        self.clock.timeout.connect(self.tick)
+        self.clock.start()
+        self.navigate(0)
+
+    def build_overview(self):
+        index = self.stack.currentIndex()
+        if self.overview:
+            self.stack.removeWidget(self.overview)
+            self.overview.deleteLater()
+        rows = list(summary(self.family, self.policies, self.remote))
+        if rows:
+            page = Overview(self.session, rows)
+            page.control.connect(self.quick_control)
+            page.decision.connect(self.remote_pages[5].decide)
+            page.navigate.connect(self.menu.choose)
+            page.selector.selected.connect(self.family.choose)
+            page.selector.choose(next(i for i,p in enumerate(self.family.profiles) if p.child_id == self.family.child_id))
+        else:
+            page = QWidget()
+            QVBoxLayout(page).addWidget(label("Chưa có hồ sơ trẻ.", "section"))
+        self.overview = page
+        devices = [d for group in self.family.by_child.values() for d in group]
+        online = sum(d.connection == DeviceStatus.ONLINE for d in devices)
+        offline = sum(d.connection == DeviceStatus.OFFLINE for d in devices)
+        stats = label(f"{len(rows)} hồ sơ trẻ   ·   {len(devices)} thiết bị   ·   {online} trực tuyến   ·   {offline} ngoại tuyến")
+        page.layout().insertWidget(2 if rows else 0, stats)
+        recent = sorted(devices, key=lambda d: d.last_heartbeat_at or 0, reverse=True)[:3]
+        names = {p.child_id:p.name for p in self.family.profiles}
+        items = [f"{d.device_name} · {names[d.child_id]} · {d.heartbeat} · {self.remote.description(d.device_id)}" for d in recent]
+        page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị gần đây", "\n".join(items) or "Chưa có thiết bị"))
+        history = sorted(self.remote.requests.values(), key=lambda r:r.created_at,reverse=True)[:3]
+        page.layout().insertWidget(page.layout().count()-1, Card("Yêu cầu gần đây", "\n".join(
+            f"{names.get(r.child_id, r.child_id)} · +{r.minutes} phút · {r.status.value}" for r in history) or "Chưa có yêu cầu"))
+        active = [f"{d.device_name} · {names[d.child_id]} · {self.remote.description(d.device_id)}" for d in devices
+                  if self.remote.locked.get(d.device_id) or d.device_id in self.remote.pauses]
+        if active:
+            page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị đang khóa hoặc tạm nghỉ", "\n".join(active)))
+        quick = button("Thêm thiết bị", "outline")
+        quick.clicked.connect(self.devices.enroll)
+        page.layout().insertWidget(3 if rows else 1, quick)
+        self.stack.insertWidget(0, page)
+        self.stack.setCurrentIndex(max(0,index))
+        if rows:
+            page.reflow(self.width() < 1040)
+
+    def sync_selection(self, index):
+        if isinstance(self.overview, Overview):
+            self.overview.selector.choose(index)
+
+    def warn_switch(self, *_):
+        old = self.policies.drafts.get(self.last_child)
+        if self.family.child_id != self.last_child:
+            dirty = bool(old and old.values != old.saved.data)
+            self.draft_notice.setVisible(dirty)
+            self.draft_notice.setText("Bản nháp chưa lưu của hồ sơ trước đã được giữ lại.")
+            self.last_child = self.family.child_id
+
+    def policy_saved(self):
+        self.build_overview()
+        self.categories.render()
+        for editor in self.editors:
+            editor.render()
+
+    def quick_control(self, title):
+        self.menu.choose(10)
+        widget = self.remote_pages[10].quick_buttons.get(title)
+        if widget and widget.isEnabled():
+            widget.setFocus()
+            widget.click()
+
+    def open_device(self, key):
+        self.remote.selected[self.family.child_id] = key
+        self.menu.choose(10)
+
+    def tick(self):
+        if self.remote.tick():
+            self.update_remote()
+        self.remote_pages[10].countdown()
+
+    def refresh_badges(self):
+        pending = sum(r.status == RequestStatus.PENDING for r in self.remote.requests.values())
+        unread = sum(not n.read for n in self.remote.notifications)
+        self.request_badge.set_count(pending)
+        self.sidebar.buttons[11].setText(f"  {ENTRIES[11][0]}   ({unread})")
+
+    def update_remote(self):
+        self.refresh_badges()
+        self.build_overview()
+        self.devices.render()
+        for page in self.remote_pages.values():
+            page.render()
+
+    def refresh_insights(self, *_):
+        page = self.insights.get(self.stack.currentIndex())
+        if page:
+            page.render()
+
+    def shutdown(self):
+        for page in self.insights.values():
+            if page.dialog:
+                page.dialog.reject()
+        self.clock.stop()
+        self.categories.job.stop()
+        if self.categories.dialog:
+            self.categories.dialog.reject()
+        for page in self.remote_pages.values():
+            page.shutdown()
+
+    def navigate(self, index):
+        if index in self.insights:
+            self.insights[index].render()
+        if index in self.remote_pages:
+            self.remote_pages[index].render()
+        if index == 4:
+            self.categories.render()
+        if index in (2, 3):
+            self.editors[index-2].render()
+        self.stack.setCurrentIndex(index)
+        self.sidebar.buttons[index].setChecked(True)
+
+    def resizeEvent(self, event):
+        wide = event.size().width() >= 850
+        if isinstance(self.overview, Overview):
+            self.overview.reflow(event.size().width() < 1040)
+        self.heading.setText("KHÔNG GIAN PHỤ HUYNH   ·   DEMO" if wide else "Parentio   ·   DEMO")
+        self.role.setVisible(wide)
+        margin = 30 if wide else 16
+        self.content.setContentsMargins(margin, 20, margin, 20)
+        self.sidebar.setVisible(wide)
+        self.menu.setVisible(not wide)
+        super().resizeEvent(event)
