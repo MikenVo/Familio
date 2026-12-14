@@ -28,6 +28,8 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
+import socket
 import sys
 import threading
 import time
@@ -77,6 +79,7 @@ DEFAULT_PIPE_MODE: int = (
 # Danh sách hành động được phép từ Tray UI:
 # - 4 hành động cốt lõi chuẩn Hợp đồng 2 (Mục 3.1): get_status, request_extra_time, force_sync, ping
 # - 2 bí danh tùy chọn tương thích ngược (Bước 8): report_activity / tray_heartbeat
+# - Hành động ghép đôi thiết bị (ủy quyền Agent ghi DPAPI & nạp nóng phiên): enroll
 ALLOWED_ACTIONS: frozenset[str] = frozenset({
     "get_status",
     "request_extra_time",
@@ -84,6 +87,7 @@ ALLOWED_ACTIONS: frozenset[str] = frozenset({
     "ping",
     "report_activity",
     "tray_heartbeat",
+    "enroll",
 })
 
 # Tập các hành động đặc quyền bị nghiêm cấm từ phía Tray UI -> trả mã lỗi FORBIDDEN
@@ -115,7 +119,7 @@ FORBIDDEN_ACTIONS: frozenset[str] = frozenset({
     "audio_restore",
 })
 
-# Các loại sự kiện đẩy Agent -> Tray UI (Mục 4.2 Hợp đồng 2 + policy_updated & blocked_domain nội bộ)
+# Các loại sự kiện đẩy Agent -> Tray UI (Mục 4.2 Hợp đồng 2 + policy_updated, blocked_domain, device_revoked)
 VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
     "quota_warning",
     "lock_countdown",
@@ -124,6 +128,7 @@ VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
     "blocked_domain",
     "extra_time_result",
     "policy_updated",
+    "device_revoked",
 })
 
 # Các lệnh ủy quyền Agent -> Tray UI (Mục 4.3 Hợp đồng 2)
@@ -138,6 +143,8 @@ EXTRA_TIME_MAX_MINUTES: int = 120
 EXTRA_TIME_MAX_REASON_LEN: int = 200
 EXTRA_TIME_RATE_LIMIT_SEC: float = 60.0
 FORCE_SYNC_RATE_LIMIT_SEC: float = 10.0
+ENROLL_RATE_LIMIT_SEC: float = 3.0
+_ENROLL_CODE_ALNUM_RE = re.compile(r"^[A-Z0-9]{8}$")
 
 # Bảng mã lỗi chuẩn theo Mục 4.4 Hợp đồng 2
 ERR_INVALID_JSON: str = "INVALID_JSON"
@@ -356,19 +363,20 @@ _kernel32.CancelIoEx.restype = wintypes.BOOL
 @dataclass
 class _ClientSession:
     """
-    Thông tin một phiên kết nối Named Pipe Full-Duplex của Tray UI.
+    Thông tin một phiên kết nối IPC Full-Duplex của Tray UI (Windows Named Pipe hoặc localhost TCP).
     Tách biệt hoàn toàn 2 cặp `OVERLAPPED` + `hEvent` (manual-reset) cho chiều Đọc và chiều Ghi:
     - Luồng đọc (`_handle_client_session`) chỉ dùng `read_ov` / `read_event_handle` và KHÔNG giữ khóa.
     - Hàm ghi (`_write_session_bytes`) chỉ dùng `write_ov` / `write_event_handle` dưới `write_lock`.
     """
 
     session_id: str
-    pipe_handle: Any
-    close_event_handle: Any
-    read_ov: Any
-    read_event_handle: Any
-    write_ov: Any
-    write_event_handle: Any
+    pipe_handle: Any = None
+    close_event_handle: Any = None
+    read_ov: Any = None
+    read_event_handle: Any = None
+    write_ov: Any = None
+    write_event_handle: Any = None
+    tcp_sock: Any = None
     write_lock: threading.Lock = field(default_factory=threading.Lock)
     closed: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
@@ -404,9 +412,12 @@ class IpcPipeServer:
         dns_proxy: Any = None,
         sync_client: Any = None,
         coordinator: Any = None,
+        on_enroll: Callable[[str, str], dict[str, Any]] | None = None,
+        tcp_address: tuple[str, int] | None = None,
         max_message_bytes: int = MAX_MESSAGE_BYTES,
         extra_time_cooldown_sec: float = EXTRA_TIME_RATE_LIMIT_SEC,
         force_sync_cooldown_sec: float = FORCE_SYNC_RATE_LIMIT_SEC,
+        enroll_cooldown_sec: float = ENROLL_RATE_LIMIT_SEC,
         monotonic_fn: Callable[[], float] | None = None,
         wall_time_fn: Callable[[], datetime | float | int] | None = None,
         security_attributes: Any | None = None,
@@ -434,10 +445,24 @@ class IpcPipeServer:
         )
         self.dns_proxy: Any = dns_proxy
         self.sync_client: Any = sync_client
+        self.on_enroll: Callable[[str, str], dict[str, Any]] | None = on_enroll
+
+        # Chế độ lắng nghe TCP cục bộ tùy chọn (CHỈ chấp nhận loopback 127.0.0.1)
+        if tcp_address is not None:
+            tcp_host, tcp_port = str(tcp_address[0]).strip(), int(tcp_address[1])
+            if tcp_host not in ("127.0.0.1", "localhost"):
+                raise ValueError(
+                    f"IPC TCP chỉ được phép lắng nghe trên 127.0.0.1, từ chối: {tcp_host!r}"
+                )
+            self.tcp_address: tuple[str, int] | None = ("127.0.0.1", tcp_port)
+        else:
+            self.tcp_address = None
+        self.tcp_bound_port: int | None = None
 
         self.max_message_bytes: int = max(256, int(max_message_bytes))
         self.extra_time_cooldown_sec: float = max(0.0, float(extra_time_cooldown_sec))
         self.force_sync_cooldown_sec: float = max(0.0, float(force_sync_cooldown_sec))
+        self.enroll_cooldown_sec: float = max(0.0, float(enroll_cooldown_sec))
 
         self.monotonic_fn: Callable[[], float] = monotonic_fn or time.monotonic
         self.wall_time_fn: Callable[[], datetime | float | int] = (
@@ -453,10 +478,11 @@ class IpcPipeServer:
         self.pipe_open_mode: int = DEFAULT_PIPE_OPEN_MODE
         self.pipe_mode: int = DEFAULT_PIPE_MODE | PIPE_REJECT_REMOTE_CLIENTS
 
-        # Giới hạn tần suất (Rate Limiting) cho request_extra_time (60s) và force_sync (10s)
+        # Giới hạn tần suất (Rate Limiting) cho request_extra_time (60s), force_sync (10s), enroll (3s)
         self._rate_lock = threading.Lock()
         self._last_extra_time_mono: float | None = None
         self._last_force_sync_mono: float | None = None
+        self._last_enroll_mono: float | None = None
 
         # Quản lý vòng đời máy chủ, danh sách phiên client và các lệnh đang chờ phản hồi
         self._state_lock = threading.RLock()
@@ -464,6 +490,8 @@ class IpcPipeServer:
         self._stop_threading_event = threading.Event()
         self._stop_event_handle: Any = None
         self._accept_thread: threading.Thread | None = None
+        self._tcp_sock: socket.socket | None = None
+        self._tcp_accept_thread: threading.Thread | None = None
         self._sessions: dict[str, _ClientSession] = {}
         self._pending_commands: dict[str, _PendingCommand] = {}
 
@@ -691,6 +719,27 @@ class IpcPipeServer:
                 daemon=True,
             )
             self._accept_thread.start()
+
+            if self.tcp_address is not None:
+                tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                tcp_sock.bind(self.tcp_address)
+                tcp_sock.listen(16)
+                tcp_sock.settimeout(0.25)
+                self._tcp_sock = tcp_sock
+                self.tcp_bound_port = int(tcp_sock.getsockname()[1])
+                self._tcp_accept_thread = threading.Thread(
+                    target=self._tcp_accept_loop,
+                    args=(tcp_sock,),
+                    name=f"FamilioIpcTcpAccept-{self.tcp_bound_port}",
+                    daemon=True,
+                )
+                self._tcp_accept_thread.start()
+                logger.info(
+                    "Đã bật thêm kênh IPC TCP cục bộ 127.0.0.1:%d (loopback-only).",
+                    self.tcp_bound_port,
+                )
+
             logger.info(
                 "Đã khởi động IpcPipeServer tại %s (PIPE_REJECT_REMOTE_CLIENTS=True, max_msg=%dB).",
                 self.pipe_name,
@@ -699,19 +748,27 @@ class IpcPipeServer:
 
     def stop(self, timeout: float = 2.0) -> None:
         """
-        Dừng gọn máy chủ Named Pipe và đóng toàn bộ phiên kết nối đang hoạt động.
+        Dừng gọn máy chủ Named Pipe (và kênh TCP loopback nếu bật) và đóng toàn bộ phiên kết nối.
         Sử dụng `win32event.SetEvent` để đánh thức tức thì `ConnectNamedPipe` và `ReadFile`,
         đảm bảo thoát sạch trong < 1 giây mà không treo vô hạn.
         """
         with self._state_lock:
-            if not self._running and self._accept_thread is None:
+            if not self._running and self._accept_thread is None and self._tcp_accept_thread is None:
                 return
             self._running = False
             self._stop_threading_event.set()
             stop_handle = self._stop_event_handle
             accept_thread = self._accept_thread
+            tcp_sock = self._tcp_sock
+            tcp_accept_thread = self._tcp_accept_thread
             sessions_snapshot = list(self._sessions.values())
             pending_snapshot = list(self._pending_commands.values())
+
+        if tcp_sock is not None:
+            try:
+                tcp_sock.close()
+            except OSError:
+                pass
 
         # Đánh thức toàn bộ pending WaitForMultipleObjects (accept + mọi client đang đọc/ghi)
         if stop_handle is not None:
@@ -722,10 +779,20 @@ class IpcPipeServer:
 
         for sess in sessions_snapshot:
             sess.closed.set()
-            try:
-                win32event.SetEvent(sess.close_event_handle)
-            except pywintypes.error:
-                pass
+            if sess.close_event_handle is not None:
+                try:
+                    win32event.SetEvent(sess.close_event_handle)
+                except pywintypes.error:
+                    pass
+            if sess.tcp_sock is not None:
+                try:
+                    sess.tcp_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sess.tcp_sock.close()
+                except OSError:
+                    pass
 
         for pending in pending_snapshot:
             pending.event.set()
@@ -736,6 +803,10 @@ class IpcPipeServer:
             remaining = max(0.05, deadline - time.monotonic())
             accept_thread.join(timeout=remaining)
 
+        if tcp_accept_thread is not None and tcp_accept_thread is not threading.current_thread():
+            remaining = max(0.05, deadline - time.monotonic())
+            tcp_accept_thread.join(timeout=remaining)
+
         for sess in sessions_snapshot:
             t = sess.thread
             if t is not None and t is not threading.current_thread():
@@ -744,6 +815,9 @@ class IpcPipeServer:
 
         with self._state_lock:
             self._accept_thread = None
+            self._tcp_accept_thread = None
+            self._tcp_sock = None
+            self.tcp_bound_port = None
             self._sessions.clear()
             self._pending_commands.clear()
             if self._stop_event_handle is not None:
@@ -917,6 +991,129 @@ class IpcPipeServer:
 
         worker.start()
 
+    def _tcp_accept_loop(self, server_sock: socket.socket) -> None:
+        """Vòng lặp chấp nhận kết nối TCP loopback (127.0.0.1-only) cho môi trường không có quyền Admin."""
+        while not self._stop_threading_event.is_set():
+            try:
+                conn, peer = server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            peer_host = str(peer[0]) if peer else ""
+            if peer_host not in ("127.0.0.1", "::1"):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+
+            self._spawn_tcp_client_session(conn)
+
+    def _spawn_tcp_client_session(self, conn: socket.socket) -> None:
+        """Đăng ký một phiên Tray UI kết nối qua TCP loopback, dùng chung logic NDJSON với Named Pipe."""
+        session_id = f"tcp-{uuid.uuid4().hex[:8]}"
+        conn.settimeout(0.25)
+        session = _ClientSession(
+            session_id=session_id,
+            tcp_sock=conn,
+        )
+        worker = threading.Thread(
+            target=self._handle_tcp_client_session,
+            args=(session,),
+            name=f"FamilioIpcTcpClient-{session_id}",
+            daemon=True,
+        )
+        session.thread = worker
+
+        with self._state_lock:
+            if not self._running:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                return
+            self._sessions[session_id] = session
+            self._last_tray_seen_mono = float(self.monotonic_fn())
+
+        worker.start()
+
+    def _handle_tcp_client_session(self, session: _ClientSession) -> None:
+        """Vòng lặp đọc NDJSON cho phiên TCP loopback (tương đương `_handle_client_session`)."""
+        sock = session.tcp_sock
+        recv_buf = bytearray()
+        try:
+            while not self._stop_threading_event.is_set() and not session.closed.is_set():
+                try:
+                    chunk = sock.recv(READ_CHUNK_SIZE)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                if not chunk:
+                    break
+
+                recv_buf.extend(chunk)
+                should_close_session = False
+
+                while True:
+                    nl_pos = recv_buf.find(b"\n")
+                    if nl_pos == -1:
+                        break
+                    line_total_bytes = nl_pos + 1
+                    raw_line = bytes(recv_buf[:nl_pos])
+                    del recv_buf[:line_total_bytes]
+
+                    if line_total_bytes > self.max_message_bytes:
+                        err_resp = _build_error_response(
+                            None,
+                            ERR_INVALID_JSON,
+                            f"Bản tin vượt quá giới hạn tối đa {self.max_message_bytes} byte (64 KB).",
+                        )
+                        self._send_json(session, err_resp)
+                        should_close_session = True
+                        break
+
+                    if raw_line.endswith(b"\r"):
+                        raw_line = raw_line[:-1]
+                    if not raw_line.strip():
+                        continue
+
+                    response_obj = self._process_raw_line(raw_line)
+                    if response_obj is not None:
+                        if not self._send_json(session, response_obj):
+                            should_close_session = True
+                            break
+
+                if should_close_session:
+                    break
+
+                if len(recv_buf) > self.max_message_bytes:
+                    err_resp = _build_error_response(
+                        None,
+                        ERR_INVALID_JSON,
+                        f"Bản tin vượt quá giới hạn tối đa {self.max_message_bytes} byte (64 KB).",
+                    )
+                    self._send_json(session, err_resp)
+                    recv_buf.clear()
+                    break
+        finally:
+            session.closed.set()
+            with self._state_lock:
+                self._sessions.pop(session.session_id, None)
+                self._last_tray_seen_mono = float(self.monotonic_fn())
+            with session.write_lock:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
     def _write_session_bytes(
         self,
         session: _ClientSession,
@@ -925,15 +1122,21 @@ class IpcPipeServer:
         timeout_ms: int = DEFAULT_WRITE_TIMEOUT_MS,
     ) -> bool:
         """
-        Ghi nguyên tử một gói tin NDJSON sang phiên client theo chuẩn Full-Duplex Overlapped I/O:
-        - Chỉ giữ `session.write_lock` (không bao giờ xung đột với luồng đọc `ReadFile`).
-        - Sử dụng riêng `session.write_ov` + `session.write_event_handle` (manual-reset).
-        - Có timeout rõ ràng (`timeout_ms`, mặc định 2000ms) và hủy I/O an toàn nếu quá hạn/dừng server.
-        - TUYỆT ĐỐI KHÔNG gọi `FlushFileBuffers` (trên Windows Named Pipe, `FlushFileBuffers`
-          block đồng bộ chờ client đọc hết buffer nên gây deadlock khi server chủ động đẩy `event`).
+        Ghi nguyên tử một gói tin NDJSON sang phiên client (TCP loopback hoặc Named Pipe Overlapped I/O).
         """
         if session.closed.is_set() or self._stop_threading_event.is_set():
             return False
+
+        if session.tcp_sock is not None:
+            with session.write_lock:
+                if session.closed.is_set() or self._stop_threading_event.is_set():
+                    return False
+                try:
+                    session.tcp_sock.sendall(data)
+                    return True
+                except OSError:
+                    session.closed.set()
+                    return False
 
         stop_handle = self._stop_event_handle
         effective_timeout = max(100, int(timeout_ms))
@@ -1292,6 +1495,8 @@ class IpcPipeServer:
                 return self._handle_request_extra_time(req_id, payload)
             if action_clean == "force_sync":
                 return self._handle_force_sync(req_id)
+            if action_clean == "enroll":
+                return self._handle_enroll(req_id, payload)
             if action_clean in ("report_activity", "tray_heartbeat"):
                 return self._handle_report_activity(req_id, payload)
         except Exception as exc:
@@ -1848,6 +2053,119 @@ class IpcPipeServer:
             },
         )
 
+    def _handle_enroll(
+        self,
+        req_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Xử lý `enroll`: Tray UI gửi địa chỉ máy chủ và mã ghép đôi 8 ký tự cho Agent.
+        Chính tiến trình Agent (chạy quyền Admin/SYSTEM) gọi `AuthManager.enroll(...)`,
+        lưu DPAPI + `device_config`, và khởi động nóng vòng đồng bộ/WebSocket mà
+        TUYỆT ĐỐI không để Tray UI chạm tệp DPAPI hay nhận về token/policy_secret.
+        """
+        raw_url = payload.get("server_url")
+        raw_code = payload.get("enroll_code")
+        if not isinstance(raw_url, str) or not isinstance(raw_code, str):
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Thiếu hoặc sai kiểu dữ liệu cho 'server_url' / 'enroll_code'.",
+            )
+        clean_url = raw_url.strip().rstrip("/")
+        if not (clean_url.startswith("https://") or clean_url.startswith("http://")):
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Địa chỉ máy chủ phải bắt đầu bằng https:// (hoặc http:// khi test cục bộ).",
+            )
+        alnum = re.sub(r"[^A-Za-z0-9]", "", raw_code.strip()).upper()
+        if not _ENROLL_CODE_ALNUM_RE.match(alnum):
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Mã ghép đôi phải gồm đúng 8 ký tự chữ hoặc số (dạng XXXX-XXXX).",
+            )
+        clean_code = f"{alnum[:4]}-{alnum[4:]}"
+
+        now_mono = float(self.monotonic_fn())
+        with self._rate_lock:
+            if (
+                self._last_enroll_mono is not None
+                and (now_mono - self._last_enroll_mono)
+                < (self.enroll_cooldown_sec - 1e-9)
+            ):
+                wait_sec = max(
+                    1,
+                    int(round(self.enroll_cooldown_sec - (now_mono - self._last_enroll_mono))),
+                )
+                return _build_error_response(
+                    req_id,
+                    ERR_RATE_LIMITED,
+                    f"Vui lòng chờ {wait_sec} giây trước khi thử ghép đôi lại.",
+                )
+
+        if self.on_enroll is None:
+            return _build_error_response(
+                req_id,
+                ERR_INTERNAL_ERROR,
+                "Agent chưa cấu hình luồng ghép đôi thiết bị qua IPC.",
+            )
+
+        with self._rate_lock:
+            self._last_enroll_mono = now_mono
+
+        try:
+            res = self.on_enroll(clean_url, clean_code)
+        except Exception as exc:
+            exc_name = type(exc).__name__
+            err_msg = str(exc)
+            if exc_name == "RateLimitedError":
+                return _build_error_response(
+                    req_id,
+                    ERR_RATE_LIMITED,
+                    err_msg or "Quá nhiều lần thử ghép đôi. Vui lòng thử lại sau.",
+                )
+            if (
+                exc_name in ("CertificatePinningError", "ConnectError", "ConnectTimeout", "TimeoutException", "ReadTimeout", "RemoteProtocolError", "HTTPError")
+                or isinstance(exc, (OSError, ConnectionError, TimeoutError))
+            ):
+                logger.warning("Ghép đôi qua IPC thất bại do kết nối/TLS: %s", exc)
+                return _build_error_response(
+                    req_id,
+                    ERR_SERVER_UNREACHABLE,
+                    f"Không thể kết nối hoặc xác thực chứng chỉ máy chủ: {err_msg}",
+                )
+            if exc_name in ("AuthError", "DeviceRevokedError") or isinstance(exc, PermissionError):
+                logger.warning("Ghép đôi qua IPC bị từ chối: %s", exc)
+                return _build_error_response(
+                    req_id,
+                    ERR_FORBIDDEN,
+                    err_msg or "Mã ghép đôi không hợp lệ hoặc đã hết hạn.",
+                )
+            if isinstance(exc, ValueError):
+                return _build_error_response(req_id, ERR_INVALID_JSON, err_msg)
+            logger.warning("Lỗi nội bộ khi ghép đôi qua IPC: %s", exc)
+            return _build_error_response(
+                req_id,
+                ERR_INTERNAL_ERROR,
+                f"Ghép đôi thiết bị thất bại: {err_msg}",
+            )
+
+        # Tuyệt đối chỉ trả về định danh không nhạy cảm (không lộ token/policy_secret)
+        device_id = str(res.get("device_id", "")) if isinstance(res, dict) else ""
+        child_id = int(res.get("child_id", 0)) if isinstance(res, dict) and res.get("child_id") is not None else 0
+        return _build_ok_response(
+            req_id,
+            {
+                "enrolled": True,
+                "device_id": device_id,
+                "child_id": child_id,
+                "server_url": clean_url,
+                "message": "Đã ghép đôi thiết bị thành công và kích hoạt đồng bộ máy chủ.",
+            },
+        )
+
     # -------------------------------------------------------------------------
     # Đẩy sự kiện cảnh báo tức thời Agent -> Tray UI (`event`, Mục 4.2)
     # -------------------------------------------------------------------------
@@ -2057,6 +2375,26 @@ class IpcPipeServer:
             {
                 "policy_id": pid,
                 "policy_version": ver,
+                "message": msg,
+            },
+        )
+
+    def push_device_revoked(
+        self,
+        reason: str = "device_revoked",
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `device_revoked` thông báo Tray UI khi phụ huynh thu hồi thiết bị."""
+        clean_reason = str(reason or "device_revoked").strip()
+        msg = (
+            message
+            if message is not None
+            else "Thiết bị đã bị phụ huynh thu hồi khỏi tài khoản. Vui lòng ghép đôi lại bằng mã mới."
+        )
+        return self.broadcast_event(
+            "device_revoked",
+            {
+                "reason": clean_reason,
                 "message": msg,
             },
         )

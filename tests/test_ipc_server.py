@@ -715,3 +715,104 @@ def test_06_dns_proxy_blocked_domain_pushes_ipc_event_with_dedup(
     assert pushed[1][1]["reason"] == "blocked_domain"
     assert pushed[1][1]["category"] is None
     storage.close()
+
+
+def test_ipc_enroll_action_security_and_tcp_loopback(tmp_path: Path) -> None:
+    """
+    Xác minh lệnh IPC `enroll` (ủy quyền Agent ghi DPAPI + nạp nóng phiên, tuyệt đối không lộ token),
+    các mã lỗi valid/invalid/unreachable, sự kiện `device_revoked`, và chế độ TCP loopback-only.
+    """
+    import socket as _socket
+
+    from agent.network.auth_manager import AuthError
+
+    # 1. Từ chối địa chỉ TCP ngoài loopback
+    with pytest.raises(ValueError):
+        IpcPipeServer(
+            pipe_name=_make_unique_pipe_name(),
+            tcp_address=("0.0.0.0", 0),
+            auto_wire_enforcer_callbacks=False,
+        )
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_enroll(url: str, code: str) -> dict[str, Any]:
+        calls.append((url, code))
+        if code == "EXPD-0000":
+            raise AuthError("Mã ghép đôi đã hết hạn hoặc không hợp lệ.")
+        if code == "DOWN-0000":
+            raise ConnectionError("Server không phản hồi.")
+        # Giả lập callback trả kèm bí mật -> IPC Server phải lọc bỏ tuyệt đối!
+        return {
+            "device_id": "1-dev-ipc-enroll",
+            "child_id": 3,
+            "access_token": "SECRET_ACCESS_TOKEN_MUST_NOT_LEAK",
+            "refresh_token": "SECRET_REFRESH_TOKEN_MUST_NOT_LEAK",
+            "policy_secret": "SECRET_POLICY_KEY_MUST_NOT_LEAK",
+        }
+
+    clock = {"mono": 100.0}
+    srv = IpcPipeServer(
+        pipe_name=_make_unique_pipe_name(),
+        on_enroll=fake_enroll,
+        tcp_address=("127.0.0.1", 0),
+        enroll_cooldown_sec=0.0,
+        monotonic_fn=lambda: clock["mono"],
+        auto_wire_enforcer_callbacks=False,
+    )
+    srv.start()
+    try:
+        assert srv.tcp_bound_port is not None and srv.tcp_bound_port > 0
+        with _socket.create_connection(("127.0.0.1", srv.tcp_bound_port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+
+            def _rpc(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+                frame = {
+                    "kind": "request",
+                    "id": f"r-{uuid.uuid4().hex[:6]}",
+                    "action": action,
+                    "timestamp": "2026-12-15T00:00:00+07:00",
+                    "payload": payload,
+                }
+                sock.sendall((json.dumps(frame) + "\n").encode("utf-8"))
+                buf = b""
+                while b"\n" not in buf:
+                    buf += sock.recv(4096)
+                return json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+
+            # a) Mã sai / hết hạn -> FORBIDDEN
+            r_bad = _rpc("enroll", {"server_url": "https://127.0.0.1:8443", "enroll_code": "EXPD0000"})
+            assert r_bad["ok"] is False
+            assert r_bad["error"]["code"] == "FORBIDDEN"
+
+            # b) Mất kết nối Server -> SERVER_UNREACHABLE
+            r_down = _rpc("enroll", {"server_url": "https://127.0.0.1:8443", "enroll_code": "DOWN-0000"})
+            assert r_down["ok"] is False
+            assert r_down["error"]["code"] == "SERVER_UNREACHABLE"
+
+            # c) Mã hợp lệ -> thành công & KHÔNG rò rỉ token/policy_secret
+            r_ok = _rpc("enroll", {"server_url": "https://127.0.0.1:8443/", "enroll_code": "a7k9m2p4"})
+            assert r_ok["ok"] is True
+            pl = r_ok["payload"]
+            assert pl["enrolled"] is True
+            assert pl["device_id"] == "1-dev-ipc-enroll"
+            assert pl["child_id"] == 3
+            assert pl["server_url"] == "https://127.0.0.1:8443"
+            raw_json = json.dumps(r_ok)
+            assert "SECRET_ACCESS_TOKEN" not in raw_json
+            assert "SECRET_REFRESH_TOKEN" not in raw_json
+            assert "SECRET_POLICY_KEY" not in raw_json
+            assert calls[-1] == ("https://127.0.0.1:8443", "A7K9-M2P4")
+
+            # d) Đẩy sự kiện device_revoked tới client TCP đang kết nối
+            delivered = srv.push_device_revoked(reason="device_revoked")
+            assert delivered == 1
+            ev_buf = b""
+            while b"\n" not in ev_buf:
+                ev_buf += sock.recv(4096)
+            ev = json.loads(ev_buf.split(b"\n", 1)[0].decode("utf-8"))
+            assert ev["kind"] == "event"
+            assert ev["type"] == "device_revoked"
+            assert ev["payload"]["reason"] == "device_revoked"
+    finally:
+        srv.stop(timeout=2.0)

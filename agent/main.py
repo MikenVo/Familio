@@ -23,6 +23,7 @@ import asyncio
 from collections.abc import Callable, Iterable
 import inspect
 import logging
+import os
 from pathlib import Path
 import signal
 import sys
@@ -148,6 +149,8 @@ class FamilioAgentDaemon:
         interval_sec: float = DEFAULT_SYNC_INTERVAL_SEC,
         tick_interval_sec: float = DEFAULT_TICK_INTERVAL_SEC,
         pipe_name: str = DEFAULT_PIPE_NAME,
+        ipc_mode: str = "pipe",
+        ipc_port: int = 47890,
         db_path: Path | str = DB_PATH,
         dpapi_path: Path | str = DEFAULT_DPAPI_CREDENTIALS_PATH,
         dpapi_scope: str = DPAPI_SCOPE_CURRENT_USER,
@@ -190,6 +193,11 @@ class FamilioAgentDaemon:
         self.interval_sec: float = max(0.5, float(interval_sec))
         self.tick_interval_sec: float = max(0.1, float(tick_interval_sec))
         self.pipe_name: str = str(pipe_name).strip() or DEFAULT_PIPE_NAME
+        clean_ipc_mode = str(ipc_mode or "pipe").strip().lower()
+        if clean_ipc_mode not in ("pipe", "tcp"):
+            raise ValueError(f"ipc_mode phải là 'pipe' hoặc 'tcp', nhận được: {ipc_mode!r}.")
+        self.ipc_mode: str = clean_ipc_mode
+        self.ipc_port: int = int(ipc_port)
         self.db_path: Path = Path(db_path)
         self.dpapi_path: Path = Path(dpapi_path)
         self.dpapi_scope: str = normalize_dpapi_scope(dpapi_scope)
@@ -265,6 +273,7 @@ class FamilioAgentDaemon:
         self._stop_event = threading.Event()
         self._running: bool = False
         self._network_active: bool = False
+        self._revoked_notified: bool = False
         self._dns_applied: bool = False
         self._dns_restored: bool = False
         self._enforcer_ticks: int = 0
@@ -312,6 +321,7 @@ class FamilioAgentDaemon:
             self._sync_thread,
             self._enforcer_thread,
             getattr(self.ipc_server, "_accept_thread", None),
+            getattr(self.ipc_server, "_tcp_accept_thread", None),
             getattr(self.dns_proxy, "_server_thread", None),
             getattr(self.dns_manager, "_watchdog_thread", None),
         ]
@@ -570,7 +580,14 @@ class FamilioAgentDaemon:
                 # 3. Khởi tạo & bật IpcPipeServer nối vào LocalStorage và 3 Enforcer
                 if self._injected_ipc_server is not None:
                     self.ipc_server = self._injected_ipc_server
+                    if getattr(self.ipc_server, "on_enroll", None) is None:
+                        self.ipc_server.on_enroll = self.enroll_online
                 else:
+                    tcp_addr = (
+                        ("127.0.0.1", self.ipc_port)
+                        if self.ipc_mode == "tcp"
+                        else None
+                    )
                     self.ipc_server = IpcPipeServer(
                         pipe_name=self.pipe_name,
                         storage=self.storage,
@@ -579,13 +596,22 @@ class FamilioAgentDaemon:
                         dns_proxy=self.dns_proxy,
                         sync_client=self.sync_client,
                         coordinator=self.coordinator,
+                        on_enroll=self.enroll_online,
+                        tcp_address=tcp_addr,
                     )
 
                 self.ipc_server.start()
-                logger.info(
-                    "[INIT 3/5] Đã bật IpcPipeServer tại %s.",
-                    self.ipc_server.pipe_name,
-                )
+                if self.ipc_server.tcp_bound_port is not None:
+                    logger.info(
+                        "[INIT 3/5] Đã bật IpcPipeServer tại %s (+ TCP loopback 127.0.0.1:%d).",
+                        self.ipc_server.pipe_name,
+                        self.ipc_server.tcp_bound_port,
+                    )
+                else:
+                    logger.info(
+                        "[INIT 3/5] Đã bật IpcPipeServer tại %s.",
+                        self.ipc_server.pipe_name,
+                    )
 
                 # Đấu dây cơ chế Hybrid Idle + Ủy quyền Âm thanh IPC khi chạy trong Session 0
                 self._wire_session_zero_ipc_bridges()
@@ -612,7 +638,99 @@ class FamilioAgentDaemon:
                 self.stop()
                 raise
 
-    def _start_network_stack(self) -> None:
+    def enroll_online(self, server_url: str, enroll_code: str) -> dict[str, Any]:
+        """
+        Ghép đôi thiết bị trực tiếp trong tiến trình Agent (được gọi qua lệnh IPC `enroll`
+        từ Tray UI). Agent tự gọi `AuthManager.enroll(...)`, ghi tệp DPAPI đúng quyền của
+        Agent (`dpapi_path` / `dpapi_scope`), đồng bộ `device_config`, và khởi động nóng
+        tầng mạng REST + WebSocket mà KHÔNG để lộ token/policy_secret sang Tray UI.
+        """
+        target_url = str(server_url or "").strip().rstrip("/")
+        code_clean = str(enroll_code or "").strip()
+        if not target_url or not code_clean:
+            raise ValueError("Thiếu server_url hoặc enroll_code khi ghép đôi thiết bị.")
+
+        with self._lifecycle_lock:
+            if self._injected_auth_manager is not None:
+                candidate_auth = self._injected_auth_manager
+                owns_candidate = False
+            else:
+                candidate_auth = AuthManager(
+                    server_url=target_url,
+                    dpapi_path=self.dpapi_path,
+                    dpapi_scope=self.dpapi_scope,
+                    cert_path=self.cert_path,
+                    pin_path=self.pin_path,
+                )
+                owns_candidate = True
+
+            try:
+                enroll_res = candidate_auth.enroll(
+                    server_url=target_url,
+                    enroll_code=code_clean,
+                )
+            except Exception:
+                if owns_candidate:
+                    try:
+                        candidate_auth.close()
+                    except Exception:
+                        pass
+                raise
+
+            # Dừng tầng mạng cũ (nếu đang chạy) rồi nạp nóng phiên vừa ghép đôi
+            if self._network_active or self._sync_thread is not None or self._ws_thread is not None:
+                self._stop_network_stack(time.monotonic() + 2.0)
+
+            self.server_url = target_url
+            self.offline = False
+            self.enroll_code = None
+            self._revoked_notified = False
+            self.auth_manager = candidate_auth
+            self._owns_auth_manager = owns_candidate
+            self._sync_device_identity_to_storage()
+
+            logger.info(
+                "[IPC ENROLL] Ghép đôi thiết bị thành công (device_id=%s, child_id=%s; token đã ẩn bảo mật).",
+                enroll_res.get("device_id"),
+                enroll_res.get("child_id"),
+            )
+
+            if not self._stop_event.is_set():
+                self._start_network_stack(reuse_auth_manager=True)
+
+            return {
+                "enrolled": True,
+                "device_id": str(enroll_res.get("device_id") or ""),
+                "child_id": int(enroll_res.get("child_id") or 0),
+                "server_url": target_url,
+            }
+
+    def _notify_device_revoked(self, detail: str = "") -> None:
+        """Thông báo một lần tới Tray UI khi thiết bị bị thu hồi (4003 / 403 DEVICE_REVOKED)."""
+        with self._lifecycle_lock:
+            if self._revoked_notified:
+                return
+            self._revoked_notified = True
+            self._network_active = False
+
+        if self.ipc_server is not None and self.ipc_server.is_running:
+            try:
+                delivered = self.ipc_server.push_device_revoked(
+                    reason="device_revoked",
+                    message=(
+                        "Thiết bị đã bị phụ huynh thu hồi khỏi tài khoản. "
+                        "Vui lòng nhập mã ghép đôi mới để kích hoạt lại."
+                    ),
+                )
+                logger.info(
+                    "[IPC] Đã đẩy sự kiện device_revoked tới %d phiên Tray UI (%s).",
+                    delivered,
+                    detail or "revoked",
+                )
+            except Exception as exc:
+                logger.debug("Không thể đẩy sự kiện device_revoked qua IPC: %s", exc)
+
+    def _start_network_stack(self, *, reuse_auth_manager: bool = False) -> None:
         """
         Khởi động tầng mạng REST + WebSocket theo triết lý bền bỉ (Resilient):
         - Nếu `--offline`: ghi log rõ và giữ chế độ ngoại tuyến.
@@ -630,7 +748,9 @@ class FamilioAgentDaemon:
             return
 
         # 5.1. Khởi tạo AuthManager (đọc DPAPI cục bộ nếu đã có)
-        if self._injected_auth_manager is not None:
+        if reuse_auth_manager and self.auth_manager is not None:
+            pass
+        elif self._injected_auth_manager is not None:
             self.auth_manager = self._injected_auth_manager
             self._owns_auth_manager = False
         else:
@@ -953,8 +1073,7 @@ class FamilioAgentDaemon:
                     "vẫn duy trì hoạt động cục bộ.",
                     exc,
                 )
-                with self._lifecycle_lock:
-                    self._network_active = False
+                self._notify_device_revoked(str(exc))
                 break
             except CertificatePinningError as exc:
                 logger.error(
@@ -1030,8 +1149,7 @@ class FamilioAgentDaemon:
                     "[WS] Thiết bị bị thu hồi hoặc cần ghép đôi lại (%s) -> dừng luồng WebSocket.",
                     exc,
                 )
-                with self._lifecycle_lock:
-                    self._network_active = False
+                self._notify_device_revoked(str(exc))
                 break
             except CertificatePinningError as exc:
                 logger.error(
@@ -1361,6 +1479,29 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PIPE_NAME,
         help=f"Tên Windows Named Pipe IPC (mặc định: {DEFAULT_PIPE_NAME}).",
     )
+    default_ipc_mode = os.getenv("FAMILIO_IPC_MODE", "pipe").strip().lower()
+    if default_ipc_mode not in ("pipe", "tcp"):
+        default_ipc_mode = "pipe"
+    try:
+        default_ipc_port = int(os.getenv("FAMILIO_IPC_PORT", "47890"))
+    except ValueError:
+        default_ipc_port = 47890
+    parser.add_argument(
+        "--ipc-mode",
+        choices=("pipe", "tcp"),
+        default=default_ipc_mode,
+        help=(
+            "Chế độ kênh IPC với Tray UI: 'pipe' (Windows Named Pipe chính thức, mặc định) "
+            "hoặc 'tcp' (bật thêm loopback 127.0.0.1 cho chạy thử không cần quyền Admin)."
+        ),
+    )
+    parser.add_argument(
+        "--ipc-port",
+        metavar="PORT",
+        type=int,
+        default=default_ipc_port,
+        help=f"Cổng TCP loopback (127.0.0.1) khi dùng --ipc-mode tcp (mặc định: {default_ipc_port}).",
+    )
     parser.add_argument(
         "--db-path",
         metavar="PATH",
@@ -1460,6 +1601,8 @@ def main(argv: list[str] | None = None) -> int:
             interval_sec=float(args.interval),
             tick_interval_sec=float(args.tick_interval),
             pipe_name=str(args.pipe_name),
+            ipc_mode=str(args.ipc_mode),
+            ipc_port=int(args.ipc_port),
             db_path=Path(args.db_path),
             dpapi_path=Path(args.dpapi_path),
             dpapi_scope=str(args.dpapi_scope),

@@ -54,6 +54,7 @@ class LiveDashboardClient(QObject):
     restriction_changed = Signal(str)
     alert_event = Signal(str, object)
     sync_status_changed = Signal(str)
+    enroll_finished = Signal(bool, object)
 
     def __init__(self, ipc_client, parent=None, now=datetime.now):
         super().__init__(parent)
@@ -102,6 +103,8 @@ class LiveDashboardClient(QObject):
         self._pending_request_id: str | None = None
         self._last_result_id: str | None = None
         self._sync_busy = False
+        self._enroll_busy = False
+        self.revoked = False
 
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
@@ -154,6 +157,7 @@ class LiveDashboardClient(QObject):
         if not is_connected:
             self.state = "offline"
             self._sync_busy = False
+            self._enroll_busy = False
             self.state_changed.emit()
         else:
             self.last_sync = self._now()
@@ -200,6 +204,34 @@ class LiveDashboardClient(QObject):
                 self.last_sync = self._now()
                 self.state_changed.emit()
             self.sync_status_changed.emit(msg)
+            return
+
+        if action == "enroll":
+            self._enroll_busy = False
+            if ok:
+                self.revoked = False
+                dev_id = str(body.get("device_id") or "—")
+                when = self._now()
+                self.add_notice(
+                    Notice(
+                        "Ghép đôi thiết bị thành công",
+                        str(body.get("message") or f"Thiết bị đã kích hoạt ({dev_id})."),
+                        when,
+                        "check",
+                    )
+                )
+                self._add_change(
+                    Change("Thiết bị", "Ghép đôi thiết bị", "Phụ huynh", when, "—", "Chưa ghép đôi", dev_id)
+                )
+                self.enroll_finished.emit(True, dict(body))
+            else:
+                self.enroll_finished.emit(
+                    False,
+                    {
+                        "code": str(body.get("code") or "INTERNAL_ERROR"),
+                        "message": str(body.get("message") or "Ghép đôi thiết bị thất bại."),
+                    },
+                )
 
     def _apply_status(self, data: dict[str, Any]):
         self.now = self._now()
@@ -367,6 +399,20 @@ class LiveDashboardClient(QObject):
                 Change("Hạn mức", "Cập nhật chính sách", "Phụ huynh", when, "—", prev, self.policy_version)
             )
             self.state_changed.emit()
+            return
+
+        if kind == "device_revoked":
+            self.revoked = True
+            msg = str(
+                data.get("message")
+                or "Thiết bị đã bị phụ huynh thu hồi khỏi tài khoản. Vui lòng ghép đôi lại bằng mã mới."
+            )
+            self.add_notice(Notice("Thiết bị đã bị thu hồi", msg, when, "shield"))
+            self._add_change(
+                Change("Thiết bị", "Thu hồi thiết bị", "Phụ huynh", when, "—", "Đang kích hoạt", "Đã thu hồi")
+            )
+            self.alert_event.emit("device_revoked", dict(data))
+            self.state_changed.emit()
 
     def request_extra(self, reason: str, minutes: int = 15):
         if self.request_state == "pending":
@@ -392,6 +438,26 @@ class LiveDashboardClient(QObject):
         else:
             self.sync_status_changed.emit("Đang kết nối dịch vụ bảo vệ…")
         return sent
+
+    def enroll(self, server_url: str, enroll_code: str) -> bool:
+        """Gửi lệnh ghép đôi thiết bị qua IPC V2 để tiến trình Agent trực tiếp ghi DPAPI và nạp nóng phiên."""
+        if self._enroll_busy:
+            return False
+        sent = self.ipc.request(
+            "enroll",
+            {"server_url": str(server_url).strip().rstrip("/"), "enroll_code": str(enroll_code).strip()},
+        )
+        if sent:
+            self._enroll_busy = True
+            return True
+        self.enroll_finished.emit(
+            False,
+            {
+                "code": "DISCONNECTED",
+                "message": "Chưa kết nối tới dịch vụ bảo vệ Familio Agent. Vui lòng khởi chạy Agent rồi thử lại.",
+            },
+        )
+        return False
 
     def add_notice(self, notice: Notice):
         self.notices = (notice,) + self.notices

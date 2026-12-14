@@ -75,6 +75,22 @@ class MockAgent(ThreadingTCPServer):
                     return error(frame_id, "INVALID_JSON", "idle_sec phải là số không âm.")
                 self.last_reported_idle_sec = float(idle_sec)
                 return reply(frame_id, {"accepted": True, "idle_sec": float(idle_sec)})
+            if action == "enroll":
+                server_url = str(payload.get("server_url") or "").strip().rstrip("/")
+                enroll_code = str(payload.get("enroll_code") or "").strip().upper()
+                if not (server_url.startswith("https://") or server_url.startswith("http://")) or len(enroll_code.replace("-", "")) != 8:
+                    return error(frame_id, "INVALID_JSON", "Địa chỉ máy chủ hoặc mã ghép đôi không hợp lệ.")
+                if not self.server_up:
+                    return error(frame_id, "SERVER_UNREACHABLE", "Agent chưa kết nối được máy chủ.")
+                if enroll_code in {"BAD0-0000", "EXPD-0000"}:
+                    return error(frame_id, "FORBIDDEN", "Mã ghép đôi không hợp lệ hoặc đã hết hạn.")
+                return reply(frame_id, {
+                    "enrolled": True,
+                    "device_id": f"mock-{enroll_code.lower()}",
+                    "child_id": 3,
+                    "server_url": server_url,
+                    "message": "Đã ghép đôi thiết bị thành công.",
+                })
             if action == "request_extra_time":
                 minutes, reason = payload.get("requested_minutes"), payload.get("reason")
                 if type(minutes) is not int or not 5 <= minutes <= 120 or not isinstance(reason, str) or len(reason) > 200:

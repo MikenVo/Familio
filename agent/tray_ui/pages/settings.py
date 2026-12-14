@@ -19,6 +19,7 @@ class SettingsPage(QWidget):
         self.enroll_dialog = EnrollmentDialog(
             self,
             is_demo=not getattr(client, "is_live", False),
+            live_client=client if getattr(client, "is_live", False) else None,
         )
         self.enroll_dialog.enrolled.connect(self._on_enrolled)
 

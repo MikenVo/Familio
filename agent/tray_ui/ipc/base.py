@@ -5,7 +5,7 @@ import json
 from typing import Protocol
 
 MAX_FRAME = 64 * 1024
-ACTIONS = frozenset({"get_status", "request_extra_time", "force_sync", "ping", "report_activity"})
+ACTIONS = frozenset({"get_status", "request_extra_time", "force_sync", "ping", "report_activity", "enroll"})
 RECONNECT_SEC = 3.0
 POLL_SEC = 1.5
 ACTIVITY_POLL_SEC = 5.0

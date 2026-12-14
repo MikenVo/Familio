@@ -312,6 +312,82 @@ class LiveDashboardIpcTests(unittest.TestCase):
         self.mock.console("restore")
         self.wait_for(lambda: not self.audio.muted)
 
+    def test_enrollment_dialog_routes_through_ipc_valid_invalid_unreachable_and_revoked(self):
+        settings = self.window.pages["settings"]
+        dlg = settings.enroll_dialog
+        self.assertIs(dlg._live_client, self.live)
+
+        # 1. Server unreachable -> SERVER_UNREACHABLE error shown, dialog stays open
+        self.mock.server_up = False
+        dlg.server_input.setText("https://127.0.0.1:8443")
+        dlg.code_input.setText("A7K9M2P4")
+        dlg.submit()
+        self.wait_for(lambda: dlg.primary.isEnabled())
+        self.assertIn("chưa kết nối", dlg.status_label.text().lower())
+
+        # 2. Invalid/expired code -> FORBIDDEN error shown
+        self.mock.server_up = True
+        dlg.code_input.setText("BAD00000")
+        dlg.submit()
+        self.wait_for(lambda: dlg.primary.isEnabled())
+        self.assertIn("không hợp lệ", dlg.status_label.text().lower())
+
+        # 3. Valid code -> enrolled signal emitted with device_id
+        got = []
+        dlg.enrolled.connect(got.append)
+        dlg.code_input.setText("K8M2P9Q4")
+        dlg.submit()
+        self.wait_for(lambda: len(got) == 1)
+        self.assertEqual(got[0]["device_id"], "mock-k8m2-p9q4")
+        self.assertTrue(got[0]["enrolled"])
+
+        # 4. Device revoked event -> handled safely without crash
+        self.mock.event(
+            "device_revoked",
+            reason="device_revoked",
+            message="Thiết bị đã bị phụ huynh thu hồi.",
+        )
+        self.wait_for(lambda: self.live.revoked and self.window.alert.mode == "device_revoked")
+        self.assertIn("thu hồi", self.window.alert.body.text().lower())
+        self.window.alert.reject()
+
+
+class PipeClientSidSecurityTests(unittest.TestCase):
+    def test_pipe_client_verifies_trusted_owner_sid(self):
+        from unittest.mock import MagicMock, patch
+        from agent.tray_ui.ipc.pipe_client import PipeClient, TRUSTED_OWNERS
+
+        self.assertEqual(TRUSTED_OWNERS, {"S-1-5-18", "S-1-5-32-544"})
+
+        # 1. SYSTEM (S-1-5-18) and Administrators (S-1-5-32-544) are accepted
+        for trusted_sid in ("S-1-5-18", "S-1-5-32-544"):
+            fake_handle = MagicMock()
+            fake_sd = MagicMock()
+            with (
+                patch("agent.tray_ui.ipc.pipe_client.win32file.CreateFile", return_value=fake_handle),
+                patch("agent.tray_ui.ipc.pipe_client.win32security.GetSecurityInfo", return_value=fake_sd),
+                patch("agent.tray_ui.ipc.pipe_client.win32security.ConvertSidToStringSid", return_value=trusted_sid),
+            ):
+                client = PipeClient()
+                self.assertIs(client.handle, fake_handle)
+                client.close()
+                fake_handle.Close.assert_called_once()
+
+        # 2. Regular non-admin user SID is rejected with PermissionError and handle is closed
+        untrusted_handle = MagicMock()
+        fake_sd = MagicMock()
+        with (
+            patch("agent.tray_ui.ipc.pipe_client.win32file.CreateFile", return_value=untrusted_handle),
+            patch("agent.tray_ui.ipc.pipe_client.win32security.GetSecurityInfo", return_value=fake_sd),
+            patch(
+                "agent.tray_ui.ipc.pipe_client.win32security.ConvertSidToStringSid",
+                return_value="S-1-5-21-1234567890-1001",
+            ),
+        ):
+            with self.assertRaises(PermissionError):
+                PipeClient()
+            untrusted_handle.Close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,8 @@ MESSAGES = {
                       "Nhóm ứng dụng này đã hết hạn mức hôm nay và sẽ sớm được đóng lại."),
     "lock_countdown": ("MÁY SẮP KHÓA", "Hãy lưu lại bài làm ngay",
                        "Đã hết thời gian sử dụng. Máy tính sẽ tự động khóa sau ít giây nữa."),
+    "device_revoked": ("MẤT GHÉP ĐÔI", "Thiết bị đã bị thu hồi",
+                       "Phụ huynh đã thu hồi thiết bị khỏi tài khoản gia đình. Vào Cài đặt để ghép đôi lại bằng mã mới."),
 }
 
 
@@ -185,12 +187,14 @@ class ChildAlert(QDialog):
             reason_vi = LOCK_REASONS.get(reason_key, reason_key or "")
             base_msg = str(self._event_data.get("message") or body)
             body = f"{base_msg} ({reason_vi})" if reason_vi and reason_vi not in base_msg else base_msg
+        elif mode == "device_revoked":
+            body = str(self._event_data.get("message") or body)
 
         self.setWindowTitle(f"Familio · {title}")
         self.tag.setText(tag)
         self.tag.setFixedWidth(self.tag.fontMetrics().horizontalAdvance(tag) + 22)
         tone = (
-            "danger" if mode in ("error", "emergency", "app_blocked", "lock_countdown")
+            "danger" if mode in ("error", "emergency", "app_blocked", "lock_countdown", "device_revoked")
             else "warning" if mode in ("rejected", "outside", "blocked_domain", "group_warning")
             else "success" if mode == "approved"
             else "default"

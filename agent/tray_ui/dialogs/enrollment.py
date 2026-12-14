@@ -63,6 +63,7 @@ class EnrollmentDialog(QDialog):
         parent=None,
         *,
         is_demo: bool = False,
+        live_client=None,
         enroll_handler: Callable[[str, str], dict] | None = None,
         default_server: str | None = None,
     ):
@@ -74,8 +75,12 @@ class EnrollmentDialog(QDialog):
         self.setWindowTitle("Familio · Ghép đôi thiết bị")
 
         self.is_demo = is_demo
+        self._live_client = live_client
         self._enroll_handler = enroll_handler
         self._formatting = False
+        self._awaiting_ipc = False
+        if self._live_client is not None and hasattr(self._live_client, "enroll_finished"):
+            self._live_client.enroll_finished.connect(self._on_ipc_enroll_finished)
 
         panel = QFrame(self)
         panel.setObjectName("childAlert")
@@ -165,6 +170,21 @@ class EnrollmentDialog(QDialog):
         color = {"danger": "#b91c1c", "success": "#15803d"}.get(tone, "#64748b")
         self.status_label.setStyleSheet(f"color: {color};")
 
+    def _on_ipc_enroll_finished(self, ok: bool, body: object):
+        if not self._awaiting_ipc:
+            return
+        self._awaiting_ipc = False
+        self.primary.setEnabled(True)
+        info = body if isinstance(body, dict) else {}
+        if ok:
+            dev_id = info.get("device_id", "—")
+            self._set_feedback(f"Ghép đôi thành công! Mã thiết bị: {dev_id}", "success")
+            self.enrolled.emit(info)
+            self.accept()
+        else:
+            msg = str(info.get("message") or "Ghép đôi thiết bị thất bại.")
+            self._set_feedback(f"Ghép đôi thất bại: {msg}", "danger")
+
     def submit(self):
         err, clean_url, clean_code = validate_enroll_inputs(
             self.server_input.text(), self.code_input.text()
@@ -174,7 +194,15 @@ class EnrollmentDialog(QDialog):
             return
 
         self.primary.setEnabled(False)
-        self._set_feedback("Đang ghép đôi thiết bị với máy chủ…")
+        self._set_feedback("Đang gửi yêu cầu ghép đôi tới Familio Agent…")
+
+        # Chế độ live chuẩn: ủy quyền cho tiến trình Agent thực hiện AuthManager.enroll() qua IPC
+        # (tránh lệch quyền DPAPI khi Agent chạy dưới SYSTEM/Admin và tự nạp nóng WS/Sync ngay)
+        if self._enroll_handler is None and self._live_client is not None and hasattr(self._live_client, "enroll"):
+            self._awaiting_ipc = True
+            self._live_client.enroll(clean_url, clean_code)
+            return
+
         try:
             if self._enroll_handler is not None:
                 result = self._enroll_handler(clean_url, clean_code)
