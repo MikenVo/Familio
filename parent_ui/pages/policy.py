@@ -105,11 +105,12 @@ class PolicyPage(QWidget):
         self.save_button = action(row, "Lưu thay đổi", self.confirm_save, "primary")
         self.retry = action(layout, "Tải phiên bản mới", self.reload)
         self.retry.hide()
-        mode = Dropdown(["Demo · Lưu bình thường", "Lỗi khi lưu", "Mất kết nối", "Từ chối quyền", "Hết phiên", "Cập nhật từ nơi khác"])
-        errors = [None, "SAVE_FAILED", "NETWORK", "ACCESS_DENIED", "SESSION_EXPIRED"]
-        mode.choose(errors.index(self.state.client.policy_error))
-        mode.selected.connect(self.scenario)
-        layout.addWidget(mode)
+        if not getattr(self.state.client, "is_live", False):
+            mode = Dropdown(["Demo · Lưu bình thường", "Lỗi khi lưu", "Mất kết nối", "Từ chối quyền", "Hết phiên", "Cập nhật từ nơi khác"])
+            errors = [None, "SAVE_FAILED", "NETWORK", "ACCESS_DENIED", "SESSION_EXPIRED"]
+            mode.choose(errors.index(self.state.client.policy_error))
+            mode.selected.connect(self.scenario)
+            layout.addWidget(mode)
         layout.addStretch()
         self.changed()
 

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from copy import deepcopy
+from datetime import timedelta
 from parent_ui.services.reports import sanitized, seed_history, today, weekly
 from parent_ui.api.remote_demo import AuditEvent, Notification
 from parent_ui.models.policy import Policy, validate
@@ -23,6 +24,8 @@ class Scenario(Enum):
 
 
 class MockClient:
+    is_live = False
+
     def __init__(self, demo_family="multiple"):
         self.demo_family = demo_family
         self.scenario = Scenario.NORMAL
@@ -179,7 +182,7 @@ class MockClient:
         if expected_version != old.version:
             raise ApiError("VERSION_CONFLICT")
         validate(patch)
-        if set(patch) - {"daily_quota_min", "weekly_schedule", "app_control"}:
+        if set(patch) - {"daily_quota_min", "weekly_schedule", "app_control", "dns_control"}:
             raise ApiError("INVALID_PATCH")
         new = old.to_json()
         new.update(deepcopy(patch))
@@ -256,3 +259,20 @@ class MockClient:
             raise ApiError("INVALID_NEW_PASSWORD")
         self.setup(name,self.active_email,password)
         self.security_event(self.active_email,"Đã đổi mật khẩu Demo")
+
+    def export_report_csv(self, child_id, days=7):
+        report = self.usage(child_id, previous=False)
+        lines = ["day,minutes"]
+        for i, mins in enumerate(report.days):
+            day_str = (report.start + timedelta(days=i)).isoformat() if hasattr(report.start, "isoformat") else str(i)
+            lines.append(f"{day_str},{mins if mins is not None else 0}")
+        return "\ufeff" + "\n".join(lines) + "\n"
+
+    def wipe_child_data(self, child_id):
+        self.devices(child_id)
+        samples = self.histories.get(self.active_email, [])
+        before = len(samples)
+        self.histories[self.active_email] = [s for s in samples if s.child_id != child_id]
+        deleted = before - len(self.histories[self.active_email])
+        self.record_activity(child_id, "WIPE_CHILD_DATA", str(child_id), {"deleted_events": deleted}, {"wiped": True})
+        return {"ok": True, "child_id": child_id, "deleted_events": deleted, "wipe_commands": []}

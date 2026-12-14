@@ -160,15 +160,16 @@ class RemotePage(QWidget):
                 action(buttons, "Từ chối", lambda _,r=req:self.decide(r,False))
                 action(buttons, "Đồng ý", lambda _,r=req:self.decide(r,True), "primary")
             layout.addWidget(card)
-        devices = self.family.by_child[self.family.child_id]
-        if devices:
-            self.device_picker(layout, devices)
-            target = self.demo.selected[self.family.child_id]
-            action(layout,"Demo · Trẻ gửi yêu cầu",lambda:self.run(lambda:self.demo.new_request(target)))
-        pending = next((r for r in entries if r.status == RequestStatus.PENDING), None)
-        if pending:
-            action(layout,"Demo · Đã xử lý từ phiên khác",lambda:self.run(lambda:self.demo.decide(pending.id,False,True)))
-        self.errors(layout)
+        if not getattr(self.family.client, "is_live", False):
+            devices = self.family.by_child[self.family.child_id]
+            if devices:
+                self.device_picker(layout, devices)
+                target = self.demo.selected[self.family.child_id]
+                action(layout,"Demo · Trẻ gửi yêu cầu",lambda:self.run(lambda:self.demo.new_request(target)))
+            pending = next((r for r in entries if r.status == RequestStatus.PENDING), None)
+            if pending:
+                action(layout,"Demo · Đã xử lý từ phiên khác",lambda:self.run(lambda:self.demo.decide(pending.id,False,True)))
+            self.errors(layout)
 
     def errors(self, layout):
         modes = [None,"NETWORK","ACCESS_DENIED","SESSION_EXPIRED"]
@@ -220,9 +221,33 @@ class RemotePage(QWidget):
             self.quick_buttons["Khóa ngay"] = send
         if device.connection == DeviceStatus.OFFLINE:
             layout.addWidget(label("Thiết bị ngoại tuyến. Lệnh Demo sẽ chờ thiết bị kết nối lại."))
-        if waiting:
+        if waiting and not getattr(self.family.client, "is_live", False):
             for ok,text in ((True,"Demo · Agent xác nhận"),(False,"Demo · Agent báo lỗi")):
                 action(layout,text,lambda _,success=ok:self.run(lambda:self.demo.ack(key,success)))
+        if hasattr(self.demo, "send_extra_command") and device.connection != DeviceStatus.REVOKED:
+            extra_row = QHBoxLayout()
+            layout.addLayout(extra_row)
+            action(
+                extra_row,
+                "Đồng bộ chính sách ngay",
+                lambda: self.run(lambda: self.demo.send_extra_command(key, "SYNC_POLICY", {})),
+            )
+            action(
+                extra_row,
+                "Xóa dữ liệu cục bộ",
+                lambda: self.confirm(
+                    "Xóa dữ liệu cục bộ",
+                    identity + " · Gửi lệnh WIPE_LOCAL_DATA xóa sự kiện & cache cục bộ?",
+                    lambda: self.demo.send_extra_command(key, "WIPE_LOCAL_DATA", {"wipe_before_ts": int(time())}),
+                    True,
+                ),
+                "danger",
+            )
+            action(
+                extra_row,
+                "Cập nhật trạng thái lệnh",
+                lambda: self.run(lambda: self.demo.refresh_device_commands(key)),
+            )
         pause_card = QFrame(objectName="card")
         outer.addWidget(pause_card)
         layout = QVBoxLayout(pause_card)
@@ -248,13 +273,14 @@ class RemotePage(QWidget):
             start_button = action(layout,"Bắt đầu tạm nghỉ",start,"primary")
             self.quick_buttons["Chế độ tạm nghỉ"] = picker
             start_button.setEnabled(device.connection == DeviceStatus.ONLINE)
-        if device.connection != DeviceStatus.REVOKED:
-            def toggle_online():
-                self.family.client.simulate_connection(device.child_id,key,device.connection == DeviceStatus.OFFLINE)
-                self.family.refresh()
-            action(outer,"Demo · Kết nối lại" if device.connection == DeviceStatus.OFFLINE else "Demo · Ngắt kết nối",
-                   lambda:self.run(toggle_online))
-        self.errors(outer)
+        if not getattr(self.family.client, "is_live", False):
+            if device.connection != DeviceStatus.REVOKED:
+                def toggle_online():
+                    self.family.client.simulate_connection(device.child_id,key,device.connection == DeviceStatus.OFFLINE)
+                    self.family.refresh()
+                action(outer,"Demo · Kết nối lại" if device.connection == DeviceStatus.OFFLINE else "Demo · Ngắt kết nối",
+                       lambda:self.run(toggle_online))
+            self.errors(outer)
 
     def countdown(self):
         if self.clock_label:

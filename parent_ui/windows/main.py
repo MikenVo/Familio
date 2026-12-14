@@ -9,19 +9,27 @@ from parent_ui.services.auth import AuthService
 from parent_ui.state.family import FamilyState
 
 
-class DemoWindow(QMainWindow):
-    def __init__(self, demo_family="multiple"):
+class ParentWindow(QMainWindow):
+    """Official Parentio desktop window supporting both live OGK-Server (HttpClient) and Demo (MockClient)."""
+
+    def __init__(self, demo_family="multiple", *, client=None):
         super().__init__()
-        self.setWindowTitle("Parentio  ·  Demo")
+        self.client = client if client is not None else MockClient(demo_family)
+        self.is_live = bool(getattr(self.client, "is_live", False))
+        self.setWindowTitle("Parentio" if self.is_live else "Parentio  ·  Demo")
         self.resize(1200, 820)
-        self.client = MockClient(demo_family)
         self.auth = AuthService(self.client)
         self.pages = QStackedWidget()
         self.setCentralWidget(self.pages)
-        self.login = AuthPage([s.value for s in Scenario])
+        self.login = AuthPage(
+            [] if self.is_live else [s.value for s in Scenario],
+            live=self.is_live,
+            server_url=getattr(self.client, "base_url", ""),
+        )
         self.add_page(self.login)
-        self.login.demo.selected.connect(self.scenario)
-        self.login.submitted.connect(lambda: QTimer.singleShot(350, self.submit))
+        if not self.is_live:
+            self.login.demo.selected.connect(self.scenario)
+        self.login.submitted.connect(lambda: QTimer.singleShot(50 if self.is_live else 350, self.submit))
         self.clock = QTimer(self, interval=500)
         self.clock.timeout.connect(self.check_session)
         self.dashboard = None
@@ -33,6 +41,8 @@ class DemoWindow(QMainWindow):
         self.pages.setCurrentWidget(scroll)
 
     def scenario(self, index):
+        if self.is_live:
+            return
         self.client.scenario = list(Scenario)[index]
         self.login.until = 0
         self.login.tick()
@@ -83,8 +93,13 @@ class DemoWindow(QMainWindow):
         self.dashboard = None
         self.login.set_setup(False)
 
-
     def closeEvent(self, event):
         if self.dashboard is not None:
             self.logout()
+        if hasattr(self.client, "close"):
+            self.client.close()
         super().closeEvent(event)
+
+
+# Backwards-compatible alias for all P1-P5 test suites
+DemoWindow = ParentWindow

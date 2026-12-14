@@ -40,7 +40,8 @@ class Dashboard(QWidget):
         content.setContentsMargins(24, 24, 24, 24)
         layout.addLayout(content, 1)
         top = QHBoxLayout()
-        self.heading = label("KHÔNG GIAN PHỤ HUYNH   ·   DEMO")
+        self._is_live = bool(getattr(family.client, "is_live", False))
+        self.heading = label("KHÔNG GIAN PHỤ HUYNH" if self._is_live else "KHÔNG GIAN PHỤ HUYNH   ·   DEMO")
         self.heading.setWordWrap(False)
         top.addWidget(self.heading)
         top.addStretch()
@@ -228,7 +229,10 @@ class Dashboard(QWidget):
         wide = event.size().width() >= 850
         if isinstance(self.overview, Overview):
             self.overview.reflow(event.size().width() < 1040)
-        self.heading.setText("KHÔNG GIAN PHỤ HUYNH   ·   DEMO" if wide else "Parentio   ·   DEMO")
+        if self._is_live:
+            self.heading.setText("KHÔNG GIAN PHỤ HUYNH" if wide else "Parentio")
+        else:
+            self.heading.setText("KHÔNG GIAN PHỤ HUYNH   ·   DEMO" if wide else "Parentio   ·   DEMO")
         self.role.setVisible(wide)
         margin = 30 if wide else 16
         self.content.setContentsMargins(margin, 20, margin, 20)

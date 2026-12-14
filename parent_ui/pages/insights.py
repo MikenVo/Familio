@@ -89,9 +89,10 @@ class Insights(QWidget):
                 return
             layout.addWidget(label(ERRORS.get(error.code,error.code),"error"))
         action(layout,"Làm mới",self.render)
-        modes = [None,"NETWORK","ACCESS_DENIED","SESSION_EXPIRED"]
-        self.pick(layout,["Demo · Bình thường","Demo · Lỗi mạng","Demo · Từ chối quyền","Demo · Hết phiên"],
-                  modes.index(self.error_mode),lambda i:self.set_filter("error_mode",modes[i]))
+        if not getattr(self.client, "is_live", False):
+            modes = [None,"NETWORK","ACCESS_DENIED","SESSION_EXPIRED"]
+            self.pick(layout,["Demo · Bình thường","Demo · Lỗi mạng","Demo · Từ chối quyền","Demo · Hết phiên"],
+                      modes.index(self.error_mode),lambda i:self.set_filter("error_mode",modes[i]))
         layout.addStretch()
 
     def statistics(self, layout):
@@ -151,6 +152,41 @@ class Insights(QWidget):
             body.addWidget(label(f"{app} · {names.get(key,key)} · {group or 'Chưa xác định nhóm'} · {duration(minutes)}"))
         if not report.apps:
             body.addWidget(label("Chưa có dữ liệu ứng dụng."))
+        tools = QHBoxLayout()
+        layout.addLayout(tools)
+        action(tools, "Xuất báo cáo CSV", lambda: self.export_csv(cid))
+        action(tools, "Xóa toàn bộ dữ liệu trẻ (F3)", lambda: self.wipe_data(cid), "danger")
+
+    def export_csv(self, cid):
+        try:
+            csv_text = self.client.export_report_csv(cid, days=14 if self.previous else 7)
+        except ApiError as error:
+            if error.code == "SESSION_EXPIRED":
+                self.dash.devices.expired.emit()
+            return
+        form = self.form("Báo cáo CSV (UTF-8)")
+        view = QPlainTextEdit(readOnly=True)
+        view.setPlainText(csv_text)
+        form.body.addWidget(view)
+        action(form.body, "Đóng", form.accept)
+        form.open()
+
+    def wipe_data(self, cid):
+        from parent_ui.components.dialog import ConfirmDialog
+        if not ConfirmDialog.ask(
+            self,
+            "Xóa toàn bộ dữ liệu trẻ (F3)",
+            "Xóa toàn bộ sự kiện hoạt động của trẻ trên máy chủ và gửi lệnh WIPE_LOCAL_DATA xuống thiết bị?",
+            "Xóa dữ liệu",
+        ):
+            return
+        try:
+            self.client.wipe_child_data(cid)
+        except ApiError as error:
+            if error.code == "SESSION_EXPIRED":
+                self.dash.devices.expired.emit()
+            return
+        self.render()
 
     def audit(self, layout):
         cid = None if self.account_scope or not self.family.profiles else self.family.child_id
@@ -217,14 +253,15 @@ class Insights(QWidget):
             body = panel(layout,note.text)
             body.addWidget(label(stamp(note.timestamp)+" UTC+7 · "+("Đã đọc" if note.read else "Chưa đọc")))
         action(layout,"Mở trung tâm thông báo",lambda:self.dash.menu.choose(11))
-        options = ["Đăng nhập từ thiết bị mới","Đăng nhập bất thường","Vượt giới hạn thiết bị phụ huynh","Agent bị gỡ cài đặt"]
-        picker = Dropdown(options,text_width=240)
-        layout.addWidget(picker)
-        def simulate():
-            self.client.security_event(self.client.active_email,options[picker.current_index]+" · Demo")
-            self.dash.update_remote()
-            self.render()
-        action(layout,"Demo · Tạo cảnh báo",simulate)
+        if not getattr(self.client, "is_live", False):
+            options = ["Đăng nhập từ thiết bị mới","Đăng nhập bất thường","Vượt giới hạn thiết bị phụ huynh","Agent bị gỡ cài đặt"]
+            picker = Dropdown(options,text_width=240)
+            layout.addWidget(picker)
+            def simulate():
+                self.client.security_event(self.client.active_email,options[picker.current_index]+" · Demo")
+                self.dash.update_remote()
+                self.render()
+            action(layout,"Demo · Tạo cảnh báo",simulate)
 
     def account(self, layout):
         session = self.dash.session
@@ -233,14 +270,16 @@ class Insights(QWidget):
         action(body,"Đăng xuất",self.dash.logout.emit)
         body = panel(layout,"Bảo vệ đăng nhập")
         body.addWidget(label("Khóa 15 phút sau 5 lần sai. Khi bị khóa, màn hình đăng nhập hiển thị thời gian chờ do client trả về."))
-        if session.email in self.client.accounts:
+        if getattr(self.client, "is_live", False):
+            action(body,"Đổi mật khẩu",self.password)
+        elif session.email in self.client.accounts:
             action(body,"Đổi mật khẩu Demo",self.password)
         else:
             body.addWidget(label("Đổi mật khẩu Demo dành cho tài khoản đã tạo qua Thiết lập."))
         body.addWidget(label("Danh sách các phiên khác và xác thực hai bước chưa có API."))
 
     def password(self):
-        form = self.form("Đổi mật khẩu Demo")
+        form = self.form("Đổi mật khẩu" if getattr(self.client, "is_live", False) else "Đổi mật khẩu Demo")
         fields = []
         for caption in ("Mật khẩu hiện tại","Mật khẩu mới · ít nhất 10 ký tự","Xác nhận mật khẩu mới"):
             form.body.addWidget(label(caption))

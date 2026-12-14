@@ -24,8 +24,10 @@ MESSAGES = {
 class AuthPage(QWidget):
     submitted = Signal()
 
-    def __init__(self, scenarios):
+    def __init__(self, scenarios, *, live=False, server_url=""):
         super().__init__(objectName="white")
+        self.live = live
+        self.server_url = server_url
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
@@ -90,9 +92,17 @@ class AuthPage(QWidget):
         self.submit.clicked.connect(self.request)
         self.switch = button("")
         self.switch.clicked.connect(lambda: self.set_setup(not self.setup))
-        self.demo = Dropdown(scenarios)
-        for widget in (self.countdown, self.submit, self.switch, label("DEMO  ·  Chọn kịch bản, chỉ nhập dữ liệu giả", "caption"), self.demo):
+        self.demo = Dropdown(scenarios or ["Mặc định"])
+        self.demo_label = label("DEMO  ·  Chọn kịch bản, chỉ nhập dữ liệu giả", "caption")
+        self.server_badge = label(f"MÁY CHỦ  ·  {server_url}" if server_url else "", "caption")
+        for widget in (self.countdown, self.submit, self.switch, self.demo_label, self.demo, self.server_badge):
             form.addWidget(widget)
+        if self.live:
+            self.switch.hide()
+            self.demo_label.hide()
+            self.demo.hide()
+        else:
+            self.server_badge.hide()
         form.addStretch()
         self.set_setup(False)
 
@@ -112,7 +122,13 @@ class AuthPage(QWidget):
             for widget in self.fields[key]:
                 widget.setVisible(setup)
         self.rule.setVisible(setup)
-        self.demo.setVisible(not setup)
+        if not self.live:
+            self.demo.setVisible(not setup)
+            self.demo_label.setVisible(not setup)
+        else:
+            self.demo.hide()
+            self.demo_label.hide()
+            self.switch.hide()
         self.clear_secrets()
         self.notice.hide()
         self.busy(False)

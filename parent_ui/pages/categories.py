@@ -9,7 +9,7 @@ from parent_ui.services.categories import HASH, add_group, budget, category_diff
 class CategoryPage(PolicyPage):
     def __init__(self, family, state, expired, on_saved):
         super().__init__(family, state, False, expired, on_saved)
-        self.keys = ("app_control",)
+        self.keys = ("app_control", "dns_control")
         self.body.itemAt(0).widget().setText("Ứng dụng và website")
         self.dialog = None
 
@@ -18,8 +18,18 @@ class CategoryPage(PolicyPage):
         return self.draft.values["app_control"].get("group_budgets", [])
 
     def diff(self):
-        old = self.draft.saved.data["app_control"].get("group_budgets", [])
-        return "\n".join(category_diff(old, self.groups))
+        lines = []
+        old_groups = self.draft.saved.data["app_control"].get("group_budgets", [])
+        lines.extend(category_diff(old_groups, self.groups))
+        if self.draft.values["app_control"].get("mode") != self.draft.saved.data["app_control"].get("mode"):
+            lines.append(f"Chế độ ứng dụng: {self.draft.values['app_control'].get('mode')}")
+        if self.draft.values["app_control"].get("blocked_apps") != self.draft.saved.data["app_control"].get("blocked_apps"):
+            lines.append("Cập nhật danh sách chặn ứng dụng")
+        if self.draft.values["app_control"].get("allowed_apps") != self.draft.saved.data["app_control"].get("allowed_apps"):
+            lines.append("Cập nhật danh sách ứng dụng cho phép")
+        if self.draft.values.get("dns_control") != self.draft.saved.data.get("dns_control"):
+            lines.append("Cập nhật quy tắc lọc website & SafeSearch")
+        return "\n".join(lines)
 
     def build_limits(self, layout):
         action(layout, "Thêm danh mục", lambda: self.group_form(), "primary")
@@ -47,6 +57,27 @@ class CategoryPage(PolicyPage):
                 action(buttons, "Sửa", lambda _, g=group, n=i: self.app_form(g,n))
                 action(buttons, "Chuyển", lambda _, g=group, n=i: self.move_form(g,n)).setEnabled(len(self.groups)>1)
                 action(buttons, "Bỏ", lambda _, g=group, n=i: self.remove_app(g,n))
+
+        # --- Kiểm soát chế độ ứng dụng (BLOCKLIST / ALLOWLIST) & lọc website (dns_control) ---
+        app_ctrl = self.draft.values["app_control"]
+        mode_card = panel(layout, "Chế độ kiểm soát ứng dụng & danh sách chặn/cho phép")
+        cur_mode = app_ctrl.get("mode", "BLOCKLIST")
+        blocked_count = len(app_ctrl.get("blocked_apps", []))
+        allowed_count = len(app_ctrl.get("allowed_apps", []))
+        mode_card.addWidget(label(f"Chế độ hiện tại: {cur_mode} · Chặn: {blocked_count} · Cho phép: {allowed_count}"))
+        action(mode_card, "Cấu hình chặn/cho phép ứng dụng", self.app_policy_form)
+
+        dns_ctrl = self.draft.values.get("dns_control", {})
+        web_card = panel(layout, "Lọc website & SafeSearch (DNS)")
+        ss_text = "Đang bật" if dns_ctrl.get("enforce_safesearch", True) else "Đang tắt"
+        cats = ", ".join(dns_ctrl.get("blocked_categories", [])) or "Không có"
+        b_doms = ", ".join(dns_ctrl.get("blocked_domains", [])) or "Trống"
+        a_doms = ", ".join(dns_ctrl.get("allowed_domains", [])) or "Trống"
+        web_card.addWidget(label(f"SafeSearch / YouTube Restricted: {ss_text}"))
+        web_card.addWidget(label(f"Danh mục chặn: {cats}"))
+        web_card.addWidget(label(f"Tên miền chặn: {b_doms}"))
+        web_card.addWidget(label(f"Tên miền luôn cho phép: {a_doms}"))
+        action(web_card, "Chỉnh sửa lọc website", self.web_filter_form)
 
     def form(self, title_text):
         dialog = ParentioDialog(self, title_text)
@@ -146,3 +177,68 @@ class CategoryPage(PolicyPage):
         dialog.body.addWidget(picker)
         self.finish_form(dialog, lambda: put_rule(self.groups, targets[picker.current_index], rule, source, index),
                          "Xác nhận chuyển")
+
+    def app_policy_form(self):
+        app_ctrl = self.draft.values["app_control"]
+        dialog = self.form("Chế độ ứng dụng (BLOCKLIST / ALLOWLIST)")
+        modes = ["BLOCKLIST", "ALLOWLIST"]
+        cur_mode = app_ctrl.get("mode", "BLOCKLIST")
+        picker = Dropdown(modes, text_width=220)
+        picker.choose(modes.index(cur_mode) if cur_mode in modes else 0)
+        dialog.body.addWidget(label("Chế độ áp dụng", "field"))
+        dialog.body.addWidget(picker)
+        blocked_in = Input("game_x.exe, steam.exe")
+        blocked_in.edit.setText(", ".join(
+            a.get("name", "") if isinstance(a, dict) else str(a) for a in app_ctrl.get("blocked_apps", []) if a
+        ))
+        allowed_in = Input("winword.exe, chrome.exe")
+        allowed_in.edit.setText(", ".join(
+            a.get("name", "") if isinstance(a, dict) else str(a) for a in app_ctrl.get("allowed_apps", []) if a
+        ))
+        dialog.body.addWidget(label("Ứng dụng bị chặn (phân tách dấu phẩy)", "field"))
+        dialog.body.addWidget(blocked_in)
+        dialog.body.addWidget(label("Ứng dụng được phép trong ALLOWLIST (phân tách dấu phẩy)", "field"))
+        dialog.body.addWidget(allowed_in)
+
+        def update():
+            app_ctrl["mode"] = modes[picker.current_index]
+            app_ctrl["blocked_apps"] = [
+                {"name": item.strip(), "reason": "Ứng dụng bị hạn chế"}
+                for item in blocked_in.edit.text().split(",")
+                if item.strip()
+            ]
+            app_ctrl["allowed_apps"] = [
+                {"name": item.strip()}
+                for item in allowed_in.edit.text().split(",")
+                if item.strip()
+            ]
+
+        self.finish_form(dialog, update, "Ghi vào bản nháp")
+
+    def web_filter_form(self):
+        dns_ctrl = self.draft.values.setdefault("dns_control", {})
+        dialog = self.form("Lọc website & SafeSearch")
+        ss_cb = QCheckBox("Bật cưỡng chế SafeSearch & YouTube Restricted Mode")
+        ss_cb.setChecked(bool(dns_ctrl.get("enforce_safesearch", True)))
+        dialog.body.addWidget(ss_cb)
+        cats_in = Input("social_media, inappropriate, games")
+        cats_in.edit.setText(", ".join(dns_ctrl.get("blocked_categories", [])))
+        blocked_in = Input("tiktok.com, example-blocked.test")
+        blocked_in.edit.setText(", ".join(dns_ctrl.get("blocked_domains", [])))
+        allowed_in = Input("khanacademy.org, olm.vn")
+        allowed_in.edit.setText(", ".join(dns_ctrl.get("allowed_domains", [])))
+        for cap, fld in (
+            ("Danh mục web bị chặn", cats_in),
+            ("Tên miền bị chặn riêng", blocked_in),
+            ("Tên miền luôn cho phép (ngoại lệ)", allowed_in),
+        ):
+            dialog.body.addWidget(label(cap, "field"))
+            dialog.body.addWidget(fld)
+
+        def update():
+            dns_ctrl["enforce_safesearch"] = ss_cb.isChecked()
+            dns_ctrl["blocked_categories"] = [c.strip().lower() for c in cats_in.edit.text().split(",") if c.strip()]
+            dns_ctrl["blocked_domains"] = [d.strip().lower() for d in blocked_in.edit.text().split(",") if d.strip()]
+            dns_ctrl["allowed_domains"] = [d.strip().lower() for d in allowed_in.edit.text().split(",") if d.strip()]
+
+        self.finish_form(dialog, update, "Ghi vào bản nháp")

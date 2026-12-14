@@ -145,7 +145,8 @@ class Enrollment(Form):
         self.code.show()
         self.refresh.show()
         self.copy.show()
-        self.simulate.show()
+        if not getattr(self.client, "is_live", False):
+            self.simulate.show()
         self.generate.hide()
         self.notice.setText("Nhập mã trên máy trẻ. Đang chờ kết nối…")
         self.timer.start()

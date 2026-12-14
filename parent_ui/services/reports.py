@@ -131,5 +131,8 @@ def action_name(event):
     return {"CREATE_CHILD":"Thêm hồ sơ trẻ", "CREATE_ENROLL_CODE":"Tạo mã ghép đôi",
             "DEMO_ENROLLED":"Ghép đôi thiết bị", "REVOKE_DEVICE":"Thu hồi thiết bị",
             "UPDATE_POLICY":"Cập nhật chính sách", "APPROVED":"Duyệt thêm giờ", "REJECTED":"Từ chối thêm giờ",
+            "DECIDE_UNLOCK_REQUEST":"Xử lý yêu cầu thêm giờ", "DISPATCH_COMMAND":"Gửi lệnh điều khiển thiết bị",
+            "WIPE_CHILD_DATA":"Xóa dữ liệu hoạt động trẻ (F3)", "CHANGE_PASSWORD":"Đổi mật khẩu tài khoản",
+            "CLOCK_SKEW_DETECTED":"Phát hiện lệch đồng hồ hệ thống",
             "LOCK":"Gửi lệnh khóa", "UNLOCK":"Gửi lệnh mở khóa", "START_PAUSE":"Bắt đầu tạm nghỉ",
             "END_PAUSE":"Kết thúc tạm nghỉ"}.get(event.action,event.action)

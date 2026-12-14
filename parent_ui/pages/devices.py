@@ -37,6 +37,8 @@ class Devices(QWidget):
         self.mode = Dropdown(["Demo · Bình thường", "Demo · Lỗi mạng", "Demo · Từ chối quyền", "Demo · Hết phiên"])
         self.mode.selected.connect(self.scenario)
         body.addWidget(self.mode)
+        if getattr(family.client, "is_live", False):
+            self.mode.hide()
         body.addStretch()
         self.job = QTimer(self, singleShot=True, interval=100)
         self.job.timeout.connect(self.load)
