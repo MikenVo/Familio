@@ -41,6 +41,7 @@ if str(_BOOTSTRAP_PROJECT_ROOT) not in sys.path:
 
 import pywintypes
 import win32event
+import win32file
 import win32service
 import win32serviceutil
 import winerror
@@ -490,6 +491,13 @@ class FamilioWindowsService(win32serviceutil.ServiceFramework):
             if self._service_logger is not None and self._log_handler is not None:
                 teardown_service_logging(self._service_logger, self._log_handler)
                 self._log_handler = None
+
+            if self.hWaitStop is not None:
+                try:
+                    win32file.CloseHandle(self.hWaitStop)
+                except Exception:
+                    pass
+                self.hWaitStop = None
 
             if failed:
                 self.ReportServiceStatus(

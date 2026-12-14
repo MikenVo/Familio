@@ -5,9 +5,11 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 
 # Virtual environments
 .venv/
+.server-venv/
 venv/
 ENV/
 
@@ -16,3 +18,13 @@ ENV/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Khóa bí mật, dữ liệu DPAPI, SQLite cục bộ và nhật ký chạy nền
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.dpapi
+*.meta.json
+*.log
+.env

@@ -1498,10 +1498,16 @@ class IpcPipeServer:
 
         if self.storage is not None:
             try:
-                cfg = self.storage.get_device_config()
-                if cfg is not None:
-                    device_id = str(cfg.get("device_id") or device_id)
-                    child_id = max(1, int(cfg.get("child_id") or child_id))
+                if hasattr(self.storage, "get_device_identity"):
+                    ident = self.storage.get_device_identity()
+                    if ident is not None:
+                        device_id = str(ident[0] or device_id)
+                        child_id = max(1, int(ident[1] or child_id))
+                else:
+                    cfg = self.storage.get_device_config()
+                    if cfg is not None:
+                        device_id = str(cfg.get("device_id") or device_id)
+                        child_id = max(1, int(cfg.get("child_id") or child_id))
             except Exception:
                 pass
             try:
@@ -2189,6 +2195,7 @@ def main(argv: list[str] | None = None) -> int:
         server.stop(timeout=2.0)
         screentime.stop()
         app_controller.stop()
+        storage.close()
         print("[HOÀN TẤT] Đã dừng gọn IpcPipeServer.")
 
     return 0

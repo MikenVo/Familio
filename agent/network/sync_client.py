@@ -279,12 +279,14 @@ class SyncClient:
                 pass
             try:
                 if callable(getattr(self.screentime, "idle_sec_fn", None)):
-                    idle_s = float(self.screentime.idle_sec_fn())
-                    idle_limit = float(
-                        getattr(self.screentime, "idle_timeout_sec", 300)
-                    )
-                    if idle_s >= idle_limit:
-                        return "IDLE"
+                    raw_idle = self.screentime.idle_sec_fn()
+                    if raw_idle is not None:
+                        idle_s = float(raw_idle)
+                        idle_limit = float(
+                            getattr(self.screentime, "idle_timeout_sec", 300)
+                        )
+                        if idle_s >= idle_limit:
+                            return "IDLE"
             except Exception:
                 pass
 
@@ -401,9 +403,14 @@ class SyncClient:
 
         device_id = self.auth_manager.device_id
         if not device_id:
-            cfg = self.storage.get_device_config()
-            if cfg is not None:
-                device_id = str(cfg["device_id"])
+            if hasattr(self.storage, "get_device_identity"):
+                ident = self.storage.get_device_identity()
+                if ident is not None:
+                    device_id = str(ident[0])
+            else:
+                cfg = self.storage.get_device_config()
+                if cfg is not None:
+                    device_id = str(cfg["device_id"])
 
         quota_used_sec = (
             int(self.screentime.quota_used_sec)

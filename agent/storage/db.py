@@ -68,8 +68,8 @@ class LocalStorage:
         self._lock = threading.RLock()
         self.init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        """Tạo kết nối SQLite mới đã bật WAL, foreign_keys và busy_timeout=5000ms."""
+    def _get_connection(self, *, enable_wal: bool = False) -> sqlite3.Connection:
+        """Tạo kết nối SQLite mới đã bật foreign_keys và busy_timeout=5000ms (kèm WAL khi init_db)."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
             str(self.db_path),
@@ -77,7 +77,8 @@ class LocalStorage:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        if enable_wal:
+            conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
@@ -86,7 +87,7 @@ class LocalStorage:
         """Khởi tạo thư mục cha, 4 bảng chuẩn và các chỉ mục (index) trong SQLite."""
         with self._lock:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = self._get_connection()
+            conn = self._get_connection(enable_wal=True)
             try:
                 with conn:
                     conn.execute(
@@ -316,6 +317,25 @@ class LocalStorage:
             "enrolled_at": int(row["enrolled_at"]),
             "is_revoked": bool(row["is_revoked"]),
         }
+
+    def get_device_identity(self) -> tuple[str, int] | None:
+        """
+        Đọc nhanh `(device_id, child_id)` từ `device_config` mà KHÔNG giải mã DPAPI
+        `refresh_token`/`policy_secret`, giảm chi phí syscall và tránh đưa bí mật lên RAM
+        trên vòng lặp ghi sự kiện tần suất cao (DNS/App/ScreenTime/IPC).
+        """
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                row = conn.execute(
+                    "SELECT device_id, child_id FROM device_config WHERE id = 1;"
+                ).fetchone()
+            finally:
+                conn.close()
+
+        if row is None:
+            return None
+        return str(row["device_id"]), int(row["child_id"])
 
     def mark_device_revoked(self, revoked: bool = True) -> bool:
         """Đánh dấu thiết bị đã bị thu hồi quyền ghép đôi (is_revoked = 1)."""

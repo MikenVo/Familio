@@ -397,6 +397,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         dns_proxy.stop()
+        screentime.stop()
+        app_controller.stop()
+        storage.close()
 
 
 if __name__ == "__main__":

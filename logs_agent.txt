@@ -596,3 +596,68 @@ Quy chuẩn: Mỗi mục bắt buộc theo mốc YYYY-MM-DD HH:MM và đủ 2 ph
      + Tôn trọng `Retry-After` có trần `300.0s` khi gặp HTTP `429` (B3) ngăn bão retry làm chạm ngưỡng Rate Limit trên Server mà vẫn cho phép Daemon thoát sạch trong `< 3s` qua `stop_event`.
      + Truyền `reason` gọn gàng vào `subject` (giữ đúng 7 trường F3 chống lỗi `extra="forbid"` phía Server) kết hợp đẩy sự kiện `extra_time_result` qua Named Pipe ngay khi nhận `ADD_TIME` (D3) khép kín vòng lặp trải nghiệm xin thêm giờ giữa Tray UI ↔ Agent ↔ Server.
      + Nhánh phản hồi JSON `PING` → `PONG` (E2) đảm bảo tương thích phòng thủ với mọi phiên bản Server WebSocket mà không ảnh hưởng chuẩn RFC 6455.
+
+
+
+--------------------------------------------------------------------------------
+[2026-12-13 14:33] [AGENT] Bước 9 — Nghiệm thu ghép nối Bước 1 (Agent ↔ OGK-Server thật trên 127.0.0.1:8443)
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện (Hợp nhất nhánh, Dựng hạ tầng Server độc lập & Kết quả 6 kịch bản E2E thực tế):
+   - **Hợp nhất bản vá mới nhất từ `origin/server` (`31ecbe8`) & Bảo vệ `.gitignore`**:
+     + Thực hiện `git fetch --all --prune` và `git merge --no-ff origin/server` vào nhánh `agent` sạch sẽ (0 xung đột).
+     + Bổ sung `.server-venv/`, `*.key`, `*.db`, `*.db-wal`, `*.db-shm`, `*.dpapi`, `*.meta.json` vào `.gitignore` để ngăn rò rỉ khóa bí mật, DB cục bộ hoặc môi trường ảo vào Git.
+   - **Dựng môi trường Server độc lập & Xác minh bộ test Server (20/20 PASS)**:
+     + Tạo môi trường ảo tách biệt `.server-venv` (không cài vào Miniconda `base`), cài đặt `server/requirements.txt`.
+     + Chạy `.\.server-venv\Scripts\python.exe server/test_contract.py` -> **PASS 6/6**.
+     + Chạy `.\.server-venv\Scripts\python.exe server/test_web_auth.py` -> **PASS 14/14** (tổng **20/20 PASS**).
+   - **Đồng bộ chứng chỉ TLS cục bộ (Blocker A3) & Khởi tạo DB Server**:
+     + Chạy `.\.server-venv\Scripts\python.exe server/gen_certs.py --ip 127.0.0.1` -> sinh cặp Root CA + Server cert (`ROOT_CA_SHA256 = 37d14a918c425a5eeb0e9db45002a2bd4b9ea20ed950ce916c2011b3847d1e2c`).
+     + Chỉ sao chép 2 tệp công khai `server/certs/root_ca.crt` và `server/certs/root_ca_sha256.txt` sang `agent/certs/` (tuyệt đối không sao chép `*.key`).
+     + Chạy `.\.server-venv\Scripts\python.exe server/seed.py` khởi tạo `server/ogk_server.db` (tài khoản mẫu `parent@familio.local`, `child_id=3`).
+   - **Nghiệm thu 6 kịch bản tích hợp thực tế (Agent thật `--safe-mode` ↔ Uvicorn HTTPS/WSS thật `127.0.0.1:8443`)**:
+     + **Kịch bản 1 (TLS 1.2+ & Certificate Pinning) — PASS**: `GET https://127.0.0.1:8443/health` trả `200 {"status": "ok"}`; bắt tay `TLSv1.3` (`TLS_AES_256_GCM_SHA384`); mã pin SHA-256 sai bị từ chối cứng bằng `CertificatePinningError`; mã pin khớp `agent/certs/root_ca_sha256.txt` thành công.
+     + **Kịch bản 2 (Enrollment & Lưu danh tính) — PASS**: Đăng nhập phụ huynh kèm CSRF tạo mã ghép đôi `NQ5B-VVNK`; `AuthManager.enroll()` ghép đôi thành công (`child_id=3`), lưu bí mật vào DPAPI (không ghi `access_token` xuống đĩa) và đồng bộ đầy đủ `device_id`, `child_id`, `policy_secret` vào `LocalStorage.device_config`.
+     + **Kịch bản 3 (Heartbeat, M6 & Policy HMAC + `group_budgets`) — PASS**: `POST /api/v1/heartbeat` trả `200` (`clock_skew_sec=0`); `GET /api/v1/policy` (v5) xác thực `verify_policy_hmac` PASS 100%; `AppController` đọc đúng `"group_id": "study"` với `limit_sec=None` (không giới hạn, không rơi về `3600s`) và `"games"` với `limit_sec=2700s`.
+     + **Kịch bản 4 (Events Batch F3 & Idempotency) — PASS**: Đẩy thành công lô 2 sự kiện chuẩn 7 trường F3 (gồm `blocked_domain` và `unlock_request` có `reason` tiếng Việt sạch dấu xuống dòng); gửi lại cùng `idempotency_key` nhận đúng `{"accepted": 0, "duplicate": true}`.
+     + **Kịch bản 5 (WebSocket Keep-alive & Lệnh khẩn M4 `< 5s` + `WIPE_LOCAL_DATA`) — PASS**:
+       * Giữ kết nối `wss://127.0.0.1:8443/api/v1/ws/agent` liên tục **46.47 giây** (vượt chu kỳ PING/PONG RFC 6455 30s): **0 lần rớt, 0 lần nối lại**.
+       * Đo độ trễ thực tế (Phụ huynh gửi API → Server đẩy WSS → Agent thực thi → gửi ACK về Server — chuẩn M4 `< 5.000 ms`):
+         - `ADD_TIME (+15 phút)`: **36.37 ms** (`screentime.daily_quota_sec` tăng đúng `+900s`, phát `extra_time_result`).
+         - `LOCK`: **20.61 ms** (`screentime.lock_active = True` ở `safe_mode`).
+         - `WIPE_LOCAL_DATA` (qua `DELETE /api/v1/web/children/3/data`): **24.01 ms** — xóa sạch `event_queue`, **giữ nguyên DPAPI/token/`device_config`**, gửi ACK thành công và Heartbeat sau đó vẫn `ok=True`.
+     + **Kịch bản 6 (Vòng đời Token `4001` & Thu hồi `4003` / `403 DEVICE_REVOKED`) — PASS**:
+       * Token WS hết hạn/sai nhận đúng mã đóng WebSocket **`4001`** (không phải HTTP 403), `WsClient` tự gọi `/api/v1/auth/refresh` và nối lại thành công.
+       * Phụ huynh gọi `POST /api/v1/web/devices/{device_id}/revoke` -> `/api/v1/auth/refresh` trả đúng HTTP **`403 DEVICE_REVOKED`**, WebSocket đóng đúng mã **`4003`**, và `WsClient` dừng vĩnh viễn (`DeviceRevokedError`) đồng thời xóa sạch tệp DPAPI và token trên RAM.
+   - **Dọn dẹp sau kiểm thử**: Đã dừng gọn tiến trình Uvicorn, giải phóng cổng `8443`, và tự động xóa thư mục tạm dữ liệu/DPAPI của bài kiểm thử (tuyệt đối không chạm `C:\ProgramData\Familio`).
+
+2. Lý do thực hiện:
+   - Xác minh thực chiến toàn bộ hợp đồng giao tiếp mạng `docs/api_contract_v1.md` giữa mã nguồn thật của `OGK-Agent` và `OGK-Server` sau khi cả hai bên đã hoàn thiện bản vá tiền ghép nối (Bước 8.5 của Agent và commit `31ecbe8` của Server).
+   - Ghi nhận các chỉ số định lượng thực tế (độ trễ lệnh khẩn WSS 20.61–36.37 ms vượt xa yêu cầu `< 5s` của M4; kết nối WSS ổn định 46.47s qua chu kỳ PING/PONG RFC 6455) làm cơ sở nghiệm thu Bước 1 trước khi sang Bước 2 (ghép nối Tray UI và Dashboard Web trên mạng LAN).
+
+
+
+--------------------------------------------------------------------------------
+[2026-12-14 21:18] [AGENT] Bước 10 — Làm sạch nhánh `agent`, Rà soát Offline & Tối ưu an toàn M4, Hoàn thiện Hồ sơ Cài đặt Độc lập
+--------------------------------------------------------------------------------
+1. Công việc đã thực hiện:
+   - **Làm sạch lịch sử nhánh `agent` an toàn tuyệt đối (không tạo commit xóa code đồng đội)**:
+     + Ghi nhận mốc backup `HEAD` trước khi dọn: `0495df9d3e55c58e963b3d61f05c8ef773968f66`.
+     + Hoàn tác chứng chỉ local chưa commit và `git reset --hard aab16bb` (mốc commit thuần Agent cuối cùng ngay trước khi merge `origin/ui` và `origin/server`), dọn sạch thư mục rác chưa track còn sót trên đĩa -> xác nhận `server/` và `agent/tray_ui/` hoàn toàn không tồn tại trên nhánh `agent`, bảo toàn 100% `agent/network/` và 6 bản vá Bước 8.5.
+   - **Rà soát lỗi Offline & Tối ưu an toàn M4 (CPU/RAM thấp, không rò rỉ tài nguyên)**:
+     + *Chống chỉnh lùi ngày đồng hồ Windows ngoại tuyến (M6)* (`agent/enforcer/screentime.py`, `agent/enforcer/app_controller.py`): chỉ reset hạn mức ngày & nhóm khi ngày hiện tại tiến lớn hơn `quota_date` (`today_str > quota_date`), bảo toàn hạn mức/trạng thái khóa khi đồng hồ bị chỉnh lùi (cả lúc đang chạy lẫn sau khởi động lại).
+     + *Tối ưu I/O SQLite & loại bỏ giải mã DPAPI thừa trên đường nóng sự kiện* (`agent/storage/db.py`, `agent/enforcer/dns_proxy.py`, `agent/enforcer/app_controller.py`, `agent/enforcer/screentime.py`, `agent/ipc/pipe_server.py`, `agent/network/sync_client.py`): bổ sung `LocalStorage.get_device_identity()` đọc trực tiếp `(device_id, child_id)` không gọi `CryptUnprotectData`, và chỉ chạy `PRAGMA journal_mode=WAL` một lần trong `init_db()`.
+     + *Chặn phình bộ nhớ RAM dài ngày & vá rò rỉ handle/tài nguyên*: tự động dọn mục hết hạn trong `LocalDnsProxy._event_dedup`, giới hạn kích thước lịch sử bộ đệm (`tamper_events`, `acks_sent`, `backoff_history`, `set_mute_history`, `ipc_commands_sent`), đóng `self.hWaitStop` bằng `CloseHandle` trong `FamilioWindowsService.SvcDoRun()`, bổ sung `storage.close()` / `screentime.stop()` / `app_controller.stop()` tại các khối `finally` của CLI (`pipe_server.py`, `sync_runner.py`, `dns_proxy.py`, `screentime.py`, `app_controller.py`), chuẩn hóa UTF-8 stream và kiểm tra `None` an toàn cho `idle_sec_fn()` ở Session 0 trong `sync_client.py`.
+     + *Dọn mã thừa*: gỡ import thừa `MAX_TEST_LOCK_MIN` (`app_controller.py`), `AuthError` (`ws_client.py`), biến cục bộ thừa `qtype_name` (`dns_proxy.py`), và chuẩn hóa tên biến `state_changed_should_persist` (`screentime.py`).
+   - **Hoàn thiện hồ sơ cài đặt độc lập & kiểm thử hồi quy**:
+     + Cập nhật `agent/requirements.txt` chỉ gồm đúng 7 gói thực dùng của Agent (`pywin32`, `psutil`, `cryptography`, `httpx`, `websockets`, `dnslib`, `pytest`), loại bỏ hoàn toàn gói Server/Tray UI (`fastapi`, `uvicorn`, `PySide6`, `pycaw`, `comtypes`).
+     + Cập nhật `.gitignore` chặn đầy đủ `.venv/`, `.server-venv/`, `*.db*`, `*.key`, `*.dpapi`, `*.meta.json`, `*.log`, `__pycache__/`, `.pytest_cache/`, `.tmp_test/`.
+     + Tạo mới `agent/README.md` (tiếng Việt, cài đặt trong 15 phút trên Windows 10/11 sạch, hướng dẫn Offline `--safe-mode`, `mock_tray_cli`, Windows Service, `pytest`, ghép nối Online và tuyên bố minh bạch chống chạy ẩn F5).
+     + Bổ sung `tests/test_offline_hardening.py` (3 bài test mới cho `get_device_identity`, chống chỉnh lùi ngày M6 ngoại tuyến và dọn bộ đệm `_event_dedup`).
+   - **Kết quả kiểm chứng toàn diện**:
+     + `pytest -v` -> **95/95 PASS** (0 failed, 0 lỗi hồi quy).
+     + `python -W error::RuntimeWarning -m agent.main --help` / `agent.service --help` / `agent.ipc.mock_tray_cli --help` -> **exit code 0**, 0 `RuntimeWarning`.
+     + Smoke test `FamilioAgentDaemon(offline=True, safe_mode=True)` với DB tạm: khởi động sạch, 4 nhịp Enforcer ổn định, dừng sạch trong `0.057s`, `0` luồng nền còn sót, xóa sạch thư mục tạm.
+
+2. Lý do thực hiện:
+   - Đảm bảo nhánh `agent` chỉ chứa duy nhất mã nguồn OGK-Agent sạch trước khi push `origin/agent` và merge an toàn lên `origin/main` mà tuyệt đối không đụng chạm hay xóa mã nguồn `server/` và `agent/tray_ui/` của đồng đội.
+   - Củng cố độ bền chế độ Offline (M6 chống chỉnh lùi ngày), giữ mức tiêu thụ CPU/RAM thấp ổn định khi chạy dài ngày (M4) và cung cấp tài liệu + danh sách phụ thuộc độc lập để đồng đội/giảng viên cài đặt nhanh trên máy Windows sạch.

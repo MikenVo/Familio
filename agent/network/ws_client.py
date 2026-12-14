@@ -37,7 +37,6 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from agent.network.auth_manager import (
-    AuthError,
     AuthManager,
     DeviceRevokedError,
     ReEnrollmentRequiredError,
@@ -328,6 +327,8 @@ class WsClient:
         ack_packet = dispatch_res.ws_ack
         await ws.send(json.dumps(ack_packet, ensure_ascii=False))
         self.acks_sent.append(ack_packet)
+        if len(self.acks_sent) > 500:
+            del self.acks_sent[:-500]
 
         if self.on_ack_sent is not None:
             try:
@@ -487,6 +488,8 @@ class WsClient:
                 jitter_ratio=self.backoff_jitter_ratio,
             )
             self.backoff_history.append(delay_sec)
+            if len(self.backoff_history) > 500:
+                del self.backoff_history[:-500]
             backoff_attempt += 1
 
             logger.info(

@@ -111,6 +111,9 @@ def send_vk_media_stop() -> bool:
         return False
 
 
+MAX_HISTORY_ENTRIES: int = 200
+
+
 class SystemAudioController:
     """
     Bộ điều khiển âm thanh và dừng phát media khi khóa / mở khóa máy tính:
@@ -214,6 +217,8 @@ class SystemAudioController:
             return False
         target = bool(mute)
         self.set_mute_history.append(target)
+        if len(self.set_mute_history) > MAX_HISTORY_ENTRIES:
+            del self.set_mute_history[:-MAX_HISTORY_ENTRIES]
         if self._set_mute_fn is not None:
             try:
                 return bool(self._set_mute_fn(target))
@@ -333,6 +338,8 @@ class IpcDelegatedAudioController(SystemAudioController):
     ) -> dict[str, Any] | None:
         cmd_payload = dict(payload or {})
         self.ipc_commands_sent.append((action, cmd_payload))
+        if len(self.ipc_commands_sent) > MAX_HISTORY_ENTRIES:
+            del self.ipc_commands_sent[:-MAX_HISTORY_ENTRIES]
         try:
             resp = self.ipc_server.send_command(
                 action,
@@ -712,7 +719,15 @@ class ScreenTimeEnforcer:
         saved_was_muted = bool(sync_state.get("was_muted_before_lock", False))
 
         self.quota_date: str = today_str
-        if saved_date == today_str:
+        # Chống chỉnh lùi ngày đồng hồ Windows ngoại tuyến (M6): nếu DB đã ghi nhận sử dụng/khóa
+        # ở ngày lớn hơn `today_str`, giữ nguyên ngày & thời lượng đã dùng thay vì reset về 0.
+        clock_rolled_back = (
+            bool(saved_date)
+            and saved_date > today_str
+            and (saved_used > 0 or saved_bonus > 0 or saved_lock_active)
+        )
+        if saved_date == today_str or clock_rolled_back:
+            self.quota_date = saved_date
             self._quota_used_float = float(max(0, saved_used))
             self.bonus_quota_sec = max(0, saved_bonus)
         else:
@@ -747,7 +762,7 @@ class ScreenTimeEnforcer:
                 reset_groups_on_init = True
         else:
             # Chế độ Chuẩn Đồ án (lock_duration_sec is None)
-            if saved_date == today_str and saved_lock_active:
+            if (saved_date == today_str or clock_rolled_back) and saved_lock_active:
                 weekday, slot = get_schedule_slot(now_wall_dt)
                 allowed_by_schedule = bool(self.schedule_7x48[weekday][slot] == 1)
                 quota_exceeded = (
@@ -767,7 +782,7 @@ class ScreenTimeEnforcer:
                 else:
                     self.audio_controller.on_lock_exit(saved_was_muted)
                     state_needs_persist = True
-            elif saved_date != today_str:
+            elif saved_date != today_str and not clock_rolled_back:
                 if saved_lock_active:
                     self.audio_controller.on_lock_exit(saved_was_muted)
                 state_needs_persist = True
@@ -968,14 +983,18 @@ class ScreenTimeEnforcer:
         return (now_utc_ts - last_server_contact_ts) > FAIL_OPEN_THRESHOLD_SEC
 
     def _get_device_identity(self) -> tuple[str, int]:
-        """Lấy (device_id, child_id) từ device_config hoặc dùng định danh cục bộ mặc định."""
+        """Lấy (device_id, child_id) từ device_config (không giải mã DPAPI) hoặc dùng định danh mặc định."""
         try:
-            cfg = self.storage.get_device_config()
+            if hasattr(self.storage, "get_device_identity"):
+                ident = self.storage.get_device_identity()
+                if ident is not None:
+                    return str(ident[0]), int(ident[1])
+            else:
+                cfg = self.storage.get_device_config()
+                if cfg is not None:
+                    return str(cfg["device_id"]), int(cfg["child_id"])
         except Exception:
-            cfg = None
-
-        if cfg is not None:
-            return str(cfg["device_id"]), int(cfg["child_id"])
+            pass
 
         fallback_device_id = str(
             self._fallback_policy.get(
@@ -1344,7 +1363,7 @@ class ScreenTimeEnforcer:
         is_idle = (raw_idle is not None) and (idle_sec >= float(self.idle_timeout_sec))
         monotonic_step = 0.0 if is_sleep_jump else delta
 
-        state_changed_Should_persist = False
+        state_changed_should_persist = False
         day_rolled_over = False
         locked_this_tick = False
         relocked_this_tick = False
@@ -1353,8 +1372,9 @@ class ScreenTimeEnforcer:
         warnings_this_tick: list[int] = []
         events_this_tick: list[dict[str, Any]] = []
 
-        # 1. Kiểm tra qua ngày mới theo giờ hệ thống UTC+7
-        if today_str != self.quota_date:
+        # 1. Kiểm tra qua ngày mới theo giờ hệ thống UTC+7 (M6: chỉ reset khi tiến sang ngày lớn hơn,
+        #    bỏ qua nếu người dùng chỉnh lùi ngày đồng hồ Windows)
+        if today_str > self.quota_date:
             if self.lock_active and self.lock_duration_sec is not None:
                 self.quota_date = today_str
             else:
@@ -1372,7 +1392,7 @@ class ScreenTimeEnforcer:
                     )
                 else:
                     self.reset_cycle()
-                    state_changed_Should_persist = True
+                    state_changed_should_persist = True
                     day_rolled_over = True
 
         # 2. Kiểm tra trạng thái mất kết nối Server quá 4 ngày (Fail-Open)
@@ -1397,7 +1417,7 @@ class ScreenTimeEnforcer:
                     events_out=events_this_tick,
                 )
             else:
-                state_changed_Should_persist = True
+                state_changed_should_persist = True
 
         daily_quota_sec = self._resolve_daily_quota_sec(wall_dt)
         allowed_by_schedule = bool(self.schedule_7x48[weekday][slot] == 1)
@@ -1422,7 +1442,7 @@ class ScreenTimeEnforcer:
                         reset_group_used=True,
                         events_out=events_this_tick,
                     )
-                    state_changed_Should_persist = False
+                    state_changed_should_persist = False
                     day_rolled_over = False
                     status_str = "UNLOCKED"
                 else:
@@ -1438,7 +1458,7 @@ class ScreenTimeEnforcer:
                         >= (self.lock_persist_interval_sec - 1e-9)
                     ):
                         self.persist_state()
-                        state_changed_Should_persist = False
+                        state_changed_should_persist = False
             else:
                 # Chế độ Chuẩn Đồ án (lock_duration_sec is None): duy trì khóa tới khi hết điều kiện chặn
                 quota_exceeded_now = self.quota_used_sec >= daily_quota_sec
@@ -1452,7 +1472,7 @@ class ScreenTimeEnforcer:
                         reset_group_used=False,
                         events_out=events_this_tick,
                     )
-                    state_changed_Should_persist = False
+                    state_changed_should_persist = False
                     status_str = "UNLOCKED"
                 else:
                     status_str = "LOCKED"
@@ -1467,7 +1487,7 @@ class ScreenTimeEnforcer:
                         >= (self.lock_persist_interval_sec - 1e-9)
                     ):
                         self.persist_state()
-                        state_changed_Should_persist = False
+                        state_changed_should_persist = False
 
             remaining_sec = max(0, daily_quota_sec - self.quota_used_sec)
             grace_remaining_sec = 0.0
@@ -1584,7 +1604,7 @@ class ScreenTimeEnforcer:
                             "was_muted_before_lock": self.was_muted_before_lock,
                         })
                         self.persist_state(reset_group_used=day_rolled_over)
-                        state_changed_Should_persist = False
+                        state_changed_should_persist = False
                         day_rolled_over = False
                         if self.on_lock is not None:
                             self.on_lock(self.lock_reason)
@@ -1594,7 +1614,7 @@ class ScreenTimeEnforcer:
                     status_str = "GRACE_PERIOD"
 
         # 6. Lưu định kỳ vào SQLite mỗi persist_interval_sec hoặc khi có thay đổi trạng thái quan trọng
-        if state_changed_Should_persist or (
+        if state_changed_should_persist or (
             (now_mono - self._last_persist_mono) >= self.persist_interval_sec
         ):
             self.persist_state(reset_group_used=day_rolled_over)
@@ -1676,6 +1696,13 @@ class ScreenTimeEnforcer:
 
 def _run_cli(argv: list[str] | None = None) -> int:
     """Chế độ chạy thử trực tiếp qua CLI trên cơ sở dữ liệu SQLite tạm trong .tmp_test/."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = argparse.ArgumentParser(
         description="Familio ScreenTimeEnforcer — Chế độ chạy thử độc lập (CLI)"
     )
@@ -1760,6 +1787,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
             prefix="familio_screentime_", dir=str(DEFAULT_TMP_TEST_DIR)
         )
     )
+    storage: LocalStorage | None = None
     try:
         db_path = (
             Path(args.db_path).resolve()
@@ -1873,6 +1901,8 @@ def _run_cli(argv: list[str] | None = None) -> int:
         print("=" * 88)
         return 0
     finally:
+        if storage is not None:
+            storage.close()
         if temp_dir_ctx is not None:
             temp_dir_ctx.cleanup()
 

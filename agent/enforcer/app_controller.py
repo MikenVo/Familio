@@ -29,7 +29,6 @@ import psutil
 
 from agent.enforcer.screentime import (
     DEFAULT_TMP_TEST_DIR,
-    MAX_TEST_LOCK_MIN,
     ScreenTimeEnforcer,
     SystemAudioController,
     _to_utc7_datetime,
@@ -705,7 +704,16 @@ class AppController:
 
         self.quota_date: str = today_str
         self._group_used_float: dict[str, float] = {}
-        if saved_date == today_str and isinstance(saved_groups, dict):
+        has_saved_group_usage = isinstance(saved_groups, dict) and any(
+            float(v) > 0.0
+            for v in saved_groups.values()
+            if isinstance(v, (int, float))
+        )
+        clock_rolled_back = (
+            bool(saved_date) and saved_date > today_str and has_saved_group_usage
+        )
+        if (saved_date == today_str or clock_rolled_back) and isinstance(saved_groups, dict):
+            self.quota_date = saved_date
             for g_name, g_sec in saved_groups.items():
                 try:
                     self._group_used_float[str(g_name)] = max(0.0, float(g_sec))
@@ -739,7 +747,7 @@ class AppController:
         self._blocked_spam_guard: dict[tuple[int, str, str], tuple[float, int]] = {}
         self.scan_count: int = 0
 
-        if saved_date != today_str:
+        if saved_date != today_str and not clock_rolled_back:
             self.persist_state()
 
     @property
@@ -830,14 +838,18 @@ class AppController:
                         self._group_grace_start_mono.pop(g_name, None)
 
     def _get_device_identity(self) -> tuple[str, int]:
-        """Lấy (device_id, child_id) từ device_config hoặc dùng định danh cục bộ mặc định."""
+        """Lấy (device_id, child_id) từ device_config (không giải mã DPAPI) hoặc dùng định danh mặc định."""
         try:
-            cfg = self.storage.get_device_config()
+            if hasattr(self.storage, "get_device_identity"):
+                ident = self.storage.get_device_identity()
+                if ident is not None:
+                    return str(ident[0]), int(ident[1])
+            else:
+                cfg = self.storage.get_device_config()
+                if cfg is not None:
+                    return str(cfg["device_id"]), int(cfg["child_id"])
         except Exception:
-            cfg = None
-
-        if cfg is not None:
-            return str(cfg["device_id"]), int(cfg["child_id"])
+            pass
 
         fallback_device_id = str(
             self._fallback_policy.get(
@@ -1220,8 +1232,8 @@ class AppController:
         state_changed_should_persist = False
         events_this_tick: list[dict[str, Any]] = []
 
-        # 1. Kiểm tra bước sang ngày mới (UTC+7) -> Reset toàn bộ thời gian nhóm về {}
-        if clean_today != self.quota_date:
+        # 1. Kiểm tra bước sang ngày mới (UTC+7, M6: chỉ reset khi tiến sang ngày lớn hơn)
+        if clean_today > self.quota_date:
             self.reset_usage(clean_today)
             state_changed_should_persist = False
 
@@ -2222,6 +2234,13 @@ def _run_cli(
     và kiểm chứng thực tế trên Notepad (Blacklist), Paint (Group 'creative'),
     Solitaire & Casual Games (Group 'games'), cùng Re-lock chống đăng nhập lại & chống Reboot.
     """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = argparse.ArgumentParser(
         description=(
             "Familio EnforcerCoordinator (ScreenTime + AppController) — "
@@ -2366,6 +2385,7 @@ def _run_cli(
             prefix="familio_enforcer_live_", dir=str(DEFAULT_TMP_TEST_DIR)
         )
     )
+    storage: LocalStorage | None = None
     try:
         if args.db_path:
             temp_db_path = Path(args.db_path).resolve()
@@ -2685,6 +2705,8 @@ def _run_cli(
         print("=" * 104)
         return 0
     finally:
+        if storage is not None:
+            storage.close()
         if temp_dir_ctx is not None:
             temp_dir_ctx.cleanup()
 

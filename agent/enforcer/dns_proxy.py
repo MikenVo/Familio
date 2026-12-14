@@ -775,12 +775,17 @@ class LocalDnsProxy:
     # -------------------------------------------------------------------------
 
     def _get_device_identity(self) -> tuple[str, int]:
-        """Lấy (device_id, child_id) từ device_config hoặc dùng định danh mặc định."""
+        """Lấy (device_id, child_id) từ device_config (không giải mã DPAPI) hoặc dùng định danh mặc định."""
         if self.storage is not None:
             try:
-                cfg = self.storage.get_device_config()
-                if cfg is not None:
-                    return str(cfg["device_id"]), int(cfg["child_id"])
+                if hasattr(self.storage, "get_device_identity"):
+                    ident = self.storage.get_device_identity()
+                    if ident is not None:
+                        return str(ident[0]), int(ident[1])
+                else:
+                    cfg = self.storage.get_device_config()
+                    if cfg is not None:
+                        return str(cfg["device_id"]), int(cfg["child_id"])
             except Exception:
                 pass
 
@@ -798,6 +803,7 @@ class LocalDnsProxy:
         vào `event_queue` của `LocalStorage`:
         - Rút gọn `subject` về tên miền cấp hai (`extract_second_level_domain(qname)`).
         - Lọc trùng trong khoảng `dedup_window_sec` (mặc định 5.0s) trên cặp `(event_type, subject)`.
+        - Tự động dọn các mục hết hạn để tránh phình RAM khi chạy dài ngày.
         """
         if self.storage is None:
             return None
@@ -818,6 +824,17 @@ class LocalDnsProxy:
             ):
                 return None
             self._event_dedup[dedup_key] = now_mono
+            if len(self._event_dedup) > 512:
+                expire_after = max(self.dedup_window_sec, 60.0)
+                expired = [
+                    k for k, ts in self._event_dedup.items() if (now_mono - ts) >= expire_after
+                ]
+                for k in expired:
+                    self._event_dedup.pop(k, None)
+                if len(self._event_dedup) > 1024:
+                    # Giữ lại 512 mục gần nhất nếu có bão tên miền độc nhất trong 1 phút
+                    newest = sorted(self._event_dedup.items(), key=lambda item: item[1])[-512:]
+                    self._event_dedup = dict(newest)
             policy_id = max(0, int(self.policy_id))
 
         now_utc_ts = max(0, int(self._wall_time_fn()))
@@ -910,7 +927,6 @@ class LocalDnsProxy:
         và tự động dùng IP dự phòng chuẩn nếu không có kết nối mạng.
         """
         target_norm = normalize_domain(safe_target)
-        qtype_name = str(QTYPE.get(qtype, "A")).upper()
         if qtype not in (QTYPE.A, QTYPE.AAAA, QTYPE.ANY):
             return []
 
@@ -1860,6 +1876,8 @@ ConvertTo-Json -InputObject @($result) -Depth 5
                         "reverted_to": self.local_dns_ipv4,
                     }
                     self.tamper_events.append(event)
+                    if len(self.tamper_events) > 200:
+                        del self.tamper_events[:-200]
                     reverted_list.append(event)
                     if self.on_tamper_reverted is not None:
                         try:
@@ -2070,6 +2088,7 @@ def run_m4_benchmark(
             pass
 
     temp_dir = tempfile.TemporaryDirectory(prefix="familio_m4_bench_")
+    storage: LocalStorage | None = None
     try:
         storage = LocalStorage(Path(temp_dir.name) / "bench_m4.db")
         bench_policy = {
@@ -2236,6 +2255,8 @@ def run_m4_benchmark(
             "proxy_stats": proxy.get_stats(),
         }
     finally:
+        if storage is not None:
+            storage.close()
         temp_dir.cleanup()
 
 
@@ -2379,6 +2400,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _run_cli(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -2421,6 +2449,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
 
     dns_manager: WindowsDnsManager | None = None
     proxy: LocalDnsProxy | None = None
+    storage: LocalStorage | None = None
 
     try:
         storage = LocalStorage(db_path=db_path)
@@ -2517,6 +2546,8 @@ def _run_cli(argv: list[str] | None = None) -> int:
             dns_manager.restore_dns()
         if proxy is not None:
             proxy.stop()
+        if storage is not None:
+            storage.close()
         if temp_dir_ctx is not None:
             try:
                 temp_dir_ctx.cleanup()
