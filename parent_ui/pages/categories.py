@@ -61,7 +61,8 @@ class CategoryPage(PolicyPage):
         # --- Kiểm soát chế độ ứng dụng (BLOCKLIST / ALLOWLIST) & lọc website (dns_control) ---
         app_ctrl = self.draft.values["app_control"]
         mode_card = panel(layout, "Chế độ kiểm soát ứng dụng & danh sách chặn/cho phép")
-        cur_mode = app_ctrl.get("mode", "BLOCKLIST")
+        raw_mode = str(app_ctrl.get("mode", "BLOCKLIST")).strip().upper()
+        cur_mode = "BLOCKLIST" if raw_mode == "BLACKLIST" else raw_mode
         blocked_count = len(app_ctrl.get("blocked_apps", []))
         allowed_count = len(app_ctrl.get("allowed_apps", []))
         mode_card.addWidget(label(f"Chế độ hiện tại: {cur_mode} · Chặn: {blocked_count} · Cho phép: {allowed_count}"))
@@ -182,7 +183,8 @@ class CategoryPage(PolicyPage):
         app_ctrl = self.draft.values["app_control"]
         dialog = self.form("Chế độ ứng dụng (BLOCKLIST / ALLOWLIST)")
         modes = ["BLOCKLIST", "ALLOWLIST"]
-        cur_mode = app_ctrl.get("mode", "BLOCKLIST")
+        raw_mode = str(app_ctrl.get("mode", "BLOCKLIST")).strip().upper()
+        cur_mode = "BLOCKLIST" if raw_mode == "BLACKLIST" else raw_mode
         picker = Dropdown(modes, text_width=220)
         picker.choose(modes.index(cur_mode) if cur_mode in modes else 0)
         dialog.body.addWidget(label("Chế độ áp dụng", "field"))

@@ -317,15 +317,29 @@ class HttpClientContractTests(unittest.TestCase):
         self.assertEqual(code.code, "A7K9-M2P4")
         client.revoke("1-uuid-dev")
 
-        # 5. Policy GET/PUT with expected_version + 409 conflict + dns_control
+        # 5. Policy GET/PUT with expected_version + 409 conflict + dns_control + BLOCKLIST/ALLOWLIST
         pol = client.get_policy(3)
         self.assertEqual(pol.version, 5)
         updated = client.update_policy(
             3,
-            {"dns_control": {"enforce_safesearch": True, "blocked_domains": ["bad.example"]}},
+            {
+                "dns_control": {"enforce_safesearch": True, "blocked_domains": ["bad.example"]},
+                "app_control": {"mode": "BLACKLIST", "blocked_apps": ["game.exe"], "allowed_apps": [], "group_budgets": []},
+            },
             expected_version=5,
         )
         self.assertEqual(updated.version, 6)
+        self.assertEqual(updated.data["app_control"]["mode"], "BLOCKLIST")
+        updated_allow = client.update_policy(
+            3,
+            {"app_control": {"mode": "ALLOWLIST", "blocked_apps": [], "allowed_apps": ["word.exe"], "group_budgets": []}},
+            expected_version=6,
+        )
+        self.assertEqual(updated_allow.version, 7)
+        self.assertEqual(updated_allow.data["app_control"]["mode"], "ALLOWLIST")
+        with self.assertRaises(ApiError) as bad_mode_ctx:
+            client.update_policy(3, {"app_control": {"mode": "DENYALL"}}, expected_version=7)
+        self.assertEqual(bad_mode_ctx.exception.code, "INVALID_APP_CONTROL_MODE")
         with self.assertRaises(ApiError) as conf_ctx:
             client.update_policy(3, {"daily_quota_min": {"weekday": 60, "weekend": 120}}, expected_version=5)
         self.assertEqual(conf_ctx.exception.code, "VERSION_CONFLICT")

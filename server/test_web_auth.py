@@ -294,6 +294,56 @@ def run_web_auth_tests() -> None:
             assert rep_after_wipe["period_duration_sec"] == 0
             print("[PASS] Test 12: Xóa toàn bộ dữ liệu trẻ trên Server + gửi lệnh WIPE_LOCAL_DATA")
 
+            # Test 18: Thống nhất app_control.mode (BLOCKLIST / ALLOWLIST / bí danh cũ BLACKLIST / 422 mode sai)
+            pol_before = client.get("/api/v1/web/children/3/policy").json()
+            ver = pol_before["policy_version"]
+            r_legacy = client.put(
+                "/api/v1/web/children/3/policy",
+                headers={"X-CSRF-Token": csrf_token},
+                json={
+                    "expected_version": ver,
+                    "app_control": {"mode": "BLACKLIST", "blocked_apps": ["game.exe"], "allowed_apps": [], "group_budgets": []},
+                },
+            )
+            assert r_legacy.status_code == 200, r_legacy.text
+            assert r_legacy.json()["app_control"]["mode"] == "BLOCKLIST"
+            ver = r_legacy.json()["policy_version"]
+
+            r_allow = client.put(
+                "/api/v1/web/children/3/policy",
+                headers={"X-CSRF-Token": csrf_token},
+                json={
+                    "expected_version": ver,
+                    "app_control": {"mode": "ALLOWLIST", "blocked_apps": [], "allowed_apps": ["word.exe"], "group_budgets": []},
+                },
+            )
+            assert r_allow.status_code == 200, r_allow.text
+            assert r_allow.json()["app_control"]["mode"] == "ALLOWLIST"
+            ver = r_allow.json()["policy_version"]
+
+            r_bad_mode = client.put(
+                "/api/v1/web/children/3/policy",
+                headers={"X-CSRF-Token": csrf_token},
+                json={
+                    "expected_version": ver,
+                    "app_control": {"mode": "INVALID_MODE", "blocked_apps": [], "allowed_apps": [], "group_budgets": []},
+                },
+            )
+            assert r_bad_mode.status_code == 422, r_bad_mode.text
+            assert r_bad_mode.json()["error_code"] == "INVALID_APP_CONTROL_MODE"
+
+            # Khôi phục về BLOCKLIST cho các bước sau
+            r_back = client.put(
+                "/api/v1/web/children/3/policy",
+                headers={"X-CSRF-Token": csrf_token},
+                json={
+                    "expected_version": ver,
+                    "app_control": {"mode": "BLOCKLIST", "blocked_apps": [], "allowed_apps": [], "group_budgets": []},
+                },
+            )
+            assert r_back.status_code == 200, r_back.text
+            print("[PASS] Test 18: app_control.mode chuẩn hóa BLOCKLIST/ALLOWLIST, alias BLACKLIST -> BLOCKLIST, 422 khi sai")
+
             # Test 13: Logout có CSRF -> 200, sau đó /me và /admin/dispatch đều bị 401
             logout_ok = client.post("/api/v1/web/auth/logout", headers={"X-CSRF-Token": csrf_token})
             assert logout_ok.status_code == 200, logout_ok.text
@@ -383,4 +433,4 @@ def run_web_auth_tests() -> None:
 
 if __name__ == "__main__":
     run_web_auth_tests()
-    print("\n=== TAT CA 17/17 TEST WEB API & AUTH PASS! ===")
+    print("\n=== TAT CA 18/18 TEST WEB API & AUTH PASS! ===")

@@ -402,8 +402,9 @@ def _parse_blacklist_rules(policy_dict: dict[str, Any]) -> list[AppRule]:
 
 def _parse_app_control_mode(policy_dict: dict[str, Any]) -> str:
     """
-    Trích xuất chế độ kiểm soát ứng dụng (`BLACKLIST` hoặc `ALLOWLIST`) từ policy_dict.
-    Mặc định hoặc `BLOCKLIST` / `BLACKLIST` -> `"BLACKLIST"`; `ALLOWLIST` -> `"ALLOWLIST"`.
+    Trích xuất chế độ kiểm soát ứng dụng (`BLOCKLIST` hoặc `ALLOWLIST`) từ policy_dict
+    theo Hợp đồng API v1.
+    Mặc định hoặc `BLOCKLIST` / bí danh cũ `BLACKLIST` -> `"BLOCKLIST"`; `ALLOWLIST` -> `"ALLOWLIST"`.
     """
     raw_mode: Any = None
     app_ctrl = policy_dict.get("app_control")
@@ -414,7 +415,7 @@ def _parse_app_control_mode(policy_dict: dict[str, Any]) -> str:
     clean = str(raw_mode or "").strip().upper()
     if clean == "ALLOWLIST":
         return "ALLOWLIST"
-    return "BLACKLIST"
+    return "BLOCKLIST"
 
 
 def _parse_allowlist_rules(policy_dict: dict[str, Any]) -> list[AppRule]:
@@ -686,7 +687,7 @@ class AppController:
         # Cấu hình chính sách
         self.policy_id: int = 1
         self.default_grace_period_sec: int = 60
-        self.app_control_mode: str = "BLACKLIST"
+        self.app_control_mode: str = "BLOCKLIST"
         self.blacklist_rules: list[AppRule] = []
         self.allowlist_rules: list[AppRule] = []
         self.group_budgets: dict[str, GroupBudgetConfig] = {}

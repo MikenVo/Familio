@@ -5,12 +5,17 @@ Tuân thủ đặc tả docs/api_contract_v1.md.
 
 from contextlib import contextmanager
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
 from typing import Iterator
 
-DB_PATH = Path(__file__).parent / "ogk_server.db"
+DB_PATH = (
+    Path(os.environ["OGK_DB_PATH"])
+    if os.environ.get("OGK_DB_PATH")
+    else Path(__file__).parent / "ogk_server.db"
+)
 
 
 @contextmanager

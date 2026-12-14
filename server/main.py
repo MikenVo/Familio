@@ -916,6 +916,19 @@ async def web_update_policy(
                             "message": f"daily_quota_min.{k} phải nằm trong khoảng 0..1440 phút",
                         },
                     )
+    if body.app_control is not None and "mode" in body.app_control:
+        raw_mode = str(body.app_control.get("mode") or "").strip().upper()
+        if raw_mode == "BLACKLIST":
+            raw_mode = "BLOCKLIST"
+        if raw_mode not in ("BLOCKLIST", "ALLOWLIST"):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_code": "INVALID_APP_CONTROL_MODE",
+                    "message": "app_control.mode phải là BLOCKLIST hoặc ALLOWLIST",
+                },
+            )
+        body.app_control["mode"] = raw_mode
 
     now = int(time.time())
     client_ip = request.client.host if request.client else "unknown"
@@ -975,6 +988,17 @@ async def web_update_policy(
                 now,
             ),
         )
+        active_devices = [
+            r["device_id"]
+            for r in conn.execute(
+                "SELECT device_id FROM devices WHERE child_id = ? AND status = 'ACTIVE'",
+                (child_id,),
+            ).fetchall()
+        ]
+
+    # Chủ động đẩy lệnh SYNC_POLICY qua Dual Delivery tới mọi thiết bị ACTIVE của trẻ
+    for did in active_devices:
+        await dispatch_command(did, "SYNC_POLICY", {"latest_policy_version": new_version})
 
     return {
         "policy_id": int(new_policy_id),

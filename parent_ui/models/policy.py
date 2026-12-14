@@ -48,6 +48,15 @@ def validate(patch):
         week = patch["weekly_schedule"]
         if len(week) != 7 or any(len(day) != 48 or any(type(x) is not int or x not in (0, 1) for x in day) for day in week):
             raise ApiError("INVALID_SCHEDULE")
-    for group in patch.get("app_control", {}).get("group_budgets", []):
-        if group.get("daily_limit_min") is not None:
-            minutes(group["daily_limit_min"])
+    app_ctrl = patch.get("app_control")
+    if isinstance(app_ctrl, dict):
+        if "mode" in app_ctrl:
+            mode = str(app_ctrl.get("mode") or "").strip().upper()
+            if mode == "BLACKLIST":
+                mode = "BLOCKLIST"
+            if mode not in ("BLOCKLIST", "ALLOWLIST"):
+                raise ApiError("INVALID_APP_CONTROL_MODE")
+            app_ctrl["mode"] = mode
+        for group in app_ctrl.get("group_budgets", []):
+            if group.get("daily_limit_min") is not None:
+                minutes(group["daily_limit_min"])
