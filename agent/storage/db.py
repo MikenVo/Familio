@@ -1043,6 +1043,73 @@ class LocalStorage:
             finally:
                 conn.close()
 
+    def get_today_activity_summary(self, quota_date: str | None = None) -> dict[str, Any]:
+        """
+        Tổng hợp hoạt động thực tế trong ngày hiện tại (theo múi giờ UTC+7) từ `event_queue`
+        phục vụ màn hình 'Hôm nay em đã dùng gì?' trên Child Tray UI (nguyên tắc minh bạch F3).
+        """
+        date_str = quota_date or _current_quota_date_utc7()
+        try:
+            day_start_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=TZ_UTC7)
+        except ValueError:
+            day_start_dt = datetime.now(TZ_UTC7).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+        start_ts = int(day_start_dt.timestamp())
+        end_ts = start_ts + 86400
+
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                app_rows = conn.execute(
+                    """
+                    SELECT subject,
+                           COALESCE(SUM(duration_sec), 0) AS total_sec,
+                           COUNT(*) AS cnt
+                    FROM event_queue
+                    WHERE ts >= ? AND ts < ? AND type IN ('app_start', 'app_stop')
+                    GROUP BY subject
+                    ORDER BY total_sec DESC, cnt DESC
+                    LIMIT 20;
+                    """,
+                    (start_ts, end_ts),
+                ).fetchall()
+                domain_rows = conn.execute(
+                    """
+                    SELECT subject,
+                           SUM(CASE WHEN type = 'blocked_domain' THEN 1 ELSE 0 END) AS blocked_cnt,
+                           COUNT(*) AS cnt
+                    FROM event_queue
+                    WHERE ts >= ? AND ts < ? AND type IN ('domain_query', 'blocked_domain')
+                    GROUP BY subject
+                    ORDER BY cnt DESC
+                    LIMIT 20;
+                    """,
+                    (start_ts, end_ts),
+                ).fetchall()
+            finally:
+                conn.close()
+
+        return {
+            "quota_date": date_str,
+            "apps": [
+                {
+                    "name": str(r["subject"]),
+                    "duration_sec": int(r["total_sec"] or 0),
+                    "count": int(r["cnt"] or 0),
+                }
+                for r in app_rows
+            ],
+            "domains": [
+                {
+                    "domain": str(r["subject"]),
+                    "count": int(r["cnt"] or 0),
+                    "blocked": bool(int(r["blocked_cnt"] or 0) > 0),
+                }
+                for r in domain_rows
+            ],
+        }
+
     def close(self) -> None:
         """Thực hiện checkpoint WAL an toàn khi đóng tầng lưu trữ cục bộ."""
         with self._lock:

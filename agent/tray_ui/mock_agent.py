@@ -69,6 +69,21 @@ class MockAgent(ThreadingTCPServer):
                 return reply(frame_id, {"status": "alive"})
             if action == "get_status":
                 return reply(frame_id, self.status())
+            if action == "get_today_activity":
+                return reply(frame_id, {
+                    "quota_date": datetime.now(UTC7).strftime("%Y-%m-%d"),
+                    "policy_version": 0,
+                    "daily_quota_min": {"weekday": self.quota // 60, "weekend": self.quota // 60},
+                    "weekly_schedule": None,
+                    "apps": [],
+                    "domains": [],
+                })
+            if action == "get_audit_logs":
+                return reply(frame_id, {"audit_logs": []})
+            if action == "verify_parent_password":
+                if not self.server_up:
+                    return error(frame_id, "SERVER_UNREACHABLE", "Agent chưa kết nối được máy chủ.")
+                return reply(frame_id, {"ok": True, "verified": True, "purpose": payload.get("purpose", "manage")})
             if action == "report_activity":
                 idle_sec = payload.get("idle_sec")
                 if not isinstance(idle_sec, (int, float)) or isinstance(idle_sec, bool) or idle_sec < 0:

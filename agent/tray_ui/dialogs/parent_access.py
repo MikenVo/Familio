@@ -31,7 +31,9 @@ class ParentAccessDialog(QDialog):
         self.body.setWordWrap(True)
         self.password = QLineEdit(panel)
         self.password.setAccessibleName("Mật khẩu phụ huynh")
-        self.password.setPlaceholderText("Mật khẩu thử nghiệm")
+        self.password.setPlaceholderText(
+            "Nhập mật khẩu phụ huynh" if getattr(access, "is_live", False) else "Mật khẩu thử nghiệm"
+        )
         self.password.setGeometry(29, 193, 402, 43)
         self.password.setTextMargins(0, 0, 51, 0)
         self.password.setInputMethodHints(Qt.ImhSensitiveData | Qt.ImhNoPredictiveText)
@@ -98,46 +100,71 @@ class ParentAccessDialog(QDialog):
         self.reset_field()
         access = self.access
         state = access.state
+        is_live = bool(getattr(access, "is_live", False))
+        custom_msg = str(getattr(access, "last_message", "") or "").strip()
         form = state in ("prompt", "wrong")
         locked = state == "locked"
         uninstall = access.purpose == "uninstall"
         tone, secondary, primary, y = "default", "", "Đóng", 218
-        if form:
+        if state == "verifying":
+            tag, title, tone = "ĐANG XÁC THỰC", "Đang kiểm tra mật khẩu…", "default"
+            body = custom_msg or "Đang xác thực mật khẩu phụ huynh với máy chủ."
+            primary = "Đóng"
+        elif form:
             tag = "MẬT KHẨU"
             title = "Xác thực để gỡ cài đặt" if uninstall else "Xác thực phụ huynh"
-            body = "Vui lòng nhập mật khẩu thử nghiệm của phụ huynh."
+            body = (
+                "Vui lòng nhập mật khẩu tài khoản phụ huynh để tiếp tục."
+                if is_live
+                else "Vui lòng nhập mật khẩu thử nghiệm của phụ huynh."
+            )
             secondary, primary, y = "Hủy", "Tiếp tục" if uninstall else "Xác nhận", 277
             if state == "wrong":
                 title, tone, primary = "Mật khẩu chưa đúng", "danger", "Thử lại"
-                body = "Vui lòng kiểm tra lại mật khẩu."
+                body = custom_msg or "Vui lòng kiểm tra lại mật khẩu."
             self.hint.setText(f"Mật khẩu có ít nhất {access.minimum} ký tự. Còn {access.attempts_left} lần thử.")
         elif locked:
             tag, title, tone = "VUI LÒNG CHỜ", "Tạm khóa xác thực", "warning"
-            body = "Đã nhập sai 5 lần. Vui lòng thử lại sau thời gian bên dưới."
+            body = custom_msg or "Đã nhập sai 5 lần. Vui lòng thử lại sau thời gian bên dưới."
             minutes, seconds = divmod(access.seconds_left, 60)
             self.countdown.setText(f"{minutes:02}:{seconds:02}")
             primary, y = "Quay lại", 249
         elif state == "authenticated":
             tag, title, tone = "ĐÃ XÁC THỰC", "Xác thực thành công", "success"
-            body = "Đã xác thực phụ huynh trong bản mô phỏng. Các cài đặt bảo vệ vẫn được giữ nguyên."
+            body = (
+                custom_msg or "Đã xác thực tài khoản phụ huynh thành công và ghi nhật ký bảo mật."
+                if is_live
+                else "Đã xác thực phụ huynh trong bản mô phỏng. Các cài đặt bảo vệ vẫn được giữ nguyên."
+            )
         elif state == "confirm":
             tag, title, tone = "XÁC NHẬN", "Gỡ cài đặt Familio?", "warning"
-            body = ("Nếu gỡ thật, thiết bị sẽ không còn được Familio quản lý, áp dụng hạn mức và lịch sử dụng. "
-                    "Đây chỉ là mô phỏng.")
+            body = (
+                "Nếu xác nhận gỡ cài đặt, sự kiện sẽ được gửi ngay tới phụ huynh và cấu hình mạng DNS sẽ được khôi phục an toàn."
+                if is_live
+                else "Nếu gỡ thật, thiết bị sẽ không còn được Familio quản lý, áp dụng hạn mức và lịch sử dụng. Đây chỉ là mô phỏng."
+            )
             secondary, primary, y = "Hủy", "Gỡ cài đặt", 227
         elif state == "success":
-            tag, title, tone = "HOÀN TẤT", "Đã mô phỏng gỡ cài đặt", "success"
-            body = "Mô phỏng thành công. Familio vẫn được cài đặt trên thiết bị này."
+            tag, title, tone = "HOÀN TẤT", ("Đã xác thực gỡ cài đặt" if is_live else "Đã mô phỏng gỡ cài đặt"), "success"
+            body = (
+                custom_msg or "Đã xác thực gỡ cài đặt, ghi nhật ký máy chủ và khôi phục cấu hình mạng."
+                if is_live
+                else "Mô phỏng thành công. Familio vẫn được cài đặt trên thiết bị này."
+            )
         elif state == "cancelled":
             tag, title = "ĐÃ HỦY", "Đã hủy gỡ cài đặt"
             body = "Familio vẫn được giữ nguyên trên thiết bị."
         elif state == "failure":
             tag, title, tone = "CÓ LỖI XẢY RA", "Chưa thể gỡ cài đặt", "danger"
-            body = "Mô phỏng gỡ cài đặt thất bại. Vui lòng xác thực lại nếu muốn thử lại."
+            body = (
+                custom_msg or "Không thể hoàn tất yêu cầu gỡ cài đặt. Vui lòng thử lại."
+                if is_live
+                else "Mô phỏng gỡ cài đặt thất bại. Vui lòng xác thực lại nếu muốn thử lại."
+            )
             secondary, primary = "Đóng", "Thử lại"
         elif state == "offline":
             tag, title, tone = "MẤT KẾT NỐI", "Chưa thể xác thực", "danger"
-            body = "Không thể kết nối Agent. Vui lòng kiểm tra kết nối rồi thử lại."
+            body = custom_msg or "Không thể kết nối Agent. Vui lòng kiểm tra kết nối rồi thử lại."
             secondary, primary = "Hủy", "Thử lại"
         else:
             return
@@ -160,6 +187,7 @@ class ParentAccessDialog(QDialog):
         self.secondary.setGeometry(29, y, 197, 41)
         self.primary.setText(primary)
         self.primary.setGeometry(236 if secondary else 29, y, 195 if secondary else 402, 39)
+        self.primary.setEnabled(state != "verifying")
         if form:
             self.password.setFocus()
         elif state == "confirm":

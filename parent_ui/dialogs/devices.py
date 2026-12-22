@@ -100,7 +100,8 @@ class Revoke(Form):
 class Enrollment(Form):
     def __init__(self, page):
         super().__init__(page, "Thêm thiết bị")
-        self.body.addWidget(label("Chọn hồ sơ trẻ để tạo mã ghép đôi."))
+        self.picker_label = label("Chọn hồ sơ trẻ để tạo mã ghép đôi.")
+        self.body.addWidget(self.picker_label)
         self.picker = Dropdown([p.name for p in self.family.profiles], text_width=235)
         self.profiles = list(self.family.profiles)
         self.picker.selected.connect(self.pick)
@@ -176,6 +177,8 @@ class Enrollment(Form):
                 self.family.refresh(self.child_id)
                 self.stop()
                 self.clock.clear()
+                self.picker_label.hide()
+                self.picker.hide()
                 self.set_kind("success")
                 self.notice.setText("Ghép đôi thành công.")
                 self.page.notice.setText("Đã kết nối thiết bị mới.")

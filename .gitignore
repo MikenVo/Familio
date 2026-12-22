@@ -1,5 +1,7 @@
-# Thư mục dữ liệu tạm phục vụ kiểm thử (Unit Test & CLI Test)
+# Thư mục dữ liệu tạm & runtime cục bộ
 .tmp_test/
+.tmp_verify/
+.runtime/
 
 # Python bytecode & cache
 __pycache__/

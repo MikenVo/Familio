@@ -21,9 +21,20 @@ class WeekGrid(QWidget):
         self.setAccessibleName("Lịch sử dụng bảy ngày, mỗi ô 30 phút")
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
 
+    def _resolve_cells(self):
+        live_sched = getattr(self.client, "weekly_schedule", None)
+        if (
+            isinstance(live_sched, list)
+            and len(live_sched) == 7
+            and all(isinstance(row, list) and len(row) == 48 for row in live_sched)
+        ):
+            return tuple(tuple(bool(cell) for cell in row) for row in live_sched)
+        return self.cells
+
     def paintEvent(self, event):
         now = self.client.now
         minutes = now.hour * 60 + now.minute
+        grid_cells = self._resolve_cells()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             font = self.font()
@@ -34,7 +45,7 @@ class WeekGrid(QWidget):
                 x = min(597, 64 + hour * 23)
                 painter.drawText(QRectF(x - 23, 14, 46, 16), Qt.AlignCenter, f"{hour:02}:00")
             font.setPixelSize(10)
-            for day, row in enumerate(self.cells):
+            for day, row in enumerate(grid_cells):
                 y = 43 + day * 37
                 today = day == now.weekday()
                 if today:
@@ -73,6 +84,8 @@ class WeekPage(ReadOnlyPage):
         self.following = label(card, "", "heading", 24, 423, 492, 23)
         label(card, "Lịch chỉ xem", "summary", 535, 427, 120, 20)
         client.minute_changed.connect(self.refresh)
+        client.state_changed.connect(self.refresh)
+        client.changed.connect(self.refresh)
         self.refresh()
 
     def refresh(self):

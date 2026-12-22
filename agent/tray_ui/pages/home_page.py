@@ -64,6 +64,9 @@ class HomePage(QWidget):
             self.slots.append((label(schedule, "", "detail", 52, y - 11, 320, 20),
                                label(schedule, "", "heading", 52, y + 7, 360, 22)))
         client.minute_changed.connect(self.refresh_schedule)
+        client.changed.connect(self.refresh_schedule)
+        client.restriction_changed.connect(self.refresh_schedule)
+        client.state_changed.connect(self.refresh_schedule)
         self.refresh_schedule()
         label(schedule, "Dịch vụ Familio", "summary", 487, 78, 170, 20)
         self.badge = label(schedule, "", "connected", 475, 106, 160, 32, True)
@@ -101,10 +104,21 @@ class HomePage(QWidget):
         self.extra.setText("Yêu cầu đang chờ" if pending else "  Xin thêm 15 phút")
         message = {"outside": "Ngoài khung giờ cho phép", "emergency": "Thiết bị đang tạm khóa",
                    "break": "Đang trong chế độ tạm nghỉ"}.get(self.client.restriction)
-        if self.client.remaining == 0 and self.client.restriction not in ("emergency", "break"):
+        if not message and getattr(self.client, "lock_active", False):
+            lock_r = str(getattr(self.client, "lock_reason", "") or "")
+            if lock_r in ("outside_schedule", "schedule_restricted"):
+                message = "Ngoài khung giờ cho phép"
+            elif lock_r == "quota_exceeded":
+                message = "Đã hết thời gian hôm nay"
+            else:
+                message = "Thiết bị đang tạm khóa"
+        elif self.client.remaining == 0 and self.client.quota > 0 and self.client.restriction not in ("emergency", "break"):
             message = "Đã hết thời gian hôm nay"
-        elif self.client.remaining <= 600 and self.client.restriction not in ("emergency", "break"):
+        elif 0 < self.client.remaining <= 600 and self.client.restriction not in ("emergency", "break"):
             message = "Sắp đến giờ nghỉ rồi nhé!"
+        elif not message and getattr(self.client, "is_idle", False):
+            message = "Đang tạm nghỉ (không thao tác)"
         elif not message and self.client.request_state == "approved":
-            message = "Bố mẹ đã thêm 15 phút!"
+            granted = getattr(self.client, "last_granted_minutes", 15) or 15
+            message = f"Bố mẹ đã thêm {granted} phút!"
         self.message.setText(message or "Em đang làm rất tốt!")

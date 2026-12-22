@@ -168,6 +168,7 @@ class WsClient:
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         on_connected: Callable[[], None] | None = None,
         on_ack_sent: Callable[[dict[str, Any]], None] | None = None,
+        on_server_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.auth_manager: AuthManager = auth_manager
         self.command_dispatcher: CommandDispatcher = command_dispatcher
@@ -190,6 +191,7 @@ class WsClient:
 
         self.on_connected: Callable[[], None] | None = on_connected
         self.on_ack_sent: Callable[[dict[str, Any]], None] | None = on_ack_sent
+        self.on_server_event: Callable[[dict[str, Any]], None] | None = on_server_event
 
         self._stop_requested: bool = False
         self._current_ws: Any = None
@@ -311,6 +313,14 @@ class WsClient:
             await ws.send(json.dumps(pong_packet, ensure_ascii=False))
             self.json_pongs_sent += 1
             logger.debug("[WS PONG] Đã phản hồi khung JSON PING từ Server.")
+            return None
+
+        if msg_type == "EVENT":
+            if self.on_server_event is not None:
+                try:
+                    self.on_server_event(payload)
+                except Exception as exc:
+                    logger.debug("Lỗi xử lý gói EVENT từ Server: %s", exc)
             return None
 
         if msg_type != "COMMAND" or payload.get("command_id") is None:

@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import math
 import platform
 import socket
+from time import monotonic
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from .mock_dashboard import Budget, DashboardSample
-from .mock_parent_access import MockParentAccess
 from .mock_records import Application, Change, Notice
 from .pages.overview import GROUP_NAMES, LOCK_REASONS, allowed_time
 
@@ -39,6 +40,227 @@ _WEB_CATEGORY_LABELS: dict[str, str] = {
     "uncategorized": "Chưa phân loại",
 }
 
+_AUDIT_ACTION_LABELS: dict[str, tuple[str, str]] = {
+    "UPDATE_POLICY": ("Hạn mức", "Cập nhật chính sách bảo vệ"),
+    "DECIDE_UNLOCK_REQUEST": ("Xin giờ", "Phản hồi yêu cầu thêm thời gian"),
+    "DISPATCH_COMMAND": ("Thiết bị", "Gửi lệnh điều khiển từ xa"),
+    "ADMIN_DISPATCH": ("Thiết bị", "Gửi lệnh quản trị"),
+    "CREATE_ENROLL_CODE": ("Thiết bị", "Tạo mã ghép đôi thiết bị"),
+    "REVOKE_DEVICE": ("Thiết bị", "Thu hồi thiết bị"),
+    "WIPE_CHILD_DATA": ("Dữ liệu", "Xóa dữ liệu hoạt động (F3)"),
+    "CLOCK_SKEW_DETECTED": ("Bảo mật", "Phát hiện lệch đồng hồ hệ thống"),
+    "PARENT_VERIFY_DEVICE": ("Bảo mật", "Xác thực phụ huynh trên máy trẻ"),
+    "PARENT_VERIFY_FAILED": ("Bảo mật", "Nhập sai mật khẩu phụ huynh"),
+    "UNINSTALL_REQUESTED": ("Bảo mật", "Xác thực gỡ cài đặt Familio"),
+    "CREATE_CHILD": ("Hồ sơ", "Tạo hồ sơ trẻ"),
+}
+
+
+def _summarize_json_field(raw: Any) -> str:
+    if raw is None or raw == "":
+        return "—"
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return "—"
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return text[:80]
+    else:
+        parsed = raw
+    if isinstance(parsed, dict):
+        if "policy_version" in parsed:
+            ver = parsed.get("policy_version")
+            dq = parsed.get("daily_quota_min")
+            if isinstance(dq, dict):
+                return f"v{ver} ({dq.get('weekday', '?')}p / {dq.get('weekend', '?')}p)"
+            return f"Phiên bản v{ver}"
+        if "status" in parsed and "granted_minutes" in parsed:
+            st = parsed.get("status")
+            mins = parsed.get("granted_minutes")
+            return f"{st} (+{mins} phút)" if mins else str(st)
+        if "type" in parsed:
+            return str(parsed.get("type"))
+        parts = [f"{k}={v}" for k, v in list(parsed.items())[:3]]
+        return ", ".join(parts)[:80] or "—"
+    return str(parsed)[:80]
+
+
+class LiveParentAccess(QObject):
+    """Real parent password verification & uninstall flow routed through Agent IPC -> OGK-Server."""
+
+    is_live = True
+    updated = Signal()
+    uninstall_event = Signal(str)
+    minimum = 10
+    limit = 5
+    lock_seconds = 15 * 60
+
+    def __init__(self, client: "LiveDashboardClient"):
+        super().__init__(client)
+        self.client = client
+        self.state = "idle"
+        self.purpose: str | None = None
+        self.attempts_left = self.limit
+        self.deadline: float | None = None
+        self.seconds_left = 0
+        self.last_message = ""
+        self._verified_password: str | None = None
+        self._pending_confirm = False
+        client.timer.timeout.connect(self.refresh)
+        client.state_changed.connect(self.connection_changed)
+
+    def _set(self, state: str, message: str = ""):
+        self.state = state
+        self.last_message = message
+        self.updated.emit()
+
+    def refresh(self):
+        if self.deadline is None:
+            return
+        seconds = max(0, math.ceil(self.deadline - monotonic()))
+        if seconds == self.seconds_left:
+            return
+        self.seconds_left = seconds
+        if not seconds:
+            self.deadline = None
+            self.attempts_left = self.limit
+            if self.state == "locked":
+                self._set("prompt" if self.client.connected else "offline")
+        elif self.state == "locked":
+            self.updated.emit()
+
+    def connection_changed(self):
+        if not self.client.connected and self.state in ("prompt", "wrong", "confirm", "verifying"):
+            self._verified_password = None
+            self._pending_confirm = False
+            self._set("offline", "Mất kết nối tới Familio Agent.")
+
+    def begin(self, purpose: str):
+        if purpose not in ("manage", "uninstall"):
+            raise ValueError("Thao tác không hợp lệ")
+        self.refresh()
+        self.purpose = purpose
+        self._verified_password = None
+        self._pending_confirm = False
+        if not self.client.connected:
+            self._set("offline", "Chưa kết nối tới dịch vụ bảo vệ Familio Agent.")
+        else:
+            self._set("locked" if self.deadline is not None else "prompt")
+
+    def submit(self, password: str):
+        if self.state not in ("prompt", "wrong"):
+            return
+        if not self.client.connected:
+            self._set("offline", "Mất kết nối tới Familio Agent.")
+            return
+        if not password or len(password) < self.minimum:
+            self._set("wrong", f"Mật khẩu phụ huynh phải có ít nhất {self.minimum} ký tự.")
+            return
+        self._verified_password = password if self.purpose == "uninstall" else None
+        self._pending_confirm = False
+        self._set("verifying", "Đang xác thực mật khẩu phụ huynh với máy chủ…")
+        sent = self.client.ipc.request(
+            "verify_parent_password",
+            {
+                "password": password,
+                "purpose": self.purpose or "manage",
+                "confirm_uninstall": False,
+            },
+        )
+        if not sent:
+            self._verified_password = None
+            self._set("offline", "Không thể gửi yêu cầu tới Familio Agent.")
+
+    def confirm_uninstall(self):
+        if self.state != "confirm" or self.purpose != "uninstall":
+            return
+        if not self.client.connected or not self._verified_password:
+            self._verified_password = None
+            self._set("offline", "Phiên xác thực đã hết. Vui lòng thử lại.")
+            return
+        pwd = self._verified_password
+        self._verified_password = None
+        self._pending_confirm = True
+        self._set("verifying", "Đang ghi nhận yêu cầu gỡ cài đặt và khôi phục cấu hình mạng…")
+        sent = self.client.ipc.request(
+            "verify_parent_password",
+            {
+                "password": pwd,
+                "purpose": "uninstall",
+                "confirm_uninstall": True,
+            },
+        )
+        if not sent:
+            self._pending_confirm = False
+            self._set("failure", "Không thể kết nối Familio Agent để hoàn tất gỡ cài đặt.")
+
+    def handle_ipc_response(self, ok: bool, body: dict[str, Any]):
+        if self.state != "verifying":
+            return
+        if ok:
+            self.attempts_left = self.limit
+            self.deadline = None
+            self.seconds_left = 0
+            if self._pending_confirm:
+                self._pending_confirm = False
+                self._verified_password = None
+                self._set("success", "Đã xác thực gỡ cài đặt, ghi nhật ký máy chủ và khôi phục DNS.")
+                self.uninstall_event.emit("success")
+                self.client.refresh_records()
+            elif self.purpose == "uninstall":
+                self._set("confirm")
+            else:
+                self._verified_password = None
+                self._set("authenticated", "Đã xác thực mật khẩu phụ huynh thật và ghi nhật ký.")
+                self.client.refresh_records()
+            return
+
+        self._verified_password = None
+        was_confirm = self._pending_confirm
+        self._pending_confirm = False
+        code = str(body.get("code") or "INVALID_CREDENTIALS")
+        msg = str(body.get("message") or "Xác thực thất bại.")
+        if code in ("SERVER_UNREACHABLE", "DISCONNECTED"):
+            self._set("failure" if was_confirm else "offline", msg)
+            if was_confirm:
+                self.uninstall_event.emit("failure")
+            return
+        if code == "ACCOUNT_LOCKED":
+            retry = max(1, int(body.get("retry_after") or self.lock_seconds))
+            self.attempts_left = 0
+            self.deadline = monotonic() + retry
+            self.seconds_left = retry
+            self._set("locked", msg)
+            return
+        if "attempts_left" in body:
+            self.attempts_left = max(0, int(body["attempts_left"]))
+        else:
+            self.attempts_left = max(0, self.attempts_left - 1)
+        if self.attempts_left <= 0:
+            self.deadline = monotonic() + self.lock_seconds
+            self.seconds_left = self.lock_seconds
+            self._set("locked", msg)
+        else:
+            self._set("wrong", msg)
+
+    def cancel(self):
+        self._verified_password = None
+        self._pending_confirm = False
+        if self.state == "confirm":
+            self._set("cancelled")
+            self.uninstall_event.emit("cancelled")
+        else:
+            self.finish()
+
+    def finish(self):
+        self._verified_password = None
+        self._pending_confirm = False
+        self.purpose = None
+        self.state = "idle"
+        self.last_message = ""
+
 
 class LiveDashboardClient(QObject):
     """Reactive view-model over AgentClient matching DashboardWindow's interface 100%."""
@@ -55,6 +277,7 @@ class LiveDashboardClient(QObject):
     alert_event = Signal(str, object)
     sync_status_changed = Signal(str)
     enroll_finished = Signal(bool, object)
+    notify_tray = Signal(str, str)
 
     def __init__(self, ipc_client, parent=None, now=datetime.now):
         super().__init__(parent)
@@ -75,10 +298,17 @@ class LiveDashboardClient(QObject):
         )
         self.policy_version = "—"
         self.quota = 0
+        self.weekday_quota_sec = 0
+        self.weekend_quota_sec = 0
+        self.weekly_schedule: list[list[int]] | None = None
         self.used = 0
         self.remaining = 0
         self.budgets: tuple[Budget, ...] = ()
         self._active_apps: list[str] = []
+        self._today_apps: list[dict[str, Any]] = []
+        self._today_domains: list[dict[str, Any]] = []
+        self._server_changes: tuple[Change, ...] = ()
+        self._local_changes: tuple[Change, ...] = ()
         self.changes: tuple[Change, ...] = ()
         self.notices: tuple[Notice, ...] = ()
         self.unread: set[int] = set()
@@ -105,11 +335,12 @@ class LiveDashboardClient(QObject):
         self._sync_busy = False
         self._enroll_busy = False
         self.revoked = False
+        self._last_records_poll_mono = 0.0
 
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
-        self.parent_access = MockParentAccess(self)
+        self.parent_access = LiveParentAccess(self)
         self.timer.start(1000)
 
         self.ipc.connection_changed.connect(self._on_connection)
@@ -141,6 +372,15 @@ class LiveDashboardClient(QObject):
         self.now = now
         if minute_changed:
             self.minute_changed.emit()
+        if self._ipc_connected and (monotonic() - self._last_records_poll_mono) >= 15.0:
+            self.refresh_records()
+
+    def refresh_records(self):
+        if not self._ipc_connected:
+            return
+        self._last_records_poll_mono = monotonic()
+        self.ipc.request("get_today_activity", {})
+        self.ipc.request("get_audit_logs", {"limit": 50})
 
     def set_state(self, state: str):
         if state == "ready" and not self._ipc_connected:
@@ -149,6 +389,7 @@ class LiveDashboardClient(QObject):
             return
         if state == "ready" and self._ipc_connected:
             self.force_sync()
+            self.refresh_records()
         self.state = state if state in ("loading", "offline", "error", "empty") else "ready"
         self.state_changed.emit()
 
@@ -163,6 +404,12 @@ class LiveDashboardClient(QObject):
             self.last_sync = self._now()
             self.state = "ready"
             self.state_changed.emit()
+            self.refresh_records()
+
+    def _rebuild_changes(self):
+        merged = list(self._local_changes) + list(self._server_changes)
+        merged.sort(key=lambda c: c.when, reverse=True)
+        self.changes = tuple(merged[:80])
 
     def _on_response(self, action: str, frame: dict[str, Any]):
         ok = bool(frame.get("ok"))
@@ -176,6 +423,54 @@ class LiveDashboardClient(QObject):
             elif self._ipc_connected:
                 self.state = "error"
                 self.state_changed.emit()
+            return
+
+        if action == "get_today_activity":
+            if ok:
+                ver = body.get("policy_version")
+                if ver is not None and int(ver) > 0:
+                    self.policy_version = f"v{int(ver)}"
+                dq = body.get("daily_quota_min")
+                if isinstance(dq, dict):
+                    self.weekday_quota_sec = max(0, int(dq.get("weekday") or 0) * 60)
+                    self.weekend_quota_sec = max(0, int(dq.get("weekend") or 0) * 60)
+                sched = body.get("weekly_schedule")
+                if isinstance(sched, list) and len(sched) == 7:
+                    self.weekly_schedule = sched
+                apps = body.get("apps")
+                if isinstance(apps, list):
+                    self._today_apps = [a for a in apps if isinstance(a, dict)]
+                domains = body.get("domains")
+                if isinstance(domains, list):
+                    self._today_domains = [d for d in domains if isinstance(d, dict)]
+                self.state_changed.emit()
+                self.changed.emit(self.remaining)
+            return
+
+        if action == "get_audit_logs":
+            if ok:
+                raw_logs = body.get("audit_logs")
+                if isinstance(raw_logs, list):
+                    parsed: list[Change] = []
+                    for item in raw_logs:
+                        if not isinstance(item, dict):
+                            continue
+                        act_code = str(item.get("action") or "")
+                        kind, act_label = _AUDIT_ACTION_LABELS.get(act_code, ("Hệ thống", act_code or "Thay đổi"))
+                        actor = str(item.get("actor_name") or item.get("actor_role") or "Phụ huynh")
+                        ts_val = int(item.get("created_at") or 0)
+                        when = datetime.fromtimestamp(ts_val) if ts_val > 0 else self._now()
+                        ip_str = str(item.get("ip_address") or "—")
+                        before = _summarize_json_field(item.get("old_value_json"))
+                        after = _summarize_json_field(item.get("new_value_json"))
+                        parsed.append(Change(kind, act_label, actor, when, ip_str, before, after))
+                    self._server_changes = tuple(parsed)
+                    self._rebuild_changes()
+                    self.state_changed.emit()
+            return
+
+        if action == "verify_parent_password":
+            self.parent_access.handle_ipc_response(ok, body)
             return
 
         if action == "request_extra_time":
@@ -199,10 +494,11 @@ class LiveDashboardClient(QObject):
             msg = str(body.get("message") or ("Đã đồng bộ chính sách." if ok else "Không thể đồng bộ."))
             if ok:
                 ver = body.get("policy_version")
-                if ver is not None:
-                    self.policy_version = f"v{ver}"
+                if ver is not None and int(ver) > 0:
+                    self.policy_version = f"v{int(ver)}"
                 self.last_sync = self._now()
                 self.state_changed.emit()
+                self.refresh_records()
             self.sync_status_changed.emit(msg)
             return
 
@@ -212,18 +508,14 @@ class LiveDashboardClient(QObject):
                 self.revoked = False
                 dev_id = str(body.get("device_id") or "—")
                 when = self._now()
-                self.add_notice(
-                    Notice(
-                        "Ghép đôi thiết bị thành công",
-                        str(body.get("message") or f"Thiết bị đã kích hoạt ({dev_id})."),
-                        when,
-                        "check",
-                    )
-                )
+                msg = str(body.get("message") or f"Thiết bị đã kích hoạt ({dev_id}).")
+                self.add_notice(Notice("Ghép đôi thiết bị thành công", msg, when, "check"))
                 self._add_change(
                     Change("Thiết bị", "Ghép đôi thiết bị", "Phụ huynh", when, "—", "Chưa ghép đôi", dev_id)
                 )
+                self.notify_tray.emit("Ghép đôi thiết bị thành công", msg)
                 self.enroll_finished.emit(True, dict(body))
+                self.refresh_records()
             else:
                 self.enroll_finished.emit(
                     False,
@@ -298,6 +590,10 @@ class LiveDashboardClient(QObject):
             self.state_changed.emit()
         self.changed.emit(self.remaining)
         if old_restriction != self.restriction:
+            if self.restriction == "break":
+                msg = "Chế độ tạm nghỉ / nới hạn chế đang bật. Các giới hạn tạm thời được nới lỏng."
+                self.add_notice(Notice("Chế độ tạm nghỉ", msg, self.now, "time_active"))
+                self.notify_tray.emit("Chế độ tạm nghỉ", msg)
             self.restriction_changed.emit(self.restriction)
 
     def _on_event(self, frame: dict[str, Any]):
@@ -314,19 +610,42 @@ class LiveDashboardClient(QObject):
         if kind == "quota_warning":
             rem_min = int(data.get("remaining_min") or 0)
             threshold = rem_min * 60 if rem_min in (10, 5, 1) else (0 if rem_min <= 0 else 60)
+            msg = str(data.get("message") or f"Bạn chỉ còn {rem_min} phút sử dụng máy tính hôm nay.")
             self.warning.emit(threshold)
+            self.notify_tray.emit("Cảnh báo thời gian sử dụng", msg)
             return
 
         if kind == "lock_countdown":
             msg = str(data.get("message") or "Máy sắp tự động khóa.")
             self.add_notice(Notice("Máy sắp khóa", msg, when, "lock"))
             self.alert_event.emit("lock_countdown", dict(data))
+            self.notify_tray.emit("Máy sắp khóa", msg)
+            return
+
+        if kind == "device_unlocked":
+            msg = str(data.get("message") or "Phụ huynh đã mở khóa thiết bị. Em có thể tiếp tục sử dụng.")
+            self.add_notice(Notice("Thiết bị đã được mở khóa", msg, when, "check"))
+            self.alert_event.emit("device_unlocked", dict(data))
+            self.notify_tray.emit("Thiết bị đã được mở khóa", msg)
+            self.refresh_records()
+            return
+
+        if kind == "data_wiped":
+            msg = str(data.get("message") or "Phụ huynh đã xóa lịch sử hoạt động cục bộ trên thiết bị.")
+            self._today_apps = []
+            self._today_domains = []
+            self.add_notice(Notice("Đã xóa dữ liệu hoạt động", msg, when, "shield"))
+            self.alert_event.emit("data_wiped", dict(data))
+            self.notify_tray.emit("Đã xóa dữ liệu hoạt động", msg)
+            self.refresh_records()
+            self.changed.emit(self.remaining)
             return
 
         if kind == "group_warning":
             msg = str(data.get("message") or "Nhóm ứng dụng sắp hết hạn mức hôm nay.")
             self.add_notice(Notice("Sắp hết hạn mức nhóm", msg, when, "time_active"))
             self.alert_event.emit("group_warning", dict(data))
+            self.notify_tray.emit("Sắp hết hạn mức nhóm", msg)
             return
 
         if kind == "app_blocked":
@@ -336,6 +655,7 @@ class LiveDashboardClient(QObject):
             msg = str(data.get("message") or f"{app_name} đã bị đóng ({reason_vi}).")
             self.add_notice(Notice(f"Ứng dụng {app_name} bị đóng", msg, when, "shield"))
             self.alert_event.emit("app_blocked", {**data, "reason_text": reason_vi})
+            self.notify_tray.emit(f"Ứng dụng {app_name} bị đóng", msg)
             return
 
         if kind in ("blocked_domain", "domain_blocked"):
@@ -348,6 +668,7 @@ class LiveDashboardClient(QObject):
                 "blocked_domain",
                 {**data, "domain": domain, "category_label": cat_vi},
             )
+            self.notify_tray.emit(f"Trang web {domain} bị chặn", msg)
             return
 
         if kind == "extra_time_result":
@@ -366,14 +687,8 @@ class LiveDashboardClient(QObject):
             self.last_granted_minutes = granted if approved else 0
             self.reason = ""
             self.request_state = "approved" if approved else "rejected"
-            self.add_notice(
-                Notice(
-                    "Yêu cầu thêm thời gian được duyệt" if approved else "Yêu cầu thêm thời gian bị từ chối",
-                    msg,
-                    when,
-                    "check" if approved else "bell",
-                )
-            )
+            title_txt = "Yêu cầu thêm thời gian được duyệt" if approved else "Yêu cầu thêm thời gian bị từ chối"
+            self.add_notice(Notice(title_txt, msg, when, "check" if approved else "bell"))
             self._add_change(
                 Change(
                     "Xin giờ",
@@ -385,20 +700,25 @@ class LiveDashboardClient(QObject):
                     f"Duyệt +{granted} phút" if approved else "Từ chối",
                 )
             )
+            self.notify_tray.emit(title_txt, msg)
             self.request_changed.emit(self.request_state)
+            self.refresh_records()
             return
 
         if kind == "policy_updated":
             ver = data.get("policy_version")
             prev = self.policy_version
-            if ver is not None:
-                self.policy_version = f"v{ver}"
-            msg = str(data.get("message") or f"Chính sách đã được cập nhật ({self.policy_version}).")
+            if ver is not None and int(ver) > 0:
+                self.policy_version = f"v{int(ver)}"
+            msg = str(data.get("message") or f"Chính sách bảo vệ đã được phụ huynh cập nhật ({self.policy_version}).")
             self.add_notice(Notice("Chính sách đã cập nhật", msg, when, "time_active"))
             self._add_change(
                 Change("Hạn mức", "Cập nhật chính sách", "Phụ huynh", when, "—", prev, self.policy_version)
             )
+            self.alert_event.emit("policy_updated", {**data, "message": msg, "policy_version": self.policy_version})
+            self.notify_tray.emit("Chính sách đã cập nhật", msg)
             self.state_changed.emit()
+            self.refresh_records()
             return
 
         if kind == "device_revoked":
@@ -412,6 +732,7 @@ class LiveDashboardClient(QObject):
                 Change("Thiết bị", "Thu hồi thiết bị", "Phụ huynh", when, "—", "Đang kích hoạt", "Đã thu hồi")
             )
             self.alert_event.emit("device_revoked", dict(data))
+            self.notify_tray.emit("Thiết bị đã bị thu hồi", msg)
             self.state_changed.emit()
 
     def request_extra(self, reason: str, minutes: int = 15):
@@ -465,7 +786,8 @@ class LiveDashboardClient(QObject):
         self.notices_changed.emit()
 
     def _add_change(self, change: Change):
-        self.changes = (change,) + self.changes
+        self._local_changes = (change,) + self._local_changes[:30]
+        self._rebuild_changes()
         self.state_changed.emit()
 
     def mark_read(self, index=None):
@@ -479,22 +801,39 @@ class LiveDashboardClient(QObject):
 
     def applications(self) -> list[Application]:
         apps: list[Application] = []
+        seen: set[str] = set()
+        for item in self._today_apps:
+            name = str(item.get("name") or "").strip()
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            secs = max(0, int(item.get("duration_sec") or 0))
+            apps.append(Application(name, "", "Ứng dụng hôm nay", "activity", secs))
         for name in self._active_apps:
-            apps.append(Application(name, "", "Đang theo dõi", "activity", 0))
+            if name.lower() not in seen:
+                seen.add(name.lower())
+                apps.append(Application(name, "", "Đang mở", "activity", 0))
         if not apps and self.budgets:
             for b in self.budgets:
                 if b.used > 0:
                     apps.append(Application(b.name, "", b.name, b.asset, b.used))
         return apps
 
+    def domains(self) -> list[dict[str, Any]]:
+        return list(self._today_domains)
+
     def slots(self):
         if not self._ipc_connected:
             return "Đang kết nối dịch vụ bảo vệ...", None, "Chưa có dữ liệu"
-        if self.lock_active:
-            reason = LOCK_REASONS.get(self.lock_reason, "Thiết bị đang khóa")
-            return reason, 0, self.next_text()
         if self.fail_open_active:
             return "Tạm nới hạn chế (ngoại tuyến > 4 ngày)", None, "Theo lịch phụ huynh"
+        if self.lock_active:
+            if self.lock_reason in ("outside_schedule", "schedule_restricted"):
+                return "Ngoài khung giờ cho phép", 1, self.next_text()
+            if self.lock_reason == "quota_exceeded":
+                return "Đã hết hạn mức sử dụng hôm nay", 1, self.next_text()
+            reason = LOCK_REASONS.get(self.lock_reason, self.lock_reason or "Thiết bị đang tạm khóa")
+            return reason, 0, "Chờ phụ huynh mở khóa"
         if self.is_idle:
             return "Đang nghỉ (không thao tác)", None, "Tiếp tục khi thao tác lại"
         if self.is_counting:

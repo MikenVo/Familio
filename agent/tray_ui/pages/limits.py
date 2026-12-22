@@ -63,6 +63,7 @@ class QuotaPage(ReadOnlyPage):
         label(today, "Hạn mức được phụ huynh thiết lập và chỉ có thể xem.", "detail", 24, 112, 620, 20)
         self.week = self.card(32, 414, 672, 190, "Hạn mức trong tuần")
         self.badge(self.week, 574, 16)
+        self.week_labels = []
         for y, title, days, seconds in (
             (55, "Ngày trong tuần", "Thứ Hai – Thứ Sáu", client.sample.quota),
             (124, "Cuối tuần", "Thứ Bảy – Chủ Nhật", client.sample.weekend),
@@ -70,8 +71,9 @@ class QuotaPage(ReadOnlyPage):
             label(self.week, "", "divider", 24, y, 624, 1)
             label(self.week, title, "rowTitle", 24, y + 14, 270, 22)
             label(self.week, days, "detail", 24, y + 37, 270, 20)
-            label(self.week, duration(seconds) + " / ngày", "heading", 506, y + 24, 162, 22)
+            self.week_labels.append(label(self.week, duration(seconds) + " / ngày", "heading", 506, y + 24, 162, 22))
         client.changed.connect(self.refresh)
+        client.state_changed.connect(self.refresh)
         self.refresh()
 
     def refresh(self):
@@ -85,6 +87,11 @@ class QuotaPage(ReadOnlyPage):
         self.bar.setValue(c.used)
         self.used.setText(f"Đã dùng {used}")
         self.left.setText(f"Còn {left}")
+        wd_sec = getattr(c, "weekday_quota_sec", 0) or c.sample.quota
+        we_sec = getattr(c, "weekend_quota_sec", 0) or c.sample.weekend
+        if len(self.week_labels) == 2:
+            self.week_labels[0].setText(duration(wd_sec) + " / ngày")
+            self.week_labels[1].setText(duration(we_sec) + " / ngày")
 
 
 class BudgetPage(ReadOnlyPage):

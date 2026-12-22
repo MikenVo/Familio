@@ -5,8 +5,10 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QTableWidget, QTableWidgetItem
 
 LOCK_REASONS = {
-    "quota_exceeded": "Hết thời gian sử dụng",
-    "outside_schedule": "Ngoài lịch sử dụng",
+    "quota_exceeded": "Hết thời gian sử dụng hôm nay",
+    "outside_schedule": "Ngoài khung giờ cho phép",
+    "schedule_restricted": "Ngoài khung giờ cho phép",
+    "parent_lock": "Khóa khẩn cấp từ phụ huynh",
 }
 GROUP_NAMES = {"games": "Trò chơi", "creative": "Sáng tạo", "study": "Học tập"}
 

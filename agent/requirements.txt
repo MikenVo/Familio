@@ -19,6 +19,3 @@ websockets>=12.0
 
 # Máy chủ Local DNS Proxy lọc tên miền, chặn DoH & cưỡng chế SafeSearch
 dnslib>=0.9.24
-
-# Bộ kiểm thử tự động cho Agent
-pytest>=8.0.0

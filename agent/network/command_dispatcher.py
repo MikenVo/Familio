@@ -338,6 +338,18 @@ class CommandDispatcher:
             self.execution_counts["SYNC_POLICY"] = (
                 self.execution_counts.get("SYNC_POLICY", 0) + 1
             )
+            if (
+                isinstance(sync_res, dict)
+                and sync_res.get("skipped")
+                and self.pipe_server is not None
+                and hasattr(self.pipe_server, "push_policy_updated")
+            ):
+                try:
+                    self.pipe_server.push_policy_updated(
+                        policy_version=int(sync_res.get("policy_version") or latest_ver or 0),
+                    )
+                except Exception:
+                    pass
             ver_suffix = f" (version={latest_ver})" if latest_ver is not None else ""
             return "EXECUTED", f"Synchronized policy immediately{ver_suffix}"
 
@@ -445,6 +457,17 @@ class CommandDispatcher:
             self.execution_counts["UNLOCK"] = (
                 self.execution_counts.get("UNLOCK", 0) + 1
             )
+            if self.pipe_server is not None and hasattr(
+                self.pipe_server, "push_device_unlocked"
+            ):
+                try:
+                    self.pipe_server.push_device_unlocked(reason=reason)
+                except Exception as exc:
+                    logger.debug(
+                        "Không thể đẩy sự kiện device_unlocked sang Tray UI (command_id=%s): %s",
+                        command_id,
+                        exc,
+                    )
             detail_msg = (
                 "[SAFE_MODE] Workstation unlocked"
                 if self.safe_mode
@@ -489,6 +512,17 @@ class CommandDispatcher:
             self.execution_counts["WIPE_LOCAL_DATA"] = (
                 self.execution_counts.get("WIPE_LOCAL_DATA", 0) + 1
             )
+            if self.pipe_server is not None and hasattr(
+                self.pipe_server, "push_data_wiped"
+            ):
+                try:
+                    self.pipe_server.push_data_wiped(deleted_events=deleted_events)
+                except Exception as exc:
+                    logger.debug(
+                        "Không thể đẩy sự kiện data_wiped sang Tray UI (command_id=%s): %s",
+                        command_id,
+                        exc,
+                    )
             return (
                 "EXECUTED",
                 f"Wiped local activity data and caches (deleted_events={deleted_events})",

@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QMainWindow, QScrollArea, QStackedWidget, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QMainWindow, QScrollArea, QStackedWidget, QWidget
 
 from .components.dashboard import Picture, label
 from .components.sidebar import Sidebar
@@ -83,10 +83,17 @@ class MainWindow(QMainWindow):
 
         if hasattr(self.client, "sync_status_changed"):
             self.client.sync_status_changed.connect(self._on_sync_status)
+        if hasattr(self.client, "notify_tray"):
+            self.client.notify_tray.connect(self._on_tray_notification)
 
     def _on_sync_status(self, message: str):
         if self.tray and not self.isVisible():
             self.tray.notify("Đồng bộ chính sách", message)
+
+    def _on_tray_notification(self, title: str, message: str):
+        QApplication.beep()
+        if self.tray:
+            self.tray.notify(title, message)
 
     def force_sync(self):
         if hasattr(self.client, "force_sync"):

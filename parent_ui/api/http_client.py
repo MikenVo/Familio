@@ -203,6 +203,7 @@ class HttpClient:
             if base_url is not None
             else os.getenv("FAMILIO_SERVER_URL", DEFAULT_SERVER_URL)
         ).strip().rstrip("/")
+        self.ca_cert = ca_cert
         verify = True if transport is not None else _build_ssl_verify(ca_cert)
         self._http = httpx.Client(
             base_url=self.base_url,
@@ -219,6 +220,10 @@ class HttpClient:
 
     def close(self) -> None:
         self._http.close()
+
+    def session_cookie(self) -> str:
+        """Return current ogk_session cookie value for authenticating /api/v1/ws/parent."""
+        return str(self._http.cookies.get("ogk_session") or "")
 
     def _request(
         self,
@@ -554,6 +559,9 @@ class HttpClient:
             groups={},
             apps=apps_map,
             devices=devices_map,
+            domains=list(data.get("top_domains", [])),
+            blocked_summary=dict(data.get("blocked_summary", {})),
+            unlock_requests=list(data.get("unlock_requests", [])),
         )
 
     def export_report_csv(self, child_id: int, days: int = 7) -> str:

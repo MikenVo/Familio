@@ -582,6 +582,10 @@ class FamilioAgentDaemon:
                     self.ipc_server = self._injected_ipc_server
                     if getattr(self.ipc_server, "on_enroll", None) is None:
                         self.ipc_server.on_enroll = self.enroll_online
+                    if getattr(self.ipc_server, "on_verify_parent", None) is None:
+                        self.ipc_server.on_verify_parent = self.verify_parent_password_online
+                    if getattr(self.ipc_server, "on_get_audit_logs", None) is None:
+                        self.ipc_server.on_get_audit_logs = self.fetch_audit_logs_online
                 else:
                     tcp_addr = (
                         ("127.0.0.1", self.ipc_port)
@@ -597,6 +601,8 @@ class FamilioAgentDaemon:
                         sync_client=self.sync_client,
                         coordinator=self.coordinator,
                         on_enroll=self.enroll_online,
+                        on_verify_parent=self.verify_parent_password_online,
+                        on_get_audit_logs=self.fetch_audit_logs_online,
                         tcp_address=tcp_addr,
                     )
 
@@ -704,6 +710,107 @@ class FamilioAgentDaemon:
                 "child_id": int(enroll_res.get("child_id") or 0),
                 "server_url": target_url,
             }
+
+    def fetch_audit_logs_online(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Lấy nhật ký thay đổi thật của trẻ từ Server qua GET /api/v1/device/audit-logs."""
+        if self.auth_manager is None or not self.auth_manager.is_enrolled:
+            return []
+        resp = self.auth_manager.request("GET", f"/api/v1/device/audit-logs?limit={int(limit)}")
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        return list(data.get("audit_logs", [])) if isinstance(data, dict) else []
+
+    def verify_parent_password_online(
+        self,
+        password: str,
+        purpose: str = "manage",
+        confirm_uninstall: bool = False,
+    ) -> dict[str, Any]:
+        """Xác thực mật khẩu phụ huynh thật qua Server (POST /api/v1/device/verify-parent)."""
+        if self.auth_manager is None or not self.auth_manager.is_enrolled:
+            return {
+                "ok": False,
+                "error_code": "SERVER_UNREACHABLE",
+                "message": "Thiết bị chưa ghép đôi với máy chủ để xác thực mật khẩu phụ huynh.",
+            }
+        import json as _json
+
+        body_bytes = _json.dumps(
+            {
+                "password": password,
+                "purpose": purpose,
+                "confirm_uninstall": bool(confirm_uninstall),
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        try:
+            resp = self.auth_manager.request(
+                "POST",
+                "/api/v1/device/verify-parent",
+                content=body_bytes,
+            )
+        except Exception as exc:
+            err_name = type(exc).__name__
+            if err_name == "RateLimitedError":
+                retry = int(getattr(exc, "retry_after_sec", 900) or 900)
+                return {
+                    "ok": False,
+                    "error_code": "ACCOUNT_LOCKED",
+                    "message": f"Quá 5 lần sai mật khẩu. Vui lòng thử lại sau {retry} giây.",
+                    "retry_after": retry,
+                }
+            raise
+
+        if resp.status_code == 200:
+            data = resp.json()
+            if purpose == "uninstall" and confirm_uninstall:
+                logger.warning("[UNINSTALL] Phụ huynh đã xác thực gỡ cài đặt -> khôi phục DNS nếu cần.")
+                if self.dns_manager is not None and self._dns_applied and not self._dns_restored:
+                    try:
+                        self.dns_manager.restore_dns()
+                        self._dns_restored = True
+                        self._dns_applied = False
+                    except Exception:
+                        pass
+            return {"ok": True, **data}
+
+        try:
+            err_data = resp.json()
+        except Exception:
+            err_data = {}
+        out: dict[str, Any] = {
+            "ok": False,
+            "error_code": str(err_data.get("error_code") or "INVALID_CREDENTIALS"),
+            "message": str(err_data.get("message") or "Mật khẩu phụ huynh chưa đúng."),
+        }
+        if "attempts_left" in err_data:
+            out["attempts_left"] = int(err_data["attempts_left"])
+        if resp.status_code == 429:
+            out["error_code"] = "ACCOUNT_LOCKED"
+            retry_hdr = resp.headers.get("retry-after")
+            try:
+                out["retry_after"] = int(float(retry_hdr)) if retry_hdr else 900
+            except ValueError:
+                out["retry_after"] = 900
+        return out
+
+    def _on_ws_server_event(self, payload: dict[str, Any]) -> None:
+        """Chuyển tiếp các gói EVENT từ Server WebSocket (ví dụ kết quả từ chối xin thêm giờ) sang Tray UI."""
+        if self.ipc_server is None or not self.ipc_server.is_running:
+            return
+        ev_type = str(payload.get("type") or "").strip()
+        ev_data = payload.get("payload")
+        if ev_type == "extra_time_result" and isinstance(ev_data, dict):
+            try:
+                self.ipc_server.push_extra_time_result(
+                    request_id=str(ev_data.get("request_id") or ""),
+                    approved=bool(ev_data.get("approved", False)),
+                    granted_minutes=int(ev_data.get("granted_minutes") or 0),
+                    message=ev_data.get("message"),
+                )
+            except Exception as exc:
+                logger.debug("Không thể chuyển tiếp extra_time_result sang Tray UI: %s", exc)
 
     def _notify_device_revoked(self, detail: str = "") -> None:
         """Thông báo một lần tới Tray UI khi thiết bị bị thu hồi (4003 / 403 DEVICE_REVOKED)."""
@@ -858,6 +965,14 @@ class FamilioAgentDaemon:
             self.sync_client.sync_policy_if_needed
         )
 
+        # Đấu dây đồng hồ tin cậy chống chỉnh giờ (M6) từ SyncClient vào ScreenTimeEnforcer
+        if (
+            self.screentime is not None
+            and self.sync_client is not None
+            and self._injected_screentime is None
+        ):
+            self.screentime.wall_time_fn = self.sync_client.get_trusted_time
+
         # Nối SyncClient vào IpcPipeServer (cho force_sync và request_extra_time)
         if self.ipc_server is not None:
             self.ipc_server.sync_client = self.sync_client
@@ -873,6 +988,7 @@ class FamilioAgentDaemon:
                 pin_path=self.pin_path,
                 backoff_base_sec=self.ws_backoff_base_sec,
                 backoff_max_sec=self.ws_backoff_max_sec,
+                on_server_event=self._on_ws_server_event,
             )
 
         # 5.5. Bật song song luồng Heartbeat/Events định kỳ và luồng WebSocket lệnh khẩn
@@ -1549,6 +1665,13 @@ def _build_cli_parser() -> argparse.ArgumentParser:
             "(mặc định: 0 — cổng ngẫu nhiên khi --safe-mode; 53 khi chạy thật)."
         ),
     )
+    parser.add_argument(
+        "--dns-backup-path",
+        metavar="PATH",
+        type=str,
+        default=str(DEFAULT_DNS_BACKUP_PATH),
+        help=f"Đường dẫn lưu bản sao lưu DNS Windows gốc (mặc định: {DEFAULT_DNS_BACKUP_PATH}).",
+    )
     tray_mode_group = parser.add_mutually_exclusive_group()
     tray_mode_group.add_argument(
         "--require-tray",
@@ -1609,6 +1732,7 @@ def main(argv: list[str] | None = None) -> int:
             cert_path=Path(args.cert_path),
             pin_path=Path(args.pin_path),
             dns_port=args.dns_port,
+            dns_backup_path=Path(args.dns_backup_path),
             require_tray=effective_require_tray,
             tray_grace_sec=float(args.tray_grace_sec),
         )

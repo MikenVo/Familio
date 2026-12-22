@@ -222,8 +222,14 @@ class PolicyPage(QWidget):
     def changed(self):
         patch = self.draft.changes(self.keys)
         detail = self.diff()
-        state = "Có thay đổi chưa lưu" if patch else "Đã lưu trong Demo"
-        self.status.setText(f"Phiên bản {self.draft.saved.version} · {state}\n{detail}")
+        is_live = bool(getattr(self.state.client, "is_live", False))
+        if patch:
+            header = f"Phiên bản {self.draft.saved.version} · Có thay đổi chưa lưu"
+        elif is_live:
+            header = f"Đã lưu · Phiên bản {self.draft.saved.version}"
+        else:
+            header = f"Phiên bản {self.draft.saved.version} · Đã lưu trong Demo"
+        self.status.setText(f"{header}\n{detail}")
         self.save_button.setEnabled(bool(patch) and not self.job.isActive())
 
     def diff(self):
@@ -268,7 +274,10 @@ class PolicyPage(QWidget):
             self.fail(error)
             return
         self.on_saved()
-        self.feedback("Đã lưu chính sách trong Demo. Chưa có xác nhận từ Agent.")
+        if getattr(self.state.client, "is_live", False):
+            self.feedback(f"Đã lưu · Phiên bản {self.draft.saved.version} và đã đẩy lệnh đồng bộ xuống thiết bị.")
+        else:
+            self.feedback("Đã lưu chính sách trong Demo. Chưa có xác nhận từ Agent.")
 
     def reload(self):
         if not self.ask("Tải phiên bản mới và bỏ các thay đổi chưa lưu của hồ sơ này?"):

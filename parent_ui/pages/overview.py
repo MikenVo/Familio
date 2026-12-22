@@ -49,7 +49,8 @@ class Overview(QWidget):
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 12, 0, 0)
         body.setSpacing(14)
-        greeting = "Chào chị Lan!" if session.full_name == "Nguyễn Thị Lan" else f"Chào {session.full_name}!"
+        full_name = (session.full_name or "").strip() or "Phụ huynh"
+        greeting = "Chào chị Lan!" if full_name == "Nguyễn Thị Lan" else f"Chào {full_name}!"
         body.addWidget(label(greeting + " 👋", "title"))
         body.addWidget(label("Cùng theo dõi thói quen số lành mạnh của gia đình nhé."))
         self.tools = QBoxLayout(QBoxLayout.LeftToRight)
@@ -141,8 +142,11 @@ class Overview(QWidget):
         self.today.setText("Hôm nay · " + (duration(used) if used is not None else "Chưa đồng bộ"))
         self.pending.setVisible(pending)
         self.pending.setText(f"{len(waiting)} đang chờ")
-        self.request_title.setText(f"{row.name} xin thêm 15 phút" if pending else "Không có yêu cầu đang chờ")
-        self.reason.setText(self.current_request.reason if pending else "")
+        self.request_title.setText(
+            f"{row.name} xin thêm {self.current_request.minutes} phút" if pending else "Không có yêu cầu đang chờ"
+        )
+        req_reason = (self.current_request.reason or "").strip() if pending else ""
+        self.reason.setText((f"Lý do: {req_reason}" if req_reason else "Không kèm lý do") if pending else "")
         self.timestamp.setText(stamp(self.current_request.created_at) if pending else "")
         for widget in (self.reason, self.timestamp, *self.decisions):
             widget.setVisible(pending)

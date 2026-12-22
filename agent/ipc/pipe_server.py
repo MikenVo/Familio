@@ -82,12 +82,15 @@ DEFAULT_PIPE_MODE: int = (
 # - Hành động ghép đôi thiết bị (ủy quyền Agent ghi DPAPI & nạp nóng phiên): enroll
 ALLOWED_ACTIONS: frozenset[str] = frozenset({
     "get_status",
+    "get_today_activity",
+    "get_audit_logs",
     "request_extra_time",
     "force_sync",
     "ping",
     "report_activity",
     "tray_heartbeat",
     "enroll",
+    "verify_parent_password",
 })
 
 # Tập các hành động đặc quyền bị nghiêm cấm từ phía Tray UI -> trả mã lỗi FORBIDDEN
@@ -129,6 +132,8 @@ VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
     "extra_time_result",
     "policy_updated",
     "device_revoked",
+    "device_unlocked",
+    "data_wiped",
 })
 
 # Các lệnh ủy quyền Agent -> Tray UI (Mục 4.3 Hợp đồng 2)
@@ -413,6 +418,8 @@ class IpcPipeServer:
         sync_client: Any = None,
         coordinator: Any = None,
         on_enroll: Callable[[str, str], dict[str, Any]] | None = None,
+        on_verify_parent: Callable[[str, str, bool], dict[str, Any]] | None = None,
+        on_get_audit_logs: Callable[[int], list[dict[str, Any]]] | None = None,
         tcp_address: tuple[str, int] | None = None,
         max_message_bytes: int = MAX_MESSAGE_BYTES,
         extra_time_cooldown_sec: float = EXTRA_TIME_RATE_LIMIT_SEC,
@@ -446,6 +453,8 @@ class IpcPipeServer:
         self.dns_proxy: Any = dns_proxy
         self.sync_client: Any = sync_client
         self.on_enroll: Callable[[str, str], dict[str, Any]] | None = on_enroll
+        self.on_verify_parent: Callable[[str, str, bool], dict[str, Any]] | None = on_verify_parent
+        self.on_get_audit_logs: Callable[[int], list[dict[str, Any]]] | None = on_get_audit_logs
 
         # Chế độ lắng nghe TCP cục bộ tùy chọn (CHỈ chấp nhận loopback 127.0.0.1)
         if tcp_address is not None:
@@ -1491,12 +1500,18 @@ class IpcPipeServer:
                 return self._handle_ping(req_id)
             if action_clean == "get_status":
                 return self._handle_get_status(req_id)
+            if action_clean == "get_today_activity":
+                return self._handle_get_today_activity(req_id)
+            if action_clean == "get_audit_logs":
+                return self._handle_get_audit_logs(req_id, payload)
             if action_clean == "request_extra_time":
                 return self._handle_request_extra_time(req_id, payload)
             if action_clean == "force_sync":
                 return self._handle_force_sync(req_id)
             if action_clean == "enroll":
                 return self._handle_enroll(req_id, payload)
+            if action_clean == "verify_parent_password":
+                return self._handle_verify_parent_password(req_id, payload)
             if action_clean in ("report_activity", "tray_heartbeat"):
                 return self._handle_report_activity(req_id, payload)
         except Exception as exc:
@@ -1753,6 +1768,120 @@ class IpcPipeServer:
         """Xử lý `get_status` (Mục 4.1.A Hợp đồng 2)."""
         payload = self._resolve_live_status_payload()
         return _build_ok_response(req_id, payload)
+
+    def _handle_get_today_activity(self, req_id: str) -> dict[str, Any]:
+        """
+        Trả về dữ liệu hoạt động thật trong ngày của máy trẻ (ứng dụng, trang web đã truy cập/chặn,
+        lịch tuần 7x48, hạn mức ngày thường/cuối tuần và phiên bản chính sách) phục vụ minh bạch F3.
+        """
+        wall_dt = _to_utc7_datetime(self.wall_time_fn())
+        quota_date = str(
+            getattr(self.screentime, "quota_date", None) or wall_dt.strftime("%Y-%m-%d")
+        )
+        summary = (
+            self.storage.get_today_activity_summary(quota_date=quota_date)
+            if self.storage is not None and hasattr(self.storage, "get_today_activity_summary")
+            else {"quota_date": quota_date, "apps": [], "domains": []}
+        )
+        policy_version = 0
+        weekly_schedule = None
+        daily_quota_min: dict[str, int] = {"weekday": 0, "weekend": 0}
+        if self.storage is not None:
+            cached = self.storage.get_policy()
+            if cached is not None:
+                policy_version = int(cached.get("policy_version") or 0)
+                pol = cached.get("policy")
+                if isinstance(pol, dict):
+                    weekly_schedule = pol.get("weekly_schedule") or pol.get("schedule_7x48")
+                    raw_q = pol.get("daily_quota_min")
+                    if isinstance(raw_q, dict):
+                        daily_quota_min = {
+                            "weekday": int(raw_q.get("weekday", 0)),
+                            "weekend": int(raw_q.get("weekend", 0)),
+                        }
+                    elif isinstance(raw_q, (int, float)):
+                        daily_quota_min = {"weekday": int(raw_q), "weekend": int(raw_q)}
+        if weekly_schedule is None and self.screentime is not None:
+            weekly_schedule = getattr(self.screentime, "schedule_7x48", None)
+        return _build_ok_response(
+            req_id,
+            {
+                "quota_date": quota_date,
+                "policy_version": policy_version,
+                "daily_quota_min": daily_quota_min,
+                "weekly_schedule": weekly_schedule,
+                "apps": summary.get("apps", []),
+                "domains": summary.get("domains", []),
+            },
+        )
+
+    def _handle_get_audit_logs(self, req_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Lấy nhật ký thay đổi thật (audit_logs) của trẻ từ Server thông qua Agent."""
+        raw_limit = payload.get("limit", 50)
+        limit = max(1, min(100, int(raw_limit))) if _is_strict_int(raw_limit) else 50
+        if self.on_get_audit_logs is None:
+            return _build_ok_response(req_id, {"audit_logs": []})
+        try:
+            logs = self.on_get_audit_logs(limit)
+            return _build_ok_response(req_id, {"audit_logs": list(logs or [])})
+        except Exception as exc:
+            logger.debug("Không thể tải audit_logs từ Server qua IPC: %s", exc)
+            return _build_error_response(
+                req_id,
+                ERR_SERVER_UNREACHABLE,
+                "Chưa thể tải nhật ký thay đổi từ máy chủ.",
+            )
+
+    def _handle_verify_parent_password(
+        self,
+        req_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Xác thực mật khẩu phụ huynh thật qua Agent -> Server (POST /api/v1/device/verify-parent).
+        Tuyệt đối không lưu hay in mật khẩu ra log.
+        """
+        raw_pwd = payload.get("password")
+        raw_purpose = str(payload.get("purpose") or "manage").strip().lower()
+        confirm_uninstall = bool(payload.get("confirm_uninstall", False))
+        if not isinstance(raw_pwd, str) or not raw_pwd:
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Vui lòng nhập mật khẩu phụ huynh.",
+            )
+        if raw_purpose not in ("manage", "uninstall"):
+            return _build_error_response(
+                req_id,
+                ERR_INVALID_JSON,
+                "Mục đích xác thực không hợp lệ.",
+            )
+        if self.on_verify_parent is None:
+            return _build_error_response(
+                req_id,
+                ERR_SERVER_UNREACHABLE,
+                "Thiết bị chưa kết nối máy chủ để xác thực mật khẩu phụ huynh.",
+            )
+        try:
+            res = self.on_verify_parent(raw_pwd, raw_purpose, confirm_uninstall)
+        except Exception as exc:
+            logger.warning("Xác thực phụ huynh qua IPC thất bại: %s", type(exc).__name__)
+            return _build_error_response(
+                req_id,
+                ERR_SERVER_UNREACHABLE,
+                "Không thể kết nối máy chủ để xác thực mật khẩu phụ huynh.",
+            )
+        if isinstance(res, dict) and res.get("ok"):
+            return _build_ok_response(req_id, res)
+        code = str(res.get("error_code") or ERR_FORBIDDEN) if isinstance(res, dict) else ERR_FORBIDDEN
+        msg = str(res.get("message") or "Mật khẩu phụ huynh chưa đúng.") if isinstance(res, dict) else "Mật khẩu phụ huynh chưa đúng."
+        err_frame = _build_error_response(req_id, code, msg)
+        if isinstance(res, dict):
+            if "attempts_left" in res:
+                err_frame["error"]["attempts_left"] = res["attempts_left"]
+            if "retry_after" in res:
+                err_frame["error"]["retry_after"] = res["retry_after"]
+        return err_frame
 
     def _resolve_device_identity_safe(self) -> tuple[str, int, int]:
         """Lấy `(device_id, child_id, policy_id)` không nhạy cảm từ `LocalStorage` / `ScreenTime`."""
@@ -2227,14 +2356,35 @@ class IpcPipeServer:
         next_allowed_time: str | None = None,
         message: str | None = None,
     ) -> int:
-        """Đẩy sự kiện `lock_countdown` (Mục 4.2.B Hợp đồng 2)."""
+        """Đẩy sự kiện `lock_countdown` (Mục 4.2.B Hợp đồng 2) với lý do khóa chính xác."""
         clean_reason = _normalize_lock_reason(reason) or "quota_exceeded"
         sec = max(0, int(grace_sec))
-        msg = (
-            message
-            if message is not None
-            else f"Đã hết thời gian sử dụng hôm nay. Máy sẽ tự động khóa sau {sec} giây."
-        )
+        if message is not None:
+            msg = message
+        elif clean_reason == "outside_schedule":
+            msg = (
+                f"Hiện đang ngoài khung giờ cho phép. Máy sẽ tự động khóa sau {sec} giây."
+                if sec > 0
+                else "Hiện đang ngoài khung giờ cho phép. Máy đang được khóa."
+            )
+        elif clean_reason == "quota_exceeded":
+            msg = (
+                f"Đã hết thời gian sử dụng hôm nay. Máy sẽ tự động khóa sau {sec} giây."
+                if sec > 0
+                else "Đã hết thời gian sử dụng hôm nay. Máy đang được khóa."
+            )
+        elif clean_reason == "parent_lock":
+            msg = (
+                f"Phụ huynh đã yêu cầu khóa máy khẩn cấp. Máy sẽ khóa sau {sec} giây."
+                if sec > 0
+                else "Phụ huynh đã yêu cầu khóa máy khẩn cấp."
+            )
+        else:
+            msg = (
+                f"Máy sẽ tự động khóa sau {sec} giây ({clean_reason})."
+                if sec > 0
+                else f"Phụ huynh đã tạm khóa máy: {clean_reason}"
+            )
         return self.broadcast_event(
             "lock_countdown",
             {
@@ -2243,6 +2393,39 @@ class IpcPipeServer:
                 "next_allowed_time": next_allowed_time,
                 "message": msg,
             },
+        )
+
+    def push_device_unlocked(
+        self,
+        reason: str = "parent_unlock",
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `device_unlocked` khi phụ huynh gửi lệnh mở khóa máy."""
+        clean_reason = str(reason or "parent_unlock").strip()
+        msg = (
+            message
+            if message is not None
+            else "Phụ huynh đã mở khóa thiết bị. Em có thể tiếp tục sử dụng."
+        )
+        return self.broadcast_event(
+            "device_unlocked",
+            {"reason": clean_reason, "message": msg},
+        )
+
+    def push_data_wiped(
+        self,
+        deleted_events: int = 0,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `data_wiped` khi phụ huynh xóa dữ liệu hoạt động cục bộ (F3)."""
+        msg = (
+            message
+            if message is not None
+            else "Phụ huynh đã xóa lịch sử hoạt động cục bộ trên thiết bị này."
+        )
+        return self.broadcast_event(
+            "data_wiped",
+            {"deleted_events": max(0, int(deleted_events)), "message": msg},
         )
 
     def push_group_warning(

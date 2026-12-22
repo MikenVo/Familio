@@ -35,7 +35,7 @@ def seed_demo_data() -> None:
                 INSERT INTO parents (email, password_hash, full_name, role, created_at)
                 VALUES (?, ?, ?, 'parent', ?)
                 """,
-                (demo_email, hash_password_scrypt(demo_password), "Phụ huynh Demo", now),
+                (demo_email, hash_password_scrypt(demo_password), "Phụ huynh", now),
             )
             parent_id = cursor.lastrowid
             print(f"[SEED] Đã tạo phụ huynh demo: {demo_email} / {demo_password}")
@@ -78,7 +78,7 @@ def seed_demo_data() -> None:
                 INSERT INTO parents (email, password_hash, full_name, role, linked_child_id, created_at)
                 VALUES (?, ?, ?, 'admin', NULL, ?)
                 """,
-                (admin_email, hash_password_scrypt(admin_pass), "Quản trị viên Demo", now),
+                (admin_email, hash_password_scrypt(admin_pass), "Quản trị viên", now),
             )
             print(f"[SEED] Đã tạo tài khoản admin: {admin_email} / {admin_pass}")
 

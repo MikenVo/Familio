@@ -3,6 +3,7 @@ OGK-Server (v1.0)
 Chạy HTTPS/WSS trên cổng 8443.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 import csv
 import hashlib
@@ -47,10 +48,19 @@ from auth_web import (
     verify_password_scrypt,
 )
 from rate_limit import RateLimitMiddleware
-from ws_manager import dispatch_command, mark_command_ack, ws_manager
+from ws_manager import (
+    dispatch_command,
+    mark_command_ack,
+    resolve_owner_for_device,
+    resolve_parent_id_for_child,
+    ws_manager,
+)
 
 logger = logging.getLogger("ogk_server")
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
+
+
+CLEANUP_INTERVAL_SEC = int(os.getenv("OGK_CLEANUP_INTERVAL_SEC", str(6 * 3600)))
 
 
 def cleanup_old_events_90d() -> int:
@@ -66,11 +76,71 @@ def cleanup_old_events_90d() -> int:
         return cur.rowcount
 
 
+async def _periodic_cleanup_90d_loop() -> None:
+    """Tác vụ nền định kỳ dọn dẹp dữ liệu quá 90 ngày theo mục F3."""
+    interval = max(60, CLEANUP_INTERVAL_SEC)
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            deleted = await asyncio.to_thread(cleanup_old_events_90d)
+            if deleted > 0:
+                logger.info("F3 retention cleanup: removed %d events older than 90 days", deleted)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("F3 periodic cleanup failed: %s", exc)
+
+
+async def push_parent_event(
+    *,
+    event: str,
+    title: str,
+    message: str,
+    category: str = "activity",
+    child_id: int | None = None,
+    device_id: str | None = None,
+    parent_id: int | None = None,
+    data: dict[str, Any] | None = None,
+    ts: int | None = None,
+) -> int:
+    """Đẩy sự kiện real-time tới các phiên Parentio đang mở WebSocket /api/v1/ws/parent."""
+    target_parent_id = parent_id
+    target_child_id = child_id
+    if target_parent_id is None and device_id:
+        pid, cid, _ = resolve_owner_for_device(device_id)
+        target_parent_id = pid
+        if target_child_id is None:
+            target_child_id = cid
+    if target_parent_id is None and target_child_id is not None:
+        target_parent_id = resolve_parent_id_for_child(target_child_id)
+
+    payload = {
+        "msg_type": "EVENT",
+        "event": event,
+        "category": category,
+        "child_id": target_child_id,
+        "device_id": device_id,
+        "title": title,
+        "message": message,
+        "data": data or {},
+        "ts": int(ts if ts is not None else time.time()),
+    }
+    return await ws_manager.broadcast_parent_event(target_parent_id, payload)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     cleanup_old_events_90d()
-    yield
+    cleanup_task = asyncio.create_task(_periodic_cleanup_90d_loop())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="OGK-Server (OpenGuard Kids)", version="1.0.0", lifespan=lifespan)
@@ -233,6 +303,21 @@ async def enroll(body: EnrollRequest) -> dict[str, Any]:
             (hash_token(refresh_token), device_id, refresh_expires_at),
         )
 
+    await push_parent_event(
+        event="device_enrolled",
+        category="activity",
+        child_id=child_id,
+        device_id=device_id,
+        title="Thiết bị mới vừa ghép đôi",
+        message=f"Thiết bị {body.device_name} đã ghép đôi thành công.",
+        data={
+            "device_id": device_id,
+            "device_name": body.device_name,
+            "os_version": body.os_version,
+        },
+        ts=now,
+    )
+
     return {
         "device_id": device_id,
         "child_id": child_id,
@@ -298,6 +383,16 @@ async def heartbeat(
         )
 
     with get_connection() as conn:
+        prev_dev = conn.execute(
+            "SELECT last_heartbeat_at, last_agent_status, device_name FROM devices WHERE device_id = ?",
+            (body.device_id,),
+        ).fetchone()
+        was_offline = (
+            prev_dev is None
+            or prev_dev["last_heartbeat_at"] is None
+            or (now - int(prev_dev["last_heartbeat_at"])) > 180
+        )
+        dev_name = str(prev_dev["device_name"]) if prev_dev is not None else body.device_id
         if clock_skew_flag:
             client_ip = request.client.host if request.client else "unknown"
             conn.execute(
@@ -364,6 +459,35 @@ async def heartbeat(
         }
         for r in cmd_rows
     ]
+
+    if clock_skew_flag:
+        skew_val = body.clock_skew_detected_sec or (body.local_time - now)
+        await push_parent_event(
+            event="clock_tamper",
+            category="security",
+            child_id=int(current_device["child_id"]),
+            device_id=body.device_id,
+            title="Cảnh báo chỉnh đồng hồ hệ thống",
+            message=f"Thiết bị {dev_name} phát hiện lệch đồng hồ hệ thống ({skew_val:+d} giây).",
+            data={
+                "reported_skew_sec": body.clock_skew_detected_sec,
+                "actual_diff_sec": body.local_time - now,
+                "device_name": dev_name,
+            },
+            ts=now,
+        )
+    elif was_offline:
+        await push_parent_event(
+            event="device_online",
+            category="activity",
+            child_id=int(current_device["child_id"]),
+            device_id=body.device_id,
+            title="Thiết bị đã trực tuyến",
+            message=f"Thiết bị {dev_name} đã kết nối lại ({body.status}).",
+            data={"status": body.status, "device_name": dev_name},
+            ts=now,
+        )
+
     return {
         "server_time": now,
         "latest_policy_version": latest_policy_version,
@@ -418,6 +542,7 @@ async def events_batch(
             )
 
     now = int(time.time())
+    inserted_events: list[tuple[int, EventItem]] = []
     with get_connection() as conn:
         existing = conn.execute(
             "SELECT 1 FROM event_batches WHERE idempotency_key = ?",
@@ -433,12 +558,12 @@ async def events_batch(
             """,
             (body.idempotency_key, current_device["device_id"], len(body.events), now),
         )
-        conn.executemany(
-            """
-            INSERT INTO events (batch_key, ts, device_id, child_id, type, subject, duration_sec, policy_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
+        for e in body.events:
+            cur = conn.execute(
+                """
+                INSERT INTO events (batch_key, ts, device_id, child_id, type, subject, duration_sec, policy_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
                     body.idempotency_key,
                     e.ts,
@@ -448,10 +573,93 @@ async def events_batch(
                     e.subject,
                     e.duration_sec,
                     e.policy_id,
-                )
-                for e in body.events
-            ],
-        )
+                ),
+            )
+            inserted_events.append((int(cur.lastrowid), e))
+
+    # Đẩy thông báo real-time tới Parentio cho các sự kiện quan trọng từ máy trẻ
+    parent_id, _, dev_name = resolve_owner_for_device(current_device["device_id"])
+    for ev_id, e in inserted_events:
+        if e.type == "unlock_request":
+            client_req_id, req_min, reason_text = _parse_unlock_request_subject(e.subject, int(e.duration_sec))
+            reason_suffix = f" — Lý do: {reason_text}" if reason_text else ""
+            await push_parent_event(
+                event="unlock_request",
+                category="request",
+                parent_id=parent_id,
+                child_id=int(e.child_id),
+                device_id=e.device_id,
+                title=f"Yêu cầu xin thêm {req_min} phút",
+                message=f"Trẻ trên {dev_name} xin thêm {req_min} phút{reason_suffix}",
+                data={
+                    "request_id": ev_id,
+                    "client_request_id": client_req_id,
+                    "requested_minutes": req_min,
+                    "reason": reason_text,
+                    "device_name": dev_name,
+                },
+                ts=e.ts,
+            )
+        elif e.type == "blocked_app":
+            await push_parent_event(
+                event="blocked_app",
+                category="activity",
+                parent_id=parent_id,
+                child_id=int(e.child_id),
+                device_id=e.device_id,
+                title="Đã chặn ứng dụng",
+                message=f"{dev_name}: đã chặn ứng dụng {e.subject}.",
+                data={"subject": e.subject, "device_name": dev_name},
+                ts=e.ts,
+            )
+        elif e.type == "blocked_domain":
+            await push_parent_event(
+                event="blocked_domain",
+                category="activity",
+                parent_id=parent_id,
+                child_id=int(e.child_id),
+                device_id=e.device_id,
+                title="Đã chặn trang web",
+                message=f"{dev_name}: đã chặn truy cập {e.subject}.",
+                data={"subject": e.subject, "device_name": dev_name},
+                ts=e.ts,
+            )
+        elif e.type == "quota_warning":
+            await push_parent_event(
+                event="quota_warning",
+                category="activity",
+                parent_id=parent_id,
+                child_id=int(e.child_id),
+                device_id=e.device_id,
+                title="Cảnh báo sắp hết giờ",
+                message=f"{dev_name}: sắp hết hạn mức sử dụng ({e.subject}).",
+                data={"subject": e.subject, "duration_sec": e.duration_sec, "device_name": dev_name},
+                ts=e.ts,
+            )
+        elif e.type == "locked":
+            await push_parent_event(
+                event="locked",
+                category="activity",
+                parent_id=parent_id,
+                child_id=int(e.child_id),
+                device_id=e.device_id,
+                title="Thiết bị đã khóa",
+                message=f"{dev_name}: thiết bị đã chuyển sang trạng thái khóa ({e.subject}).",
+                data={"subject": e.subject, "device_name": dev_name},
+                ts=e.ts,
+            )
+        elif e.type == "override_granted":
+            await push_parent_event(
+                event="unlocked",
+                category="activity",
+                parent_id=parent_id,
+                child_id=int(e.child_id),
+                device_id=e.device_id,
+                title="Thiết bị đã mở khóa",
+                message=f"{dev_name}: thiết bị đã được mở khóa ({e.subject}).",
+                data={"subject": e.subject, "device_name": dev_name},
+                ts=e.ts,
+            )
 
     return {"accepted": len(body.events), "duplicate": False}
 
@@ -474,7 +682,204 @@ async def command_ack(
             status_code=404,
             detail={"error_code": "COMMAND_NOT_FOUND", "message": "Command not found for this device"},
         )
+    cmd_type = ""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT type FROM commands WHERE command_id = ?",
+            (command_id,),
+        ).fetchone()
+        if row is not None:
+            cmd_type = str(row["type"] or "")
+    _, _, dev_name = resolve_owner_for_device(current_device["device_id"])
+    await push_parent_event(
+        event="command_ack",
+        category="activity",
+        child_id=int(current_device["child_id"]),
+        device_id=current_device["device_id"],
+        title=f"Thiết bị đã xác nhận lệnh {cmd_type or f'#{command_id}'}",
+        message=f"{dev_name}: lệnh {cmd_type or command_id} → {body.status}" + (f" ({body.detail})" if body.detail else ""),
+        data={
+            "command_id": command_id,
+            "command_type": cmd_type,
+            "status": body.status,
+            "detail": body.detail,
+            "executed_at": body.executed_at,
+        },
+        ts=body.executed_at,
+    )
     return {"ok": True}
+
+
+class DeviceVerifyParentRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=128)
+    purpose: Literal["manage", "uninstall"] = "manage"
+    confirm_uninstall: bool = False
+
+
+@app.post("/api/v1/device/verify-parent")
+async def device_verify_parent(
+    body: DeviceVerifyParentRequest,
+    request: Request,
+    current_device: dict[str, Any] = Depends(get_current_device),
+) -> dict[str, Any]:
+    """
+    Xác thực mật khẩu phụ huynh thật từ Child Tray UI thông qua Agent (mục F5).
+    Áp dụng khóa 15 phút sau 5 lần nhập sai, ghi audit_logs và đẩy cảnh báo bảo mật tới Parentio.
+    """
+    device_id = str(current_device["device_id"])
+    child_id = int(current_device["child_id"])
+    client_ip = request.client.host if request.client else "unknown"
+    lock_key = f"device_parent_verify:{device_id}"
+    check_login_lockout(lock_key)
+
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT p.parent_id, p.password_hash, p.full_name, d.device_name
+            FROM children c
+            JOIN parents p ON c.parent_id = p.parent_id
+            LEFT JOIN devices d ON d.device_id = ?
+            WHERE c.child_id = ?
+            """,
+            (device_id, child_id),
+        ).fetchone()
+
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "PARENT_NOT_FOUND", "message": "Không tìm thấy tài khoản phụ huynh sở hữu thiết bị"},
+        )
+
+    parent_id = int(row["parent_id"])
+    dev_name = str(row["device_name"] or device_id)
+    now = int(time.time())
+
+    if not verify_password_scrypt(body.password, row["password_hash"]):
+        record_login_failure(lock_key)
+        with get_connection() as conn:
+            att = conn.execute(
+                "SELECT failed_count, locked_until FROM login_attempts WHERE key = ?",
+                (lock_key,),
+            ).fetchone()
+            failed_count = int(att["failed_count"]) if att else 1
+            locked_until = int(att["locked_until"]) if att else 0
+            conn.execute(
+                """
+                INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+                VALUES (0, 'device', ?, 'PARENT_VERIFY_FAILED', ?, NULL, ?, ?)
+                """,
+                (
+                    child_id,
+                    client_ip,
+                    json.dumps(
+                        {"device_id": device_id, "purpose": body.purpose, "failed_count": failed_count},
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
+            )
+        if locked_until > now:
+            retry_after = locked_until - now
+            await push_parent_event(
+                event="security_alert",
+                category="security",
+                parent_id=parent_id,
+                child_id=child_id,
+                device_id=device_id,
+                title="Cảnh báo nhập sai mật khẩu phụ huynh",
+                message=f"Thiết bị {dev_name} đã nhập sai mật khẩu phụ huynh 5 lần liên tiếp ({body.purpose}).",
+                data={"purpose": body.purpose, "failed_count": failed_count, "retry_after": retry_after},
+                ts=now,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error_code": "ACCOUNT_LOCKED",
+                    "message": f"Quá 5 lần sai mật khẩu. Vui lòng thử lại sau {retry_after} giây.",
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+        attempts_left = max(0, 5 - failed_count)
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_code": "INVALID_CREDENTIALS",
+                "message": f"Mật khẩu phụ huynh chưa đúng. Còn {attempts_left} lần thử.",
+                "attempts_left": attempts_left,
+            },
+        )
+
+    clear_login_failures(lock_key)
+    action_name = "UNINSTALL_REQUESTED" if (body.purpose == "uninstall" and body.confirm_uninstall) else "PARENT_VERIFY_DEVICE"
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, 'parent', ?, ?, ?, NULL, ?, ?)
+            """,
+            (
+                parent_id,
+                child_id,
+                action_name,
+                client_ip,
+                json.dumps(
+                    {
+                        "device_id": device_id,
+                        "device_name": dev_name,
+                        "purpose": body.purpose,
+                        "confirm_uninstall": body.confirm_uninstall,
+                    },
+                    ensure_ascii=False,
+                ),
+                now,
+            ),
+        )
+
+    if body.purpose == "uninstall" and body.confirm_uninstall:
+        await push_parent_event(
+            event="uninstall_requested",
+            category="security",
+            parent_id=parent_id,
+            child_id=child_id,
+            device_id=device_id,
+            title="Yêu cầu gỡ cài đặt Familio đã xác thực",
+            message=f"Phụ huynh vừa xác thực gỡ cài đặt Familio trên thiết bị {dev_name}.",
+            data={"device_id": device_id, "device_name": dev_name},
+            ts=now,
+        )
+
+    return {
+        "ok": True,
+        "verified": True,
+        "purpose": body.purpose,
+        "uninstall_confirmed": bool(body.purpose == "uninstall" and body.confirm_uninstall),
+        "verified_at": now,
+    }
+
+
+@app.get("/api/v1/device/audit-logs")
+async def device_list_audit_logs(
+    limit: int = 50,
+    current_device: dict[str, Any] = Depends(get_current_device),
+) -> dict[str, Any]:
+    """Cho phép máy trẻ đọc nhật ký thay đổi (audit logs) của chính mình theo nguyên tắc minh bạch F3/F4."""
+    child_id = int(current_device["child_id"])
+    limit = max(1, min(limit, 100))
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT a.audit_id, a.actor_id, a.actor_role, a.child_id, a.action,
+                   a.ip_address, a.old_value_json, a.new_value_json, a.created_at,
+                   COALESCE(p.full_name, a.actor_role) AS actor_name
+            FROM audit_logs a
+            LEFT JOIN parents p ON a.actor_id = p.parent_id AND a.actor_id > 0
+            WHERE a.child_id = ?
+            ORDER BY a.created_at DESC, a.audit_id DESC
+            LIMIT ?
+            """,
+            (child_id, limit),
+        ).fetchall()
+    return {"child_id": child_id, "audit_logs": [dict(r) for r in rows]}
 
 
 # --- Web Dashboard Auth Endpoints (Mục F5) ---
@@ -1221,8 +1626,8 @@ async def web_decide_unlock_request(
 
     command_id = None
     delivered_ws = False
+    client_req_id, _, _ = _parse_unlock_request_subject(ev["subject"], int(ev["duration_sec"]))
     if body.approve:
-        client_req_id, _, _ = _parse_unlock_request_subject(ev["subject"], int(ev["duration_sec"]))
         cmd_payload: dict[str, Any] = {"minutes": granted_minutes}
         if client_req_id:
             cmd_payload["request_id"] = client_req_id
@@ -1234,6 +1639,25 @@ async def web_decide_unlock_request(
                 "UPDATE unlock_request_decisions SET command_id = ? WHERE event_id = ?",
                 (command_id, request_id),
             )
+    else:
+        reject_msg = (
+            body.note.strip()
+            if body.note.strip()
+            else "Phụ huynh chưa chấp thuận yêu cầu xin thêm giờ lần này."
+        )
+        delivered_ws = await ws_manager.send_agent_event(
+            ev["device_id"],
+            {
+                "msg_type": "EVENT",
+                "type": "extra_time_result",
+                "payload": {
+                    "request_id": client_req_id or f"req-{request_id}",
+                    "approved": False,
+                    "granted_minutes": 0,
+                    "message": reject_msg,
+                },
+            },
+        )
 
     client_ip = request.client.host if request.client else "unknown"
     with get_connection() as conn:
@@ -1565,8 +1989,19 @@ async def ws_agent(websocket: WebSocket) -> None:
         return
 
     device_id = device["device_id"]
+    child_id = int(device["child_id"])
     await websocket.accept()
     ws_manager.register(device_id, websocket)
+    _, _, dev_name = resolve_owner_for_device(device_id)
+    await push_parent_event(
+        event="device_online",
+        category="activity",
+        child_id=child_id,
+        device_id=device_id,
+        title="Thiết bị đã kết nối trực tuyến",
+        message=f"Thiết bị {dev_name} đã thiết lập kết nối thời gian thực.",
+        data={"device_name": dev_name},
+    )
     try:
         while True:
             raw_text = await websocket.receive_text()
@@ -1580,17 +2015,106 @@ async def ws_agent(websocket: WebSocket) -> None:
             if isinstance(msg, dict) and msg.get("msg_type") == "ACK" and "command_id" in msg:
                 ack_status = msg.get("status", "EXECUTED")
                 if ack_status in ("EXECUTED", "FAILED"):
-                    mark_command_ack(
+                    cmd_id = int(msg["command_id"])
+                    exec_at = int(msg.get("executed_at", time.time()))
+                    detail_txt = str(msg.get("detail", ""))
+                    if mark_command_ack(
                         device_id=device_id,
-                        command_id=int(msg["command_id"]),
+                        command_id=cmd_id,
                         status=ack_status,
-                        executed_at=int(msg.get("executed_at", time.time())),
-                        detail=str(msg.get("detail", "")),
-                    )
+                        executed_at=exec_at,
+                        detail=detail_txt,
+                    ):
+                        cmd_type = ""
+                        with get_connection() as conn:
+                            crow = conn.execute(
+                                "SELECT type FROM commands WHERE command_id = ?",
+                                (cmd_id,),
+                            ).fetchone()
+                            if crow is not None:
+                                cmd_type = str(crow["type"] or "")
+                        await push_parent_event(
+                            event="command_ack",
+                            category="activity",
+                            child_id=child_id,
+                            device_id=device_id,
+                            title=f"Thiết bị đã xác nhận lệnh {cmd_type or f'#{cmd_id}'}",
+                            message=f"{dev_name}: lệnh {cmd_type or cmd_id} → {ack_status}" + (f" ({detail_txt})" if detail_txt else ""),
+                            data={
+                                "command_id": cmd_id,
+                                "command_type": cmd_type,
+                                "status": ack_status,
+                                "detail": detail_txt,
+                                "executed_at": exec_at,
+                            },
+                            ts=exec_at,
+                        )
     except WebSocketDisconnect:
         pass
     finally:
         ws_manager.unregister(device_id, websocket)
+        await push_parent_event(
+            event="device_offline",
+            category="activity",
+            child_id=child_id,
+            device_id=device_id,
+            title="Thiết bị đã ngắt kết nối",
+            message=f"Thiết bị {dev_name} vừa chuyển sang trạng thái ngoại tuyến.",
+            data={"device_name": dev_name},
+        )
+
+
+@app.websocket("/api/v1/ws/parent")
+async def ws_parent(websocket: WebSocket) -> None:
+    """Kênh WebSocket push thông báo real-time tới Parentio (xác thực qua cookie ogk_session)."""
+    ogk_session = websocket.cookies.get("ogk_session")
+    parent_row = None
+    if ogk_session:
+        now = int(time.time())
+        with get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT ws.session_id, ws.expires_at, ws.revoked,
+                       p.parent_id, p.role
+                FROM web_sessions ws
+                JOIN parents p ON ws.parent_id = p.parent_id
+                WHERE ws.session_id = ?
+                """,
+                (ogk_session,),
+            ).fetchone()
+        if row is not None and row["revoked"] == 0 and int(row["expires_at"]) >= now:
+            parent_row = dict(row)
+
+    if parent_row is None:
+        await websocket.accept()
+        await websocket.close(code=4001)
+        return
+
+    parent_id = int(parent_row["parent_id"])
+    role = str(parent_row["role"])
+    await websocket.accept()
+    ws_manager.register_parent(parent_id, role, websocket)
+    try:
+        await websocket.send_json(
+            {
+                "msg_type": "CONNECTED",
+                "parent_id": parent_id,
+                "role": role,
+                "ts": int(time.time()),
+            }
+        )
+        while True:
+            raw_text = await websocket.receive_text()
+            try:
+                msg = json.loads(raw_text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("msg_type") == "PING":
+                await websocket.send_json({"msg_type": "PONG", "ts": int(time.time())})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        ws_manager.unregister_parent(parent_id, websocket)
 
 
 if __name__ == "__main__":

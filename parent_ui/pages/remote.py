@@ -71,23 +71,25 @@ class RemotePage(QWidget):
         self.dialog = dialog
         dialog.notice.setText(message)
         dialog.control("Quay lại", dialog.reject)
+        is_live = bool(getattr(self.family.client, "is_live", False))
         def perform():
             operation()
             dialog.accept()
-            self.notice.setText("Đã ghi nhận trong Demo.")
+            self.notice.setText("Đã gửi yêu cầu thành công." if is_live else "Đã ghi nhận trong Demo.")
             self.changed.emit()
         def submit():
             dialog.run(perform)
             if title in ("Khóa ngay", "Mở khóa"):
-                dialog.notice.setText("Đang gửi lệnh tới Server Demo…")
+                dialog.notice.setText("Đang gửi lệnh tới máy chủ…" if is_live else "Đang gửi lệnh tới Server Demo…")
         dialog.control(title, submit, "danger" if danger else "primary")
         dialog.finished.connect(lambda: setattr(self, "dialog", None))
         dialog.finished.connect(dialog.deleteLater)
         dialog.open()
 
     def decide(self, req, approve):
-        title = "Đồng ý thêm 15 phút" if approve else "Từ chối yêu cầu"
-        self.confirm(title, f"{self.identity(req.child_id, req.device_id)} · Yêu cầu #{req.id}", lambda: self.demo.decide(req.id, approve))
+        title = f"Đồng ý thêm {req.minutes} phút" if approve else "Từ chối yêu cầu"
+        reason_line = f"\nLý do: {req.reason}" if (req.reason or "").strip() else ""
+        self.confirm(title, f"{self.identity(req.child_id, req.device_id)} · Yêu cầu #{req.id}{reason_line}", lambda: self.demo.decide(req.id, approve))
 
     def identity(self, child_id, device_id):
         name = next((p.name for p in self.family.profiles if p.child_id == child_id), "")
@@ -153,7 +155,8 @@ class RemotePage(QWidget):
             body.setContentsMargins(16, 14, 16, 14)
             body.addWidget(label(self.identity(req.child_id,req.device_id), "section"))
             body.addWidget(label(f"{stamp(req.created_at)}   ·   +{req.minutes} phút   ·   {req.status.value}"))
-            body.addWidget(label(req.reason))
+            reason_text = (req.reason or "").strip()
+            body.addWidget(label(f"Lý do: {reason_text}" if reason_text else "Không kèm lý do", "field" if reason_text else "note"))
             if req.status == RequestStatus.PENDING:
                 buttons = QHBoxLayout()
                 body.addLayout(buttons)
@@ -220,7 +223,12 @@ class RemotePage(QWidget):
         if lock:
             self.quick_buttons["Khóa ngay"] = send
         if device.connection == DeviceStatus.OFFLINE:
-            layout.addWidget(label("Thiết bị ngoại tuyến. Lệnh Demo sẽ chờ thiết bị kết nối lại."))
+            offline_msg = (
+                "Thiết bị ngoại tuyến. Lệnh sẽ tự động thực thi khi thiết bị kết nối lại."
+                if getattr(self.family.client, "is_live", False)
+                else "Thiết bị ngoại tuyến. Lệnh Demo sẽ chờ thiết bị kết nối lại."
+            )
+            layout.addWidget(label(offline_msg))
         if waiting and not getattr(self.family.client, "is_live", False):
             for ok,text in ((True,"Demo · Agent xác nhận"),(False,"Demo · Agent báo lỗi")):
                 action(layout,text,lambda _,success=ok:self.run(lambda:self.demo.ack(key,success)))
@@ -268,8 +276,12 @@ class RemotePage(QWidget):
             layout.addWidget(picker)
             def start():
                 minutes = self.minutes
-                self.confirm("Bắt đầu tạm nghỉ",f"{identity} · {minutes} phút trong Demo. Khóa khẩn cấp vẫn có hiệu lực.",
-                             lambda:self.demo.pause(key,minutes))
+                msg = (
+                    f"{identity} · Cấp thêm {minutes} phút sử dụng cho thiết bị."
+                    if getattr(self.family.client, "is_live", False)
+                    else f"{identity} · {minutes} phút trong Demo. Khóa khẩn cấp vẫn có hiệu lực."
+                )
+                self.confirm("Bắt đầu tạm nghỉ", msg, lambda:self.demo.pause(key,minutes))
             start_button = action(layout,"Bắt đầu tạm nghỉ",start,"primary")
             self.quick_buttons["Chế độ tạm nghỉ"] = picker
             start_button.setEnabled(device.connection == DeviceStatus.ONLINE)

@@ -13,7 +13,7 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
 def get_lan_ip() -> str:
@@ -60,21 +60,30 @@ def generate_certs(lan_ip: str, out_dir: Path) -> None:
             ),
             critical=True,
         )
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+            critical=False,
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
         .sign(ca_key, hashes.SHA256())
     )
 
-    # 2. Tạo Server key & certificate ký bởi Root CA
+    # 2. Tạo Server key & certificate ký bởi Root CA (đủ X.509v3 chuẩn RFC 5280 cho OpenSSL 3 / Python 3.13)
     srv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     srv_name = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "VN"),
         x509.NameAttribute(NameOID.ORGANIZATION_NAME, "OpenGuard Kids"),
         x509.NameAttribute(NameOID.COMMON_NAME, lan_ip),
     ])
-    san_list = [
+    san_list: list[x509.GeneralName] = [
         x509.DNSName("localhost"),
         x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-        x509.IPAddress(ipaddress.ip_address(lan_ip)),
     ]
+    if lan_ip != "127.0.0.1":
+        san_list.append(x509.IPAddress(ipaddress.ip_address(lan_ip)))
     srv_cert = (
         x509.CertificateBuilder()
         .subject_name(srv_name)
@@ -84,6 +93,32 @@ def generate_certs(lan_ip: str, out_dir: Path) -> None:
         .not_valid_before(now - datetime.timedelta(minutes=5))
         .not_valid_after(now + datetime.timedelta(days=825))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                key_encipherment=True,
+                content_commitment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+            critical=False,
+        )
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(srv_key.public_key()),
+            critical=False,
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
         .add_extension(x509.SubjectAlternativeName(san_list), critical=False)
         .sign(ca_key, hashes.SHA256())
     )

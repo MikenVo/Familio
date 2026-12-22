@@ -1,6 +1,9 @@
 from PySide6.QtCore import QTimer, Signal, Qt
-from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
+from parent_ui.api.remote_demo import Notification, RequestStatus
+from parent_ui.api.ws_client import ParentWsClient
+from parent_ui.components.toast import ParentToast
 from parent_ui.components.widgets import Card, Dropdown, PendingBadge, Sidebar, button, label
 
 from parent_ui.pages.overview import Overview
@@ -8,11 +11,10 @@ from parent_ui.pages.insights import Insights
 from parent_ui.pages.categories import CategoryPage
 from parent_ui.pages.devices import Devices
 from parent_ui.pages.remote import RemotePage
-from parent_ui.api.remote_demo import RequestStatus
 from parent_ui.pages.policy import PolicyPage
 from parent_ui.state.policy import PolicyState
 from parent_ui.services.overview import summary
-from parent_ui.models import DeviceStatus
+from parent_ui.models import ApiError, DeviceStatus
 
 ENTRIES = [
     ("Tổng quan", "home_idle"), ("Quản lý thiết bị", "activity"),
@@ -26,6 +28,7 @@ ENTRIES = [
 
 class Dashboard(QWidget):
     logout = Signal()
+    tray_notify = Signal(str, str)
 
     def __init__(self, session, family):
         super().__init__(objectName="workspace")
@@ -35,6 +38,8 @@ class Dashboard(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.sidebar = Sidebar(ENTRIES, session)
         self.request_badge = PendingBadge(self.sidebar.buttons[5])
+        self.security_badge = PendingBadge(self.sidebar.buttons[8])
+        self.notice_badge = PendingBadge(self.sidebar.buttons[11])
         layout.addWidget(self.sidebar)
         content = self.content = QVBoxLayout()
         content.setContentsMargins(24, 24, 24, 24)
@@ -107,6 +112,24 @@ class Dashboard(QWidget):
         self.clock = QTimer(self,interval=500)
         self.clock.timeout.connect(self.tick)
         self.clock.start()
+        self.toast = ParentToast(self)
+        self.toast.activated.connect(self._open_from_toast)
+        self._ws_connected = False
+        self.ws_client = None
+        self.fallback_poll = QTimer(self, interval=7000)
+        self.fallback_poll.timeout.connect(self._poll_fallback)
+        if self._is_live and hasattr(family.client, "session_cookie"):
+            self.ws_client = ParentWsClient(
+                family.client.base_url,
+                family.client.session_cookie,
+                ca_cert=getattr(family.client, "ca_cert", None),
+                parent=self,
+            )
+            self.ws_client.connected_changed.connect(self._on_ws_connection)
+            self.ws_client.event_received.connect(self._on_ws_event)
+            self.ws_client.session_expired.connect(self.devices.expired.emit)
+            self.ws_client.start()
+            self.fallback_poll.start()
         self.navigate(0)
 
     def build_overview(self):
@@ -136,8 +159,11 @@ class Dashboard(QWidget):
         items = [f"{d.device_name} · {names[d.child_id]} · {d.heartbeat} · {self.remote.description(d.device_id)}" for d in recent]
         page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị gần đây", "\n".join(items) or "Chưa có thiết bị"))
         history = sorted(self.remote.requests.values(), key=lambda r:r.created_at,reverse=True)[:3]
+        def _req_line(r):
+            reason_part = f" · {r.reason}" if (r.reason or "").strip() else ""
+            return f"{names.get(r.child_id, r.child_id)} · +{r.minutes} phút · {r.status.value}{reason_part}"
         page.layout().insertWidget(page.layout().count()-1, Card("Yêu cầu gần đây", "\n".join(
-            f"{names.get(r.child_id, r.child_id)} · +{r.minutes} phút · {r.status.value}" for r in history) or "Chưa có yêu cầu"))
+            _req_line(r) for r in history) or "Chưa có yêu cầu"))
         active = [f"{d.device_name} · {names[d.child_id]} · {self.remote.description(d.device_id)}" for d in devices
                   if self.remote.locked.get(d.device_id) or d.device_id in self.remote.pauses]
         if active:
@@ -186,9 +212,75 @@ class Dashboard(QWidget):
 
     def refresh_badges(self):
         pending = sum(r.status == RequestStatus.PENDING for r in self.remote.requests.values())
-        unread = sum(not n.read for n in self.remote.notifications)
+        unread_all = sum(not n.read for n in self.remote.notifications)
+        unread_sec = sum(not n.read and n.category == "security" for n in self.remote.notifications)
         self.request_badge.set_count(pending)
-        self.sidebar.buttons[11].setText(f"  {ENTRIES[11][0]}   ({unread})")
+        self.security_badge.set_count(unread_sec)
+        self.notice_badge.set_count(unread_all)
+
+    def _open_from_toast(self, index: int):
+        win = self.window()
+        if win is not None:
+            win.showNormal()
+            win.raise_()
+            win.activateWindow()
+        self.menu.choose(index)
+
+    def _on_ws_connection(self, connected: bool):
+        self._ws_connected = bool(connected)
+        if connected:
+            self.fallback_poll.stop()
+        elif self._is_live and not self.fallback_poll.isActive():
+            self.fallback_poll.start()
+
+    def _poll_fallback(self):
+        if not self._is_live or self._ws_connected:
+            return
+        try:
+            self.family.refresh(self.family.child_id)
+            if self.family.child_id is not None:
+                self.remote.for_child(self.family.child_id)
+            self.update_remote()
+        except ApiError as err:
+            if err.code == "SESSION_EXPIRED":
+                self.devices.expired.emit()
+        except Exception:
+            pass
+
+    def _on_ws_event(self, ev: dict):
+        if not isinstance(ev, dict):
+            return
+        ev_type = str(ev.get("event") or "")
+        category = str(ev.get("category") or "activity")
+        title = str(ev.get("title") or "Thông báo từ thiết bị")
+        message = str(ev.get("message") or ev_type)
+        ts = float(ev.get("ts") or 0) or __import__("time").time()
+        device_id = ev.get("device_id")
+
+        note_cat = "security" if category == "security" or ev_type in ("clock_tamper", "uninstall_requested", "security_alert") else category
+        self.remote.notifications.insert(0, Notification(f"{title} — {message}", ts, category=note_cat))
+        if len(self.remote.notifications) > 200:
+            del self.remote.notifications[200:]
+
+        target_index = 5 if ev_type == "unlock_request" else (8 if note_cat == "security" else 11)
+        self.toast.show_notification(title, message, category=note_cat, target_index=target_index)
+        QApplication.beep()
+        self.tray_notify.emit(title, message)
+
+        try:
+            if ev_type in ("device_enrolled", "device_online", "device_offline", "locked", "unlocked"):
+                self.family.refresh(self.family.child_id)
+            if ev_type == "unlock_request" and self.family.child_id is not None:
+                self.remote.for_child(self.family.child_id)
+            if ev_type == "command_ack" and device_id and hasattr(self.remote, "refresh_device_commands"):
+                self.remote.refresh_device_commands(str(device_id))
+            self.update_remote()
+            self.refresh_insights()
+        except ApiError as err:
+            if err.code == "SESSION_EXPIRED":
+                self.devices.expired.emit()
+        except Exception:
+            self.refresh_badges()
 
     def update_remote(self):
         self.refresh_badges()
@@ -203,6 +295,11 @@ class Dashboard(QWidget):
             page.render()
 
     def shutdown(self):
+        self.fallback_poll.stop()
+        if self.ws_client is not None:
+            self.ws_client.stop()
+        if hasattr(self, "toast") and self.toast is not None:
+            self.toast.close()
         for page in self.insights.values():
             if page.dialog:
                 page.dialog.reject()

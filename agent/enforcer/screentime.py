@@ -692,7 +692,11 @@ class ScreenTimeEnforcer:
         self.policy_id: int = 1
         self._raw_daily_quota_min: float | int | dict[str, float | int] = 120
         self.grace_period_sec: int = 60
+        self.schedule_grace_sec: int = 3
         self.idle_timeout_sec: int = 300
+        self.clock_tamper_detected: bool = False
+        self._prev_wall_ts: float | None = None
+        self._prev_wall_mono: float | None = None
         self.schedule_7x48: list[list[int]] = build_default_schedule_7x48(1)
         self.reload_policy()
 
@@ -919,6 +923,11 @@ class ScreenTimeEnforcer:
             )
 
         self.grace_period_sec = max(0, int(active_policy.get("grace_period_sec", 60)))
+        if "schedule_grace_sec" in active_policy and active_policy["schedule_grace_sec"] is not None:
+            self.schedule_grace_sec = max(0, int(active_policy["schedule_grace_sec"]))
+        else:
+            # Ngoài khung giờ cho phép phải khóa trong vòng <= 5 giây theo đặc tả F1
+            self.schedule_grace_sec = min(self.grace_period_sec, 3)
         self.idle_timeout_sec = max(1, int(active_policy.get("idle_timeout_sec", 300)))
 
         if (
@@ -1366,6 +1375,21 @@ class ScreenTimeEnforcer:
         now_utc_ts = int(wall_dt.timestamp())
         weekday, slot = get_schedule_slot(wall_dt)
 
+        # Phát hiện lùi đồng hồ cục bộ (> 120 giây) ngay cả khi chưa tới chu kỳ Heartbeat
+        if self._prev_wall_ts is not None and self._prev_wall_mono is not None:
+            wall_step = float(now_utc_ts) - self._prev_wall_ts
+            mono_step_raw = max(0.0, now_mono - self._prev_wall_mono)
+            if (wall_step - mono_step_raw) < -120.0:
+                self.clock_tamper_detected = True
+                self._enqueue_enforcer_event(
+                    now_utc_ts=max(int(self._prev_wall_ts), now_utc_ts),
+                    event_type="quota_warning",
+                    subject="clock_tamper_rollback",
+                    duration_sec=self.quota_used_sec,
+                )
+        self._prev_wall_ts = float(now_utc_ts)
+        self._prev_wall_mono = now_mono
+
         is_locked = bool(self.is_locked_fn())
         raw_idle = self.idle_sec_fn()
         idle_sec = 0.0 if raw_idle is None else max(0.0, float(raw_idle))
@@ -1577,16 +1601,19 @@ class ScreenTimeEnforcer:
                 violation_reason = (
                     "quota_exceeded" if quota_exceeded else "schedule_restricted"
                 )
+                effective_grace_sec = (
+                    float(self.grace_period_sec)
+                    if quota_exceeded
+                    else float(self.schedule_grace_sec)
+                )
                 if self._grace_start_mono is None:
                     self._grace_start_mono = now_mono
                     self._grace_reason = violation_reason
 
                 grace_elapsed = max(0.0, now_mono - self._grace_start_mono)
-                grace_remaining_sec = max(
-                    0.0, float(self.grace_period_sec) - grace_elapsed
-                )
+                grace_remaining_sec = max(0.0, effective_grace_sec - grace_elapsed)
 
-                if grace_elapsed >= float(self.grace_period_sec) - 1e-9:
+                if grace_elapsed >= effective_grace_sec - 1e-9:
                     status_str = "LOCKED"
                     if not self._is_locked_by_enforcer:
                         self._is_locked_by_enforcer = True

@@ -1,5 +1,4 @@
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 
 class WindowTray(QSystemTrayIcon):
@@ -18,35 +17,6 @@ class WindowTray(QSystemTrayIcon):
     def on_activated(self, reason):
         if reason in (self.ActivationReason.Trigger, self.ActivationReason.DoubleClick):
             self.open_window()
-
-
-class TrayIcon(WindowTray):
-    def __init__(self, window, icon):
-        super().__init__(window, icon)
-        open_action = self.menu.addAction("Mở Familio")
-        open_action.triggered.connect(self.open_window)
-        self.status_action = self.menu.addAction(window.connection.text())
-        self.status_action.setEnabled(False)
-        self.menu.addSeparator()
-        self.sync_action = self.menu.addAction("Đồng bộ ngay")
-        self.sync_action.setEnabled(False)
-        self.sync_action.triggered.connect(window.force_sync)
-        self.update_status(window.connection.text())
-
-    def update_status(self, text):
-        self.status_action.setText(text)
-        self.setToolTip(f"Familio · {text}")
-
-    def notify(self, title, message):
-        if self.supportsMessages():
-            self.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 8000)
-        else:
-            notice = QMessageBox(parent=self.window)
-            notice.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-            notice.setTextFormat(Qt.TextFormat.PlainText)
-            notice.setWindowTitle(title)
-            notice.setText(message)
-            notice.show()
 
 
 class DashboardTray(WindowTray):

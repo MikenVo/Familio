@@ -63,16 +63,21 @@ class ActivityPage(RecordPage):
 
     def refresh(self):
         apps = self.client.applications()
-        if not self.available(bool(apps)):
+        raw_domains = self.client.domains() if hasattr(self.client, "domains") else []
+        has_records = bool(apps or raw_domains)
+        if not self.available(has_records):
             return
         self.total.setText(duration(self.client.used))
-        self.count.setText(f"{len(apps)} ứng dụng")
+        self.count.setText(
+            f"{len(apps)} ứng dụng · {len(raw_domains)} trang web" if raw_domains else f"{len(apps)} ứng dụng"
+        )
         totals = Counter()
         for app in apps:
             totals[app.category] += app.seconds
         self.chart.totals = totals
         self.chart.update()
-        snapshot = [(a.name, a.site, a.category, a.icon, a.seconds // 60) for a in apps]
+        dom_snap = [(d.get("domain"), d.get("count"), d.get("blocked")) for d in raw_domains]
+        snapshot = ([(a.name, a.site, a.category, a.icon, a.seconds // 60) for a in apps], dom_snap)
         if self.last == snapshot:
             return
         self.last = snapshot
@@ -80,6 +85,21 @@ class ActivityPage(RecordPage):
             for child in body.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
                 child.hide()
                 child.deleteLater()
+            if index == 1 and raw_domains:
+                body.setFixedHeight(max(1, len(raw_domains)) * 75)
+                for i, dom in enumerate(raw_domains):
+                    row = QWidget(body)
+                    row.setGeometry(0, i * 75, 288, 75)
+                    tile = label(row, "", "tile", 0, 17, 40, 40)
+                    Picture(tile, "shield" if dom.get("blocked") else "globe", 10, 10, 20)
+                    label(row, str(dom.get("domain") or ""), "recordTitle", 52, 14, 150, 23)
+                    label(row, "Đã chặn" if dom.get("blocked") else "Đã truy cập", "summary", 52, 35, 152, 21)
+                    cnt = label(row, f"{int(dom.get('count') or 0)} lượt", "recordValue", 178, 24, 105, 24)
+                    cnt.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    if i < len(raw_domains) - 1:
+                        label(row, "", "divider", 0, 74, 288, 1)
+                    row.show()
+                continue
             entries = [a for a in apps if not index or a.site]
             body.setFixedHeight(max(1, len(entries)) * 75)
             for i, app in enumerate(entries):

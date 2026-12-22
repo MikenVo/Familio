@@ -1,5 +1,5 @@
 """Read models and deterministic device-level history for the desktop demo."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import json
 import re
@@ -35,6 +35,9 @@ class UsageStatistics:
     groups: dict
     apps: dict
     devices: dict
+    domains: list = field(default_factory=list)
+    blocked_summary: dict = field(default_factory=dict)
+    unlock_requests: list = field(default_factory=list)
 
     @property
     def measured(self):
@@ -134,5 +137,8 @@ def action_name(event):
             "DECIDE_UNLOCK_REQUEST":"Xử lý yêu cầu thêm giờ", "DISPATCH_COMMAND":"Gửi lệnh điều khiển thiết bị",
             "WIPE_CHILD_DATA":"Xóa dữ liệu hoạt động trẻ (F3)", "CHANGE_PASSWORD":"Đổi mật khẩu tài khoản",
             "CLOCK_SKEW_DETECTED":"Phát hiện lệch đồng hồ hệ thống",
+            "PARENT_VERIFY_DEVICE":"Xác thực phụ huynh trên máy trẻ",
+            "PARENT_VERIFY_FAILED":"Nhập sai mật khẩu phụ huynh",
+            "UNINSTALL_REQUESTED":"Yêu cầu gỡ cài đặt Familio",
             "LOCK":"Gửi lệnh khóa", "UNLOCK":"Gửi lệnh mở khóa", "START_PAUSE":"Bắt đầu tạm nghỉ",
             "END_PAUSE":"Kết thúc tạm nghỉ"}.get(event.action,event.action)

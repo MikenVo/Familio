@@ -47,23 +47,14 @@ class HistoryPage(RecordPage):
         for day in sorted({c.when.date() for c in client.changes}, reverse=True):
             self.day.addItem(day.strftime("%d/%m/%Y"), day.isoformat())
 
-        panel = card(self.content, "", 32, 168, 672, 432)
+        self.panel = card(self.content, "", 32, 168, 672, 432)
         for x, title in ((24, "NỘI DUNG"), (308, "NGƯỜI THỰC HIỆN"), (500, "THỜI GIAN")):
-            label(panel, title, "smallBold", x, 12, 164, 22)
-        label(panel, "", "divider", 24, 48, 624, 1)
-        self.no_match = label(panel, "Không tìm thấy thay đổi phù hợp.", "subtitle", 24, 170, 624, 42, True)
+            label(self.panel, title, "smallBold", x, 12, 164, 22)
+        label(self.panel, "", "divider", 24, 48, 624, 1)
+        self.no_match = label(self.panel, "Không tìm thấy thay đổi phù hợp.", "subtitle", 24, 170, 624, 42, True)
         self.rows = []
-        for change in client.changes:
-            row = button(panel, "", (24, 0, 624, 52), lambda checked, c=change: self.toggle(c))
-            row.setAccessibleName("Xem chi tiết " + change.action)
-            label(row, change.action, "recordTitle", 0, 10, 270, 24)
-            label(row, change.actor, "detail", 284, 10, 180, 24)
-            label(row, change.when.strftime("%d/%m · %H:%M"), "detail", 476, 10, 122, 24)
-            arrow = (Picture(row, "chevron-down", 604, 16, 14),
-                     Picture(row, "chevron-up", 604, 16, 14))
-            label(row, "", "divider", 0, 51, 624, 1)
-            self.rows.append((change, row, arrow))
-        self.details = button(panel, "", (24, 96, 624, 128), self.denied.emit)
+        self._rendered_changes = None
+        self.details = button(self.panel, "", (24, 96, 624, 128), self.denied.emit)
         self.details.setObjectName("recordDetail")
         self.details.setAccessibleName("Chi tiết thay đổi, chỉ xem")
         self.details.setCursor(Qt.ArrowCursor)
@@ -84,7 +75,56 @@ class HistoryPage(RecordPage):
         self.kind.currentIndexChanged.connect(self.refresh)
         self.day.currentIndexChanged.connect(self.refresh)
         client.minute_changed.connect(self.refresh)
+        self._rebuild_rows()
         self.refresh()
+
+    def _rebuild_rows(self):
+        changes = tuple(self.client.changes)
+        self._rendered_changes = changes
+        for _, row, _ in self.rows:
+            row.hide()
+            row.deleteLater()
+        self.rows = []
+
+        labels = {
+            "Hạn mức": "Hạn mức hằng ngày",
+            "Lịch tuần": "Lịch tuần",
+            "Xin giờ": "Xin thêm giờ",
+            "Ngân sách": "Ngân sách thời gian",
+        }
+        cur_kind = self.kind.currentData()
+        cur_day = self.day.currentData()
+        self.kind.blockSignals(True)
+        self.kind.clear()
+        self.kind.addItem("Tất cả thay đổi")
+        for kind in dict.fromkeys(c.kind for c in changes):
+            self.kind.addItem(labels.get(kind, kind), kind)
+        k_idx = self.kind.findData(cur_kind)
+        self.kind.setCurrentIndex(k_idx if k_idx >= 0 else 0)
+        self.kind.blockSignals(False)
+
+        self.day.blockSignals(True)
+        self.day.clear()
+        self.day.addItem("7 ngày qua", "week")
+        self.day.addItem("Tất cả ngày")
+        for day in sorted({c.when.date() for c in changes}, reverse=True):
+            self.day.addItem(day.strftime("%d/%m/%Y"), day.isoformat())
+        d_idx = self.day.findData(cur_day)
+        self.day.setCurrentIndex(d_idx if d_idx >= 0 else 0)
+        self.day.blockSignals(False)
+
+        for change in changes:
+            row = button(self.panel, "", (24, 0, 624, 52), lambda checked, c=change: self.toggle(c))
+            row.setAccessibleName("Xem chi tiết " + change.action)
+            label(row, change.action, "recordTitle", 0, 10, 270, 24)
+            label(row, change.actor, "detail", 284, 10, 180, 24)
+            label(row, change.when.strftime("%d/%m · %H:%M"), "detail", 476, 10, 122, 24)
+            arrow = (Picture(row, "chevron-down", 604, 16, 14),
+                     Picture(row, "chevron-up", 604, 16, 14))
+            label(row, "", "divider", 0, 51, 624, 1)
+            self.rows.append((change, row, arrow))
+        if self.expanded not in changes:
+            self.expanded = next(iter(changes), None)
 
     def toggle(self, change):
         self.expanded = None if self.expanded == change else change
@@ -104,6 +144,8 @@ class HistoryPage(RecordPage):
         return searchable(self.search.text().strip()) in searchable(text)
 
     def refresh(self):
+        if tuple(self.client.changes) != self._rendered_changes:
+            self._rebuild_rows()
         if not self.available(bool(self.client.changes)):
             return
         y = 49

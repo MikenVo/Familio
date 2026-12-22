@@ -36,7 +36,13 @@ MESSAGES = {
     "group_warning": ("HẠN MỨC NHÓM", "Nhóm ứng dụng sắp hết giờ",
                       "Nhóm ứng dụng này đã hết hạn mức hôm nay và sẽ sớm được đóng lại."),
     "lock_countdown": ("MÁY SẮP KHÓA", "Hãy lưu lại bài làm ngay",
-                       "Đã hết thời gian sử dụng. Máy tính sẽ tự động khóa sau ít giây nữa."),
+                       "Máy tính sẽ tự động khóa sau ít giây nữa."),
+    "device_unlocked": ("ĐÃ MỞ KHÓA", "Thiết bị đã được mở khóa",
+                        "Phụ huynh đã mở khóa thiết bị. Em có thể tiếp tục sử dụng nhé!"),
+    "data_wiped": ("DỮ LIỆU HOẠT ĐỘNG", "Đã xóa lịch sử hoạt động",
+                   "Phụ huynh đã xóa dữ liệu hoạt động cục bộ trên thiết bị này."),
+    "policy_updated": ("CẬP NHẬT CHÍNH SÁCH", "Chính sách vừa được cập nhật",
+                       "Phụ huynh vừa thay đổi quy tắc sử dụng cho thiết bị của em."),
     "device_revoked": ("MẤT GHÉP ĐÔI", "Thiết bị đã bị thu hồi",
                        "Phụ huynh đã thu hồi thiết bị khỏi tài khoản gia đình. Vào Cài đặt để ghép đôi lại bằng mã mới."),
 }
@@ -183,11 +189,22 @@ class ChildAlert(QDialog):
         elif mode == "group_warning":
             body = str(self._event_data.get("message") or body)
         elif mode == "lock_countdown":
-            reason_key = self._event_data.get("reason")
-            reason_vi = LOCK_REASONS.get(reason_key, reason_key or "")
-            base_msg = str(self._event_data.get("message") or body)
+            reason_key = str(self._event_data.get("reason") or "").strip()
+            raw_grace = self._event_data.get("grace_sec", 60)
+            sec_int = max(0, int(raw_grace)) if isinstance(raw_grace, (int, float)) and not isinstance(raw_grace, bool) else 60
+            if reason_key == "quota_exceeded":
+                title = "Đã hết thời gian hôm nay"
+                default_body = f"Đã hết hạn mức sử dụng hôm nay. Máy sẽ tự động khóa sau {sec_int} giây."
+            elif reason_key in ("outside_schedule", "schedule_restricted"):
+                title = "Ngoài khung giờ cho phép"
+                default_body = f"Hiện đang ngoài khung giờ cho phép. Máy sẽ tự động khóa sau {sec_int} giây."
+            else:
+                title = "Phụ huynh yêu cầu khóa máy"
+                default_body = f"Phụ huynh đã yêu cầu khóa máy khẩn cấp."
+            base_msg = str(self._event_data.get("message") or default_body)
+            reason_vi = LOCK_REASONS.get(reason_key, "")
             body = f"{base_msg} ({reason_vi})" if reason_vi and reason_vi not in base_msg else base_msg
-        elif mode == "device_revoked":
+        elif mode in ("device_unlocked", "data_wiped", "policy_updated", "device_revoked"):
             body = str(self._event_data.get("message") or body)
 
         self.setWindowTitle(f"Familio · {title}")
@@ -195,8 +212,8 @@ class ChildAlert(QDialog):
         self.tag.setFixedWidth(self.tag.fontMetrics().horizontalAdvance(tag) + 22)
         tone = (
             "danger" if mode in ("error", "emergency", "app_blocked", "lock_countdown", "device_revoked")
-            else "warning" if mode in ("rejected", "outside", "blocked_domain", "group_warning")
-            else "success" if mode == "approved"
+            else "warning" if mode in ("rejected", "outside", "blocked_domain", "group_warning", "data_wiped")
+            else "success" if mode in ("approved", "device_unlocked")
             else "default"
         )
         self.tag.setProperty("tone", tone)
@@ -223,14 +240,18 @@ class ChildAlert(QDialog):
             grp = GROUP_NAMES.get(str(self._event_data.get("group", "")), str(self._event_data.get("group", "Nhóm")))
             grace = int(self._event_data.get("grace_sec") or 60)
             info = f"Nhóm {grp} · Đóng sau {grace} giây"
+        elif mode == "policy_updated":
+            ver = self._event_data.get("policy_version") or getattr(self.client, "policy_version", "")
+            info = f"Chính sách · {ver}" if ver else None
         elif mode == "lock_countdown":
             raw_grace = self._event_data.get("grace_sec", 60)
             grace = raw_grace if isinstance(raw_grace, (int, float)) and not isinstance(raw_grace, bool) and 0 <= raw_grace < math.inf else 60
             self._countdown_deadline = monotonic() + float(grace)
             next_at = allowed_time(self._event_data.get("next_allowed_time"))
-            suffix = f" · Mở lại: {next_at}" if next_at and next_at != "Chưa rõ" else ""
-            info = f"Khóa sau {duration(math.ceil(grace))}{suffix}"
-            self._countdown_timer.start()
+            suffix = f" · Mở lại: {next_at}" if next_at and next_at not in ("Chưa rõ", "Chưa xác định") else ""
+            info = (f"Khóa sau {duration(math.ceil(grace))}{suffix}" if grace > 0 else f"Thiết bị đang bị khóa{suffix}")
+            if grace > 0:
+                self._countdown_timer.start()
 
         self.highlight.setVisible(bool(info))
         self.highlight.setText(info or "")

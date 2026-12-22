@@ -1,10 +1,11 @@
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QMainWindow, QScrollArea, QStackedWidget
+from PySide6.QtWidgets import QMainWindow, QMenu, QScrollArea, QStackedWidget, QSystemTrayIcon
 
 from parent_ui.api.mock_client import MockClient, Scenario
 from parent_ui.models import ApiError
 from parent_ui.pages.auth import AuthPage
 from parent_ui.pages.dashboard import Dashboard
+from parent_ui.resources import icon as app_icon
 from parent_ui.services.auth import AuthService
 from parent_ui.state.family import FamilyState
 
@@ -33,6 +34,26 @@ class ParentWindow(QMainWindow):
         self.clock = QTimer(self, interval=500)
         self.clock.timeout.connect(self.check_session)
         self.dashboard = None
+        self.tray = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(app_icon("parentio"), self)
+            self.tray.setToolTip("Parentio · Quản lý gia đình")
+            menu = QMenu(self)
+            open_act = menu.addAction("Mở Parentio")
+            open_act.triggered.connect(self._restore_window)
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(lambda _: self._restore_window())
+            self.tray.show()
+
+    def _restore_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _notify_tray(self, title: str, message: str):
+        if self.tray is not None and self.tray.supportsMessages():
+            if self.isMinimized() or not self.isActiveWindow():
+                self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 6000)
 
     def add_page(self, widget):
         scroll = QScrollArea(widgetResizable=True)
@@ -65,6 +86,7 @@ class ParentWindow(QMainWindow):
         form.clear_secrets()
         self.dashboard = Dashboard(self.auth.state.current, FamilyState(self.client))
         self.dashboard.logout.connect(self.logout)
+        self.dashboard.tray_notify.connect(self._notify_tray)
         self.dashboard.devices.expired.connect(self.expire)
         self.add_page(self.dashboard)
         scroll = self.pages.currentWidget()
@@ -96,6 +118,8 @@ class ParentWindow(QMainWindow):
     def closeEvent(self, event):
         if self.dashboard is not None:
             self.logout()
+        if self.tray is not None:
+            self.tray.hide()
         if hasattr(self.client, "close"):
             self.client.close()
         super().closeEvent(event)
