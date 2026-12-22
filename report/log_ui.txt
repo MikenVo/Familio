@@ -1,0 +1,218 @@
+================================================================================
+FAMILIO (OPENGUARD KIDS) — BÁO CÁO TỔNG HỢP PHÂN HỆ GIAO DIỆN (CHILD UI & PARENT UI)
+================================================================================
+Phân hệ        : Phần A — Child Tray UI (agent/tray_ui/)
+                 Phần B — Parent UI / Parentio (parent_ui/)
+Thành viên     : V (chính), tích hợp liên phân hệ cùng N (Agent) và Đ (Server)
+Môi trường     : Python 3.11.17 (.venv độc lập), PySide6 6.12.1, httpx 0.29.0
+Thiết kế gốc   : Figma Familio (Child Dashboard) & Parentio Light Theme
+Nguồn tổng hợp : log_ui.txt, logs.txt (v1-pre-cleanup), docs/TRAY_UI_DEV_LOG.txt,
+                 docs/PARENT_UI_DEV_LOG.txt, docs/PHASE1_AUDIT_REPORT.md,
+                 docs/PHASE2_INTEGRATION_REPORT.md, lịch sử commit GĐ1 (929b556)
+
+================================================================================
+PHẦN A — CHILD TRAY UI (agent/tray_ui/)
+================================================================================
+
+--------------------------------------------------------------------------------
+A1. TỔNG QUAN PHÂN HỆ CHILD TRAY UI
+--------------------------------------------------------------------------------
+Child Tray UI là ứng dụng khay hệ thống và bảng điều khiển minh bạch chạy trong
+phiên đăng nhập của trẻ (Session 1+) bằng PySide6 (Qt Widgets + QSS). Ứng dụng
+giao tiếp với OGK-Agent qua NDJSON trên Windows Named Pipe (\\.\pipe\FamilioAgent,
+có kiểm tra SID chủ sở hữu S-1-5-18 / S-1-5-32-544) hoặc TCP loopback khi chạy
+-SafeMode không cần quyền Admin. Không lưu token/bí mật, không chỉnh sửa chính
+sách trực tiếp.
+
+Cấu trúc mã nguồn chính (agent/tray_ui/):
+- main.py, __main__.py        : Điểm khởi chạy (--agent, --demo, --enroll, --check-startup)
+- dashboard_window.py         : Cửa sổ Dashboard Figma chính thức (8 trang, sidebar 224px)
+- tray_icon.py                : Biểu tượng khay hệ thống, menu nhanh, tooltip thời gian
+- ipc/ (base.py, client.py, pipe_client.py, tcp_client.py): Transport IPC V2 + Hybrid Idle
+- ipc_dashboard.py            : LiveDashboardClient & LiveParentAccess nối 100% IPC thật
+- audio/win_audio.py          : Ủy quyền tắt/khôi phục âm thanh Windows (pycaw + VK_MEDIA_STOP)
+- pages/                      : home_page, limits, week, activity, notifications, history, settings
+- dialogs/                    : child_alert, time_warning, enrollment, parent_access
+- components/                 : dashboard, sidebar, combo_box (FamilioComboBox chuẩn hóa)
+
+--------------------------------------------------------------------------------
+A2. TIẾN TRÌNH PHÁT TRIỂN & SỬA LỖI THEO MỐC THỜI GIAN
+--------------------------------------------------------------------------------
+[2026-12-03 22:11 - 22:51] Nền tảng Tray UI IPC V2 & Đóng gói Windows
+- Triển khai tầng IPC NDJSON V2 (Named Pipe có kiểm tra owner SID, TCP loopback),
+  adapter âm thanh Windows, MockAgent, tray icon và script đóng gói build.ps1 +
+  workflow .github/workflows/tray-windows.yml.
+- Kiểm thử ban đầu trên macOS (Python 3.11.18, PySide6 6.12.1): 5/5 test_tray_ui
+  PASS; --check-startup exit 0.
+
+[2026-12-13] Xây dựng đầy đủ Child Dashboard theo Figma (Giai đoạn 1 → 6A → 6C)
+- GĐ 1 & Review: Dựng Dashboard 960x680, sidebar 224px, đồng hồ vòng tròn QPainter,
+  font Be Vietnam Pro (kèm fallback Segoe UI/Arial), sửa lỗi cắt icon ở DPI 200%
+  bằng QSvgRenderer trên tọa độ logic (31 SVG hợp lệ).
+- GĐ 2: Hoàn thiện trang Hạn mức hằng ngày, Lịch tuần 7x48 và Ngân sách riêng;
+  toàn bộ thẻ chỉ xem kèm toast "Em không có quyền chỉnh sửa" (2500 ms).
+- GĐ 3: Hoàn thiện trang Hoạt động, Thông báo (badge chưa đọc) và Nhật ký thay đổi
+  (tìm kiếm không dấu, lọc loại/ngày, chi tiết mở rộng).
+- GĐ 4: Hoàn thiện luồng Xin thêm giờ (tối đa 200 ký tự), ChildAlert và popup nổi
+  Desktop TimeWarning 360x180 không cướp focus (WindowDoesNotAcceptFocus,
+  WA_ShowWithoutActivating) cho các mốc 10/5/1/0 phút.
+- GĐ 5: Hoàn thiện trang Cài đặt và hộp thoại xác thực phụ huynh (khóa 15 phút sau
+  5 lần sai, xóa sạch ô nhập & undo stack khi đóng/gửi, không ghi log đầu vào).
+- GĐ 6A & Chuẩn hóa Dropdown: Rà soát vòng đời Qt (0 rò rỉ widget/signal qua 20
+  vòng chuyển trang), tạo FamilioComboBox tùy biến chống lỗi hiển thị popup Qt
+  mặc định. Kết quả kiểm thử trên 6 mức DPI (100%..300%): 34/34 PASS.
+- GĐ 6C: Chuẩn bị thiết kế ghép Dashboard Figma vào IPC V2 (thêm QLockFile đơn
+  phiên trên Windows).
+
+[Giai đoạn Tích hợp Lượt 1 & 2 — Hậu hợp nhất main]
+- Lượt 1:
+  + Thống nhất dashboard_window.MainWindow + DashboardTray làm giao diện duy nhất
+    cho cả chế độ --agent và --demo.
+  + Xây dựng LiveDashboardClient (ipc_dashboard.py) nối 14 trường get_status,
+    request_extra_time, force_sync và mọi sự kiện đẩy từ Agent; bổ sung
+    report_activity (GetLastInputInfo mỗi 5s) phục vụ Hybrid Idle.
+  + Xây dựng EnrollmentDialog (nhập URL + mã XXXX-XXXX), thông báo chặn website
+    (blocked_domain), đếm ngược ân hạn 60s, hỗ trợ ngân sách null (Không giới hạn).
+  + Phòng thủ pycaw trên win_audio.py cho cả API cũ và mới, an toàn khi thiếu loa.
+- Lượt 2:
+  + Chuyển EnrollmentDialog sang gửi lệnh IPC "enroll" xuống Agent (không gọi HTTP
+    trực tiếp từ tiến trình Tray, không giữ token/DPAPI trong Tray).
+  + Xử lý sự kiện device_revoked gọn gàng; bổ sung test kiểm tra owner SID Named
+    Pipe (S-1-5-18, S-1-5-32-544) từ chối user thường bằng PermissionError.
+  + Kết quả hồi quy: 40/40 PASS (test_tray_ui + test_dashboard).
+
+[Giai đoạn 1 (commit 929b556 & f65885d) — Dữ liệu thật, Real-time & Sửa lỗi UI]
+- Thay toàn bộ dữ liệu mẫu ở chế độ Live bằng dữ liệu thật qua IPC:
+  + Trang "Hôm nay em đã dùng gì" (activity.py) lấy từ get_today_activity.
+  + Trang "Nhật ký thay đổi" (history.py) lấy từ get_audit_logs.
+  + Nút "Xác thực phụ huynh" và "Gỡ cài đặt Familio" dùng LiveParentAccess gọi
+    IPC verify_parent_password xác thực mật khẩu thật trên Server.
+- Thông báo 2 chiều real-time: mọi sự kiện từ phụ huynh (SYNC_POLICY, ADD_TIME,
+  extra_time_result, LOCK, UNLOCK, WIPE_LOCAL_DATA, device_revoked) đều tăng badge
+  chưa đọc, hiện popup nổi rõ ràng và thông báo khay.
+- Sửa 2 lỗi UI thực tế đã phát hiện:
+  1. Đồng bộ duy nhất trạng thái Trang chủ từ Agent (không còn mâu thuẫn giữa
+     "Ngoài khung giờ cho phép" và "Đang tính thời gian sử dụng").
+  2. Thông báo "Máy sắp khóa" hiển thị đúng lý do khóa (khóa khẩn cấp từ phụ
+     huynh / ngoài khung giờ cho phép / đã hết hạn mức hôm nay).
+- Bổ sung agent/tray_ui/__main__.py (chạy được python -m agent.tray_ui) và xóa mã
+  chết cũ (agent/tray_ui/main_window.py, agent/tray_ui/dialogs/extra_time.py).
+
+--------------------------------------------------------------------------------
+A3. QUYẾT ĐỊNH KỸ THUẬT & SỐ LIỆU KIỂM CHỨNG CHILD TRAY UI
+--------------------------------------------------------------------------------
+- Không cướp focus khi trẻ đang học: TimeWarning dùng WA_ShowWithoutActivating +
+  WindowDoesNotAcceptFocus; tự ẩn sau 8s (mốc 10p) và 12s (mốc 5p).
+- Bảo mật đầu cuối trên máy trẻ: kiểm tra chủ sở hữu Named Pipe bằng SID Windows;
+  xóa lịch sử undo ô mật khẩu phụ huynh; không đọc SQLite/DPAPI của Agent.
+- Số liệu kiểm thử đã đo:
+  + Bộ test trước dọn GĐ1: 40/40 PASS trên Windows Python 3.11 (.venv).
+  + Vòng đời widget Qt (6A): sau 20 vòng chuyển 8 trang giữ ổn định 484 widget,
+    0 widget rò rỉ sau deleteLater + GC.
+  + Ghép nối 4 chiều (Lượt 2): nhận sự kiện LOCK sau 120.1 ms, device_revoked sau
+    56.6 ms, khép kín xin thêm giờ 1.661 s.
+  + Startup check GĐ1: python -m agent.tray_ui --agent --check-startup -> exit 0.
+
+
+================================================================================
+PHẦN B — PARENT UI / PARENTIO (parent_ui/)
+================================================================================
+
+--------------------------------------------------------------------------------
+B1. TỔNG QUAN PHÂN HỆ PARENT UI (PARENTIO)
+--------------------------------------------------------------------------------
+Parentio (parent_ui/) là ứng dụng quản trị phụ huynh phát triển bằng PySide6
+6.12.1 + httpx 0.29.0 theo thiết kế Light Theme thống nhất với Child Dashboard.
+Ứng dụng hỗ trợ 12 màn hình đầy đủ (Đăng nhập, Tổng quan, Hồ sơ & Thiết bị, Hạn
+mức & Ngân sách, Lịch tuần 7x48, Ứng dụng & Website, Yêu cầu thêm giờ, Điều khiển
+từ xa, Báo cáo tuần & Xuất CSV/PDF, Nhật ký thay đổi, Thông báo, Tài khoản), kết
+nối trực tiếp OGK-Server qua HTTPS (Cookie + CSRF) và WebSocket /api/v1/ws/parent.
+
+Cấu trúc mã nguồn chính (parent_ui/):
+- main.py, __main__.py        : Điểm khởi chạy (--server, --ca-cert, --demo, --check-startup)
+- api/
+  + base.py, mock_client.py   : Giao diện ParentClient và bộ dữ liệu Demo cục bộ
+  + http_client.py            : HttpClient (HTTPS TLS 1.2+, Cookie, CSRF, 401/403/409/429)
+  + ws_client.py              : ParentWsClient kết nối WSS /api/v1/ws/parent + reconnect
+- components/                 : widgets, dialog, schedule (lịch 7x48), usage_chart, toast
+- pages/                      : auth, dashboard, overview, devices, policy, categories,
+                                remote, insights
+- dialogs/devices.py          : Thêm trẻ, tạo mã ghép đôi XXXX-XXXX, thu hồi thiết bị
+- services/                   : auth, overview, categories, reports (xuất CSV & PDF)
+
+--------------------------------------------------------------------------------
+B2. TIẾN TRÌNH PHÁT TRIỂN & SỬA LỖI THEO MỐC THỜI GIAN
+--------------------------------------------------------------------------------
+[2026-12-13] P1 → P3.2 — Nền tảng Parentio, Thiết bị, Chính sách & Light Theme
+- P1 & P1.1: Khung desktop PySide6, xác thực (khóa 5 lần / 900s), Trang Tổng quan.
+- P2: Quản lý hồ sơ trẻ, danh sách thiết bị, dialog tạo mã ghép đôi XXXX-XXXX (tự
+  poll 2s) và xác nhận thu hồi thiết bị (13/13 PASS).
+- P3, P3.1 & P3.2: Trang Hạn mức ngày, Ngân sách theo danh mục (hỗ trợ null không
+  giới hạn vs 0), Lịch tuần 7x48 (kéo/click chọn ô, sao chép, hoàn tác), chuẩn hóa
+  Parentio Light Theme (ParentioComboBox, RoundedMenu, ParentioDialog) (18/18 PASS).
+
+[2026-12-14] P3.3, P4 & P5 — Danh mục động, Lệnh từ xa, Badge, Báo cáo & Audit
+- P4: Trang Yêu cầu thêm giờ, Khóa khẩn cấp, Chế độ tạm nghỉ và badge số yêu cầu
+  PENDING trên sidebar (tối đa 99+) (22/22 → 26/26 PASS).
+- P3.3: Quản lý danh mục ứng dụng động (thêm/xóa nhóm, chuyển quy tắc giữa nhóm,
+  giữ nguyên định danh group_id và toàn bộ app_control) (25/25 PASS).
+- P5: Báo cáo tuần 7 ngày (biểu đồ + tooltip), Nhật ký thay đổi chỉ đọc (phân
+  trang 10 dòng, hiển thị diff trước/sau đã lọc bí mật), Trung tâm thông báo, Đổi
+  mật khẩu (31/31 PASS ở DPI 100% và 200%).
+
+[Giai đoạn Tích hợp Lượt 1 & 2 — Chuyển từ Demo sang Live Client thật]
+- Lượt 1:
+  + Xây dựng parent_ui/api/http_client.py (HttpClient + LiveRemoteBridge) ánh xạ
+    100% bộ /api/v1/web/* với xác thực Root CA (FAMILIO_CA_CERT), cookie tự động,
+    header X-CSRF-Token trên mọi thao tác ghi, xử lý chuẩn 401/403/409/429.
+  + Mở rộng CategoriesPage (BLOCKLIST/ALLOWLIST, blocked/allowed_apps, dns_control
+    SafeSearch & danh mục chặn), InsightsPage (xuất CSV, xóa dữ liệu F3, đổi mật
+    khẩu thật), RemotePage (SYNC_POLICY, WIPE_LOCAL_DATA, đọc trạng thái ACK).
+  + Sửa toàn bộ lỗi tương thích Live trên 12 trang, thêm parent_ui/tests/
+    test_http_client.py (33/33 PASS).
+- Lượt 2:
+  + Thống nhất validate app_control.mode (BLOCKLIST/ALLOWLIST) ở model và UI.
+  + Nghiệm thu live 4 chiều thành công trọn bộ 6/6 kịch bản A–F.
+
+[Giai đoạn 1 (commit 929b556 & f65885d) — Real-time WS, PDF & Sửa 4 lỗi UI]
+- Bổ sung parent_ui/api/ws_client.py (ParentWsClient): kết nối WSS
+  /api/v1/ws/parent bằng cookie ogk_session, tự reconnect theo backoff, có polling
+  dự phòng 5–10s chỉ khi WS mất kết nối.
+- Bổ sung parent_ui/components/toast.py (ParentToast): popup nổi góc màn hình
+  không cướp focus + thông báo khay hệ thống khi cửa sổ thu nhỏ; thêm 3 chấm đỏ /
+  badge đếm chưa đọc trên sidebar (Thông báo, Yêu cầu thêm giờ, Sự kiện bảo mật)
+  và tự cập nhật trang đang mở không cần bấm Làm mới.
+- Bổ sung xuất báo cáo định dạng PDF bên cạnh CSV (parent_ui/services/reports.py
+  & pages/insights.py dùng QPdfWriter/QTextDocument của PySide6).
+- Sửa 4 lỗi UI thực tế đã phát hiện:
+  1. Xóa nhãn "Đã lưu trong Demo" ở chế độ Live -> hiển thị "Đã lưu · Phiên bản X";
+     đổi fallback tên hiển thị "Phụ huynh Demo" thành "Phụ huynh".
+  2. Hiển thị đầy đủ nội dung lý do (reason) trẻ đã nhập trên thẻ Yêu cầu thêm giờ.
+  3. Ẩn khu vực chọn hồ sơ trẻ & dropdown trong hộp thoại "Thêm thiết bị" khi đã
+     hiện trạng thái "Ghép đôi thành công".
+  4. Bổ sung parent_ui/__main__.py (chạy được python -m parent_ui).
+
+--------------------------------------------------------------------------------
+B3. QUYẾT ĐỊNH KỸ THUẬT & SỐ LIỆU KIỂM CHỨNG PARENT UI
+--------------------------------------------------------------------------------
+- Kiến trúc tách tầng rõ ràng: HttpClient thuần Python (httpx, không phụ thuộc Qt)
+  giúp dễ kiểm thử độc lập với FastAPI TestClient và tái sử dụng logic nghiệp vụ.
+- Tối ưu trải nghiệm Real-time: ưu tiên WSS push /api/v1/ws/parent (độ trễ <1s),
+  chỉ kích hoạt polling dự phòng khi WS mất kết nối để giảm tải Server.
+- Số liệu kiểm thử đã đo:
+  + Bộ test trước dọn GĐ1: 33/33 PASS trên Windows Python 3.11 (.venv).
+  + Startup check GĐ1: python -m parent_ui --server https://127.0.0.1:8443
+    --check-startup -> exit 0.
+  + Smoke test GĐ1: WebSocket /api/v1/ws/parent nhận push unlock_request tức thì.
+
+================================================================================
+PHẦN C — GIỚI HẠN & LƯU Ý KHI VIẾT BÁO CÁO (CHUNG CẢ 2 PHÂN HỆ UI)
+================================================================================
+- Theo đặc tả gốc DoAn01.docx, bảng điều khiển phụ huynh dự kiến có phiên bản Web
+  mobile (/dashboard). Hiện tại trên nhánh main, Parentio đang được triển khai
+  dưới dạng ứng dụng desktop PySide6 tại parent_ui/ nhằm hoàn thiện sớm luồng 4
+  chiều trên Windows; việc tách giao diện Web mobile /dashboard được lên kế hoạch
+  cho Giai đoạn 3 và cần ghi chú minh bạch trong README cũng như báo cáo nộp bài.
+- Các bài test giao diện tự động chạy ổn định với QT_QPA_PLATFORM=offscreen trên
+  môi trường CI/Windows mà không làm bật cửa sổ thật hoặc cướp tiêu điểm bàn phím.
+================================================================================

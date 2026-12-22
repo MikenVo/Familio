@@ -1,0 +1,185 @@
+================================================================================
+FAMILIO (OPENGUARD KIDS) — BÁO CÁO TỔNG HỢP PHÂN HỆ SERVER (OGK-SERVER)
+================================================================================
+Phân hệ        : OGK-Server (FastAPI + Uvicorn HTTPS/WSS + SQLite WAL)
+Thành viên     : Đ (chính), tích hợp liên phân hệ cùng N (Agent) và V (UI)
+Môi trường     : Python 3.13.7 (.server-venv độc lập), Windows 10/11 x64
+Hợp đồng       : docs/api_contract_v1.md, bộ Web API /api/v1/web/*
+Nguồn tổng hợp : log_server.txt (v1-pre-cleanup), docs/PHASE1_AUDIT_REPORT.md,
+                 docs/PHASE2_INTEGRATION_REPORT.md, lịch sử commit GĐ1 (929b556)
+
+================================================================================
+1. TỔNG QUAN PHÂN HỆ
+================================================================================
+OGK-Server là máy chủ trung tâm cung cấp đồng thời 2 bề mặt giao tiếp bảo mật
+trên cùng cổng HTTPS/WSS 8443 (TLS 1.2+):
+1. Giao diện Thiết bị (/api/v1/* & /api/v1/ws/agent):
+   Phục vụ OGK-Agent ghép đôi (enroll), xác thực JWT 15 phút + refresh token 7
+   ngày (lưu SHA-256 hash), heartbeat 60s, tải chính sách ký HMAC-SHA256, nhận lô
+   sự kiện 7 trường chống trùng (idempotency_key), đẩy lệnh khẩn hai đường (Dual
+   Delivery: WSS + Heartbeat fallback), xác thực mật khẩu phụ huynh từ máy trẻ
+   (/device/verify-parent) và cung cấp nhật ký minh bạch (/device/audit-logs).
+2. Giao diện Phụ huynh (/api/v1/web/* & /api/v1/ws/parent):
+   Phục vụ quản trị gia đình theo mô hình 1 parent : n children : m devices, phân
+   quyền 3 vai trò (parent, child-view, admin), xác thực cookie HttpOnly/Secure/
+   SameSite=Lax (12 giờ) + CSRF header X-CSRF-Token + khóa tài khoản 15 phút sau
+   5 lần sai, quản lý chính sách có kiểm soát xung đột phiên bản (409), duyệt yêu
+   cầu thêm giờ, báo cáo/xuất CSV, audit logs, xóa dữ liệu F3 và đẩy sự kiện
+   real-time qua WebSocket /api/v1/ws/parent.
+
+Cấu trúc mã nguồn chính (server/):
+- server/main.py       : Ứng dụng FastAPI, REST APIs, WebSocket Agent & Parent,
+                         lifespan khởi tạo DB & tác vụ nền xóa dữ liệu quá 90 ngày
+- server/database.py   : Quản lý SQLite WAL (13 bảng), busy_timeout=5000, migration
+- server/auth.py       : JWT access_token (15p), refresh_token (7d), verify_ws_token
+- server/auth_web.py   : Băm mật khẩu scrypt, cookie session 12h, CSRF, lockout 5/15p,
+                         phân quyền 3 vai trò & chống IDOR ở tầng truy vấn
+- server/rate_limit.py : Giới hạn tần suất theo IP (trả HTTP 429 + Retry-After)
+- server/ws_manager.py : Quản lý kết nối WebSocket Agent & Parent, Dual Delivery
+- server/gen_certs.py  : Sinh Self-signed Root CA & Server Cert (X.509v3 RFC 5280)
+- server/seed.py       : Khởi tạo tài khoản mẫu & hồ sơ trẻ mặc định
+
+================================================================================
+2. TIẾN TRÌNH PHÁT TRIỂN & SỬA LỖI THEO MỐC THỜI GIAN
+================================================================================
+
+[2026-11-26 19:11 - 21:17] Giai đoạn 1–3 — Dựng khung FastAPI, SQLite WAL & Hợp đồng v1
+- Tạo server/gen_certs.py sinh Self-signed Root CA (root_ca.crt), server.crt/key
+  có SAN IP/localhost và xuất ROOT_CA_SHA256.
+- Tạo server/database.py với SQLite WAL (PRAGMA journal_mode=WAL) và chuyển
+  get_connection() sang @contextmanager tự commit/rollback/close chống rò rỉ
+  kết nối trên Windows.
+- Tạo server/auth.py (JWT 15p, refresh 7 ngày lưu SHA-256 hash, policy_secret 32B,
+  chống IDOR verify_device_id) và server/ws_manager.py (Dual Delivery).
+- Hoàn thiện 6 REST endpoint + 1 WebSocket chuẩn docs/api_contract_v1.md và bộ
+  test server/test_contract.py (5/5 PASS).
+
+[2026-11-30 07:55 - 11:03] Thử nghiệm liên thông LAN đầu tiên với Agent
+- Test tích hợp thực tế qua mạng LAN (10.122.4.242:8443) với nhánh Agent của N:
+  TLS Pinning, Enroll, Heartbeat, Policy HMAC-SHA256, Events Batch, Dual Delivery
+  đường 1 (WebSocket < 2s/lệnh) và đường 2 (Heartbeat fallback) đều PASS.
+- Phát hiện sự cố rớt WebSocket mỗi ~40s do Server tự gửi text JSON PING trong
+  khi Agent phản hồi native WS PONG frame; ghi nhận để chuẩn hóa theo RFC 6455.
+
+[2026-12-08 08:38 - 09:25] Mở rộng Web API Phụ huynh, 3 vai trò & Bảo mật F3–F5
+- Mở rộng database.py thêm 5 bảng: parents (có linked_child_id), children,
+  web_sessions, login_attempts, audit_logs.
+- Tạo server/seed.py với 3 tài khoản mẫu: parent@familio.local (parent),
+  child@familio.local (child-view, gắn child_id=3), admin@familio.local (admin),
+  mật khẩu băm bằng scrypt.
+- Triển khai đầy đủ API quản trị dưới /api/v1/web/*:
+  + Auth: login, logout, me (khóa 15p sau 5 lần sai, cookie HttpOnly/Secure/
+    SameSite=Lax 12h, X-CSRF-Token).
+  + Quản lý gia đình & thiết bị: danh sách/thêm trẻ, tạo mã ghép đôi XXXX-XXXX
+    (10 phút), danh sách & thu hồi thiết bị (REVOKED + hủy refresh_tokens).
+  + Chính sách & Lệnh khẩn: GET/PUT policy (chuẩn dns_control 6 nhóm), gửi 5 lệnh
+    khẩn qua Dual Delivery.
+  + Báo cáo & Quyền riêng tư F3: reports (ngày/tuần, top 10 app/domain, số lần
+    chặn, unlock_requests), xuất CSV UTF-8 BOM, audit-logs phân trang, DELETE data
+    (xóa DB + đẩy WIPE_LOCAL_DATA), cleanup_old_events_90d() khi khởi động.
+- Bổ sung ghi CLOCK_SKEW_DETECTED vào audit_logs khi lệch đồng hồ > 120s, và chặn
+  giả mạo child_id (HTTP 403 CHILD_ID_MISMATCH) trong /events/batch.
+- Kết quả tự kiểm thử: 19/19 PASS (5/5 test_contract + 14/14 test_web_auth).
+
+[2026-12-13 14:19] Vá 2 lỗi Blocker WebSocket & chuẩn hóa hợp đồng ghép nối
+- Sửa ws_agent(): gọi await websocket.accept() trước await websocket.close(code)
+  để trả đúng close code 4001/4003 (tránh trả HTTP 403 khiến Agent hiểu nhầm token
+  hết hạn là bị thu hồi thiết bị).
+- Gỡ vòng JSON PING tự chế, cấu hình RFC 6455 control frame (ws_ping_interval=30,
+  ws_ping_timeout=10) loại bỏ hoàn toàn hiện tượng rớt WS mỗi 40s.
+- Đảo kiểm tra device_status == "REVOKED" lên đầu trong /auth/refresh để luôn trả
+  HTTP 403 DEVICE_REVOKED; bảo toàn header Retry-After trong http_exception_handler;
+  bổ sung GET /health và khóa xác thực + CSRF + audit cho POST /admin/dispatch.
+- Kết quả tự kiểm thử: 20/20 PASS (6/6 + 14/14).
+
+[2026-12-14 18:17] Bổ sung 4 nhóm API cho Parent UI (P6 Real Client)
+- Thêm bảng unlock_request_decisions (tổng 13 bảng SQLite WAL) mà không phá vỡ
+  lược đồ 7 trường tối giản của bảng events.
+- Bổ sung:
+  + Kiểm tra expected_version trong PUT policy -> trả 409 POLICY_VERSION_CONFLICT.
+  + GET /api/v1/web/devices/{device_id}/commands (đọc lịch sử & trạng thái ACK).
+  + GET unlock-requests & POST unlock-requests/{id}/decision (vòng đời PENDING/
+    APPROVED/REJECTED, chống duyệt trùng 409 ALREADY_DONE, tự động đẩy ADD_TIME).
+  + POST /api/v1/web/auth/change-password (scrypt, >=10 ký tự, hủy phiên khác).
+- Kết quả tự kiểm thử: 22/22 PASS (6/6 + 16/16).
+
+[Giai đoạn Tích hợp Lượt 1 & 2 — Hậu hợp nhất main]
+- Lượt 1 (6 bản vá quan trọng):
+  1. Thêm PRAGMA busy_timeout=5000 chống SQLITE_BUSY khi truy cập đồng thời.
+  2. Đảo thứ tự đăng ký RateLimitMiddleware trước CORSMiddleware để response 429
+     vẫn mang header CORS + expose_headers=["Retry-After", "Content-Disposition"].
+  3. Gọi ws_manager.close_device(device_id, code=4003) ngay khi thu hồi thiết bị.
+  4. Loại trừ unlock_request và override_granted khỏi SUM(duration_sec) của báo cáo.
+  5. Sửa parser _parse_unlock_request_subject() hỗ trợ cả định dạng 2 phần & 3 phần.
+  6. Chuẩn hóa email.strip().lower(), validate weekly_schedule 7x48 (422) và
+     daily_quota_min 0..1440 (422), phản hồi phòng thủ JSON PING/PONG.
+- Lượt 2:
+  + Validate & chuẩn hóa app_control.mode (BLOCKLIST/ALLOWLIST, trả 422 nếu sai).
+  + Tự động đẩy WS SYNC_POLICY tới các thiết bị ACTIVE ngay khi PUT policy.
+  + Hỗ trợ OGK_DB_PATH để tách DB tạm khi kiểm thử tự động.
+- Kết quả hồi quy: 24/24 PASS (6/6 + 18/18).
+
+[Giai đoạn 1 (commit 929b556) — Real-time Parent WS, Retention nền & Verify Parent]
+- Bổ sung WebSocket phụ huynh WSS /api/v1/ws/parent (xác thực cookie ogk_session,
+  đóng mã 4001 nếu thiếu/hết hạn) trong server/ws_manager.py và server/main.py.
+- Đẩy sự kiện JSON tức thì tới các phiên phụ huynh đang mở cho đầy đủ sự kiện:
+  unlock_request, blocked_app, blocked_domain, quota_warning, locked, unlocked,
+  device_enrolled, device_online, device_offline, clock_tamper, command_ack,
+  uninstall_requested.
+- Bổ sung tác vụ nền định kỳ xóa dữ liệu quá 90 ngày (chạy tại lifespan startup +
+  lặp định kỳ mỗi 6 giờ qua OGK_CLEANUP_INTERVAL_SEC).
+- Bổ sung 2 API thiết bị mới phục vụ minh bạch & bảo mật thật trên Child Tray UI:
+  + GET /api/v1/device/audit-logs (trả nhật ký thay đổi thật cho máy trẻ).
+  + POST /api/v1/device/verify-parent (xác thực mật khẩu phụ huynh thật bằng
+    scrypt, áp dụng lockout 5 lần / 15 phút, trả HTTP 400 khi sai mật khẩu để
+    không bị AuthManager nhầm với 401 hết hạn JWT, ghi audit_logs và đẩy thông
+    báo tới Parent WS).
+- Nâng cấp server/gen_certs.py: bổ sung đầy đủ extension X.509v3 chuẩn RFC 5280
+  (SubjectKeyIdentifier, AuthorityKeyIdentifier, KeyUsage, ExtendedKeyUsage=
+  SERVER_AUTH) để vượt qua cờ VERIFY_X509_STRICT của Python 3.13 / OpenSSL 3.
+- Đổi tên hiển thị mặc định trong server/seed.py từ "Phụ huynh Demo" thành "Phụ huynh".
+
+================================================================================
+3. QUYẾT ĐỊNH KỸ THUẬT NỔI BẬT
+================================================================================
+1. SQLite thuần (sqlite3) chế độ WAL + busy_timeout=5000 + @contextmanager:
+   Đơn giản hóa triển khai trên Windows sạch (không phụ thuộc ORM nặng), hỗ trợ
+   đọc/ghi song song an toàn giữa Heartbeat, WebSocket ACK và Web UI.
+2. Tách bảng unlock_request_decisions khỏi bảng events:
+   Giữ nguyên vẹn lược đồ 7 trường tối giản F3 (ts, device_id, child_id, type,
+   subject, duration_sec, policy_id) mà vẫn quản lý trọn vòng đời duyệt/từ chối.
+3. Cơ chế Dual Delivery (WSS tức thì + Heartbeat fallback + ACK idempotent):
+   Lệnh khẩn luôn được ghi PENDING vào SQLite trước khi đẩy WSS; nếu máy trẻ đang
+   offline sẽ tự nhận qua Heartbeat khi có mạng trở lại.
+4. Phòng thủ nhiều lớp cho giao diện Web Phụ huynh (OWASP ASVS):
+   scrypt (n=16384, r=8, p=1, salt 16B), mật khẩu >=10 ký tự, khóa 15p sau 5 lần
+   sai, Rate Limit theo IP trả 429 + Retry-After, cookie HttpOnly/Secure/
+   SameSite=Lax (12h), kiểm tra X-CSRF-Token cho mọi ghi/sửa/xóa, phân quyền 3
+   vai trò (parent/child-view/admin) kèm chống IDOR ở tầng câu truy vấn SQL.
+5. Mã HTTP 400 cho /api/v1/device/verify-parent khi sai mật khẩu phụ huynh:
+   Tránh trả HTTP 401 vốn là tín hiệu làm mới JWT của Agent, ngăn lỗi 1 lần nhập
+   sai bị AuthManager tự retry làm trừ 2 lượt thử.
+
+================================================================================
+4. SỐ LIỆU & KẾT QUẢ KIỂM CHỨNG THỰC TẾ ĐÃ ĐO
+================================================================================
+- Số bảng SQLite WAL            : 13 bảng (kèm migration tự động & cleanup 90 ngày).
+- Bộ test độc lập trước dọn GĐ1 : 24/24 PASS (6/6 test_contract + 18/18 test_web_auth).
+- Thử nghiệm LAN đầu tiên       : chu kỳ --once hoàn tất trong 94.0 ms; 3 lệnh WSS
+  (LOCK, ADD_TIME, SYNC_POLICY) hoàn tất < 7 giây (< 2s/lệnh).
+- Thử nghiệm tích hợp 127.0.0.1 :
+  + Giữ WSS ổn định 46.47 giây qua chu kỳ PING/PONG RFC 6455 (0 lần rớt).
+  + Độ trễ lệnh WSS: LOCK 20.61 ms, WIPE_LOCAL_DATA 24.01 ms, ADD_TIME 36.37 ms.
+  + Smoke test GĐ1 (.\run_familio.ps1 -SafeMode): GET /health trả 200, WS
+    /api/v1/ws/parent nhận push unlock_request tức thì, tắt sạch 0 tiến trình sót.
+
+================================================================================
+5. GIỚI HẠN & LƯU Ý KHI VIẾT BÁO CÁO
+================================================================================
+- Tầng CSDL hiện dùng sqlite3 thuần (WAL) thay vì SQLAlchemy như gợi ý ban đầu;
+  cần nêu minh bạch điểm này trong README và báo cáo kỹ thuật.
+- Trong cấu hình chính sách mặc định (server/database.py, server/main.py), trường
+  offline_fail_open_days đang là 4 ngày (khớp 100% docs/api_contract_v1.md).
+- Khi triển khai thực tế trên máy chủ nội bộ/LAN, bắt buộc thiết lập biến môi
+  trường OGK_JWT_SECRET (>= 32 byte ngẫu nhiên) và không commit *.key / *.db.
+================================================================================

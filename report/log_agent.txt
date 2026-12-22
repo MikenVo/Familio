@@ -1,0 +1,246 @@
+================================================================================
+FAMILIO (OPENGUARD KIDS) — BÁO CÁO TỔNG HỢP PHÂN HỆ AGENT (OGK-AGENT)
+================================================================================
+Phân hệ        : OGK-Agent (Windows Service + 3 Enforcers + Network + Local IPC)
+Thành viên     : N (chính), tích hợp liên phân hệ cùng Đ (Server) và V (UI)
+Môi trường     : Python 3.13.9 (Miniconda base), Windows 10/11 x64
+Hợp đồng       : docs/api_contract_v1.md, docs/api_contract_v2.md
+Nguồn tổng hợp : logs_agent.txt (v1-pre-cleanup), docs/PHASE1_AUDIT_REPORT.md,
+                 docs/PHASE2_INTEGRATION_REPORT.md, docs/Technical-report/benchmark_m4.txt,
+                 lịch sử commit Giai đoạn 1 (929b556, f65885d)
+
+================================================================================
+1. TỔNG QUAN PHÂN HỆ
+================================================================================
+OGK-Agent là dịch vụ nền chạy trên máy tính Windows của trẻ (mặc định dưới tài
+khoản LocalSystem tại Session 0 khi cài đặt dạng Windows Service, hoặc chạy CLI
+trực tiếp khi phát triển/demo). Agent chịu trách nhiệm cưỡng chế chính sách tại
+chỗ theo mô hình Offline-First, đồng bộ dữ liệu hai chiều với OGK-Server qua
+HTTPS/WSS có TLS Pinning, và cung cấp kênh IPC cục bộ tới Child Tray UI.
+
+Cấu trúc mã nguồn chính (agent/):
+- agent/main.py, agent/__main__.py     : Tiến trình điều phối FamilioAgentDaemon
+- agent/config.py                      : Đường dẫn dữ liệu runtime (C:\ProgramData\Familio)
+- agent/storage/ (db.py, crypto.py)    : SQLite WAL (5 bảng), DPAPI, SHA-256 fingerprint, HMAC
+- agent/security/ (acl.py, fs_acl.py)  : Protected NTFS ACL (chỉ SYSTEM & Administrators)
+- agent/enforcer/
+  + screentime.py                      : Bộ đếm thời gian F1, lịch 7x48, khóa/re-lock, âm thanh
+  + app_controller.py                  : Chặn app SHA-256/tên (F2), ngân sách nhóm độc lập
+  + dns_proxy.py                       : Local DNS Proxy 127.0.0.1:53, SafeSearch, DoH, backup DNS
+  + session_wts.py                     : WTS API xuyên Session 0 <-> Session 1+ (Hybrid Idle)
+- agent/data/domain_categories.json    : Kho 250 tên miền (6 nhóm) + 15 DoH + 4 Canary
+- agent/network/
+  + tls_client.py                      : TLS 1.2+ Root CA DER SHA-256 Pinning
+  + auth_manager.py                    : Enroll, JWT RAM-only, DPAPI refresh rotation, 429 Retry-After
+  + sync_client.py                     : Heartbeat 60s, Policy HMAC hot-reload, Events batch, M5/M6
+  + ws_client.py                       : WebSocket lệnh khẩn + Exponential Backoff Jitter +-20%
+  + command_dispatcher.py              : 5 lệnh khẩn idempotent (processed_commands)
+- agent/ipc/ (pipe_server.py, mock_tray_cli.py): Named Pipe \\.\pipe\FamilioAgent + TCP loopback
+- agent/service/ (win_service.py, config.py, logging_setup.py): Windows Service + SCM Recovery
+
+================================================================================
+2. TIẾN TRÌNH PHÁT TRIỂN & SỬA LỖI THEO MỐC THỜI GIAN
+================================================================================
+
+[2026-11-26 11:28 - 11:47] Bước 1 — Khởi tạo cấu trúc & NTFS ACL ban đầu
+- Dựng khung thư mục agent/ và dữ liệu runtime tại C:\ProgramData\Familio.
+- Triển khai agent/config.py và agent/security/acl.py áp dụng icacls ngắt kế
+  thừa (/inheritance:r), chỉ cấp toàn quyền cho SYSTEM (*S-1-5-18) và
+  Administrators (*S-1-5-32-544).
+
+[2026-11-26 12:24] Bước 2 — Tầng lưu trữ cục bộ SQLite WAL, DPAPI & HMAC
+- Xây dựng LocalStorage (agent/storage/db.py) với PRAGMA journal_mode=WAL,
+  foreign_keys=ON, busy_timeout=5000, threading.RLock().
+- Khởi tạo các bảng: device_config, policy_cache, event_queue, sync_state.
+- Triển khai agent/storage/crypto.py: DPAPI (CryptProtectData/CryptUnprotectData),
+  fingerprint SHA-256 từ MachineGuid (không dùng MAC), và Canonical JSON HMAC-SHA256.
+- Kết quả unit test ban đầu: 10/10 PASS (test_storage.py).
+
+[2026-11-26 20:58] Bước 3a — Bộ đếm thời gian sử dụng (F1)
+- Triển khai ScreenTimeEnforcer (agent/enforcer/screentime.py): tách bạch
+  time.monotonic() (đo thời lượng, chống lùi đồng hồ, chặn bước nhảy Sleep > 15s)
+  và Wall Clock UTC+7 (mốc ngày, ma trận lịch 7x48).
+- Đo idle >= 300s (GetLastInputInfo) & khóa màn hình (OpenInputDesktop); cảnh báo
+  mốc 10/5/1 phút; đếm ngược ân hạn 60s trước khi gọi LockWorkStation().
+- Tích hợp kiểm tra Fail-Open sau 4 ngày mất kết nối Server (345.600 giây).
+- Kết quả hồi quy: 17/17 PASS.
+
+[2026-11-27 09:40 - 22:14] Bước 3b — Kiểm soát ứng dụng (F2), Re-lock & Âm thanh
+- Triển khai AppController & EnforcerCoordinator (agent/enforcer/app_controller.py):
+  + Nhận diện 2 tầng: ưu tiên mã băm SHA-256 (ExeHashCache LRU 512 mục theo
+    (path, mtime_ns, size)), dự phòng tên .exe cho app UWP/WindowsApps.
+  + SYSTEM_WHITELIST_EXES bảo vệ cứng tiến trình hệ thống Windows và chính Agent.
+  + Ngân sách nhóm độc lập (cộng 1*delta/nhóm khi >=1 tiến trình chạy), phân biệt
+    kill_on_lock=True (games) và kill_on_lock=False (creative, study, trình duyệt).
+- Nâng cấp cơ chế Re-lock chống đăng nhập lại (chu kỳ 0.5s, debounce 1.5s) và
+  chống lách bằng Reboot (lưu lock_active/lock_remaining_sec mỗi 5s vào SQLite).
+- Triển khai SystemAudioController (VK_MEDIA_STOP 0xB2 + pycaw) lưu trạng thái
+  was_muted_before_lock vào SQLite để khôi phục loa chính xác khi mở khóa.
+- Hỗ trợ reload_policy() nạp nóng không mất quota_used_sec.
+- Kết quả hồi quy: 33/33 PASS.
+
+[2026-11-28 00:16] Bước 3c — Bộ lọc DNS Proxy cục bộ 127.0.0.1:53 (F2)
+- Xây dựng kho dữ liệu sạch agent/data/domain_categories.json gồm 250 tên miền
+  (6 nhóm: 45 education, 40 entertainment, 40 social_media, 45 games, 40
+  inappropriate RFC 2606 .example/.test, 40 uncategorized) + 15 DoH endpoints +
+  4 DoH canary domains.
+- Triển khai LocalDnsProxy (agent/enforcer/dns_proxy.py): khớp hậu tố theo ranh
+  giới dấu chấm, trả NXDOMAIN (SOA TTL 60s), cưỡng chế SafeSearch/YouTube
+  Restricted (CNAME + A/AAAA), chặn DoH Canary & Endpoints, RAM TTL Cache LRU
+  2000 mục (TTL 30–600s), failover Upstream 1.1.1.1 -> 8.8.8.8, lọc trùng log 5s.
+- Triển khai WindowsDnsManager: sao lưu cấu hình DHCP/Static IPv4/IPv6 trước khi
+  đổi sang 127.0.0.1, Watchdog 5s chống đổi DNS tay, khôi phục đa lớp
+  (try/finally, atexit, SIGINT/SIGTERM/SIGBREAK, CLI --restore-dns).
+- Kết quả hồi quy: 43/43 PASS.
+
+[2026-11-29 13:35 - 22:50] Bước 4a & 4b — Mạng HTTPS/WSS, TLS Pinning, Sync & Jitter
+- Triển khai tls_client.py (TLS 1.2+, không nạp Windows store, pin Root CA DER
+  SHA-256), auth_manager.py (access_token chỉ ở RAM, DPAPI lưu refresh_token &
+  policy_secret, Double-Checked Locking chống bão refresh 401, xóa DPAPI khi 403
+  REVOKED, bảo toàn khi lỗi mạng 5xx).
+- Triển khai sync_client.py, ws_client.py, command_dispatcher.py, sync_runner.py:
+  + Bảng processed_commands chống thực thi trùng lệnh khẩn (Dual Delivery).
+  + Heartbeat 60s, phát hiện clock skew > 120s (M6), trusted clock = server_time
+    + delta monotonic, Fail-Open 4 ngày (M5).
+  + WebSocket nhận lệnh khẩn, xử lý mã đóng 4001 (refresh) và 4003 (revoked),
+    Exponential Backoff 1s..30s kèm Random Jitter +-20% chống Thundering Herd.
+  + Chuyển agent/network/__init__.py sang PEP 562 Lazy Import (0 RuntimeWarning).
+- Kết quả hồi quy: 62/62 PASS.
+
+[2026-12-07 20:40 - 21:08] Bước 5 & 6 — Local IPC Server & Tiến trình tổng Agent Daemon
+- Triển khai IpcPipeServer (agent/ipc/pipe_server.py): Named Pipe
+  \\.\pipe\FamilioAgent dùng pywin32 Overlapped I/O full-duplex tách riêng 2 cặp
+  OVERLAPPED+hEvent đọc/ghi, bỏ FlushFileBuffers để diệt triệt để deadlock.
+- DACL bảo mật: SYSTEM & Administrators (GENERIC_ALL), Authenticated Users chỉ
+  (GENERIC_READ | GENERIC_WRITE), bật cứng PIPE_REJECT_REMOTE_CLIENTS.
+- Xây dựng FamilioAgentDaemon (agent/main.py & agent/__main__.py) đấu dây 3 chiều
+  Server <-> 3 Enforcers <-> IPC, khởi động Offline-First và dừng sạch < 3s luôn
+  khôi phục DNS Windows.
+- Kết quả hồi quy: 71/71 PASS.
+
+[2026-12-13 11:15 - 13:07] Bước 7, 8 & 8.5 — Windows Service, Session 0 & Vá tiền ghép nối
+- Bước 7: Triển khai FamilioWindowsService (LocalSystem, SvcStop + SvcShutdown),
+  SCM Recovery (5s -> 15s -> 60s + FailureActionsOnNonCrashFailures), khóa cứng
+  Protected NTFS ACL (fs_acl.py), DPAPI scope local_machine, RotatingFileHandler
+  5MBx3 có SecretRedactingFilter.
+- Bước 8: Xây dựng session_wts.py khắc phục Session 0 Isolation (WTSSessionInfoEx
+  + fallback LogonUI.exe, WTSDisconnectSession), Hybrid Idle 3 tầng (Tray IPC
+  report_activity -> WTS LastInputTime -> fallback 0.0), ủy quyền âm thanh IPC
+  (audio_mute/audio_restore), và Watchdog Chống chạy ẩn F5 (dừng sạch exit code 0
+  nếu người dùng đang mở khóa mà vắng Tray quá 90s để không kích hoạt SCM Recovery).
+- Bước 8.5 (6 bản vá tiền ghép nối):
+  1. [Blocker] Đọc group_id và daily_limit_min: null (không giới hạn), bổ sung
+     chế độ ALLOWLIST.
+  2. [Blocker] Lệnh WIPE_LOCAL_DATA xóa hàng đợi/cache cục bộ nhưng BẢO TOÀN DPAPI
+     và device_config để thiết bị tiếp tục hoạt động & gửi ACK.
+  3. Lưu device_config khi chạy --enroll ở sync_runner.py.
+  4. Tôn trọng header Retry-After (trần 300s) khi gặp HTTP 429.
+  5. Gửi kèm reason trong subject của unlock_request (giữ chặt 7 trường F3) và đẩy
+     extra_time_result qua IPC ngay khi nhận ADD_TIME.
+  6. Phản hồi phòng thủ JSON PING/PONG bên cạnh RFC 6455 control frames.
+- Kết quả hồi quy: 92/92 PASS.
+
+[2026-12-13 14:33 - 2026-12-14 21:18] Bước 9 & 10 — Nghiệm thu Online & Tối ưu Offline M4/M6
+- Nghiệm thu thực chiến Agent --safe-mode <-> OGK-Server HTTPS/WSS 127.0.0.1:8443
+  đạt 6/6 kịch bản E2E.
+- Vá M6 ngoại tuyến: chỉ reset quota ngày/nhóm khi today_str > quota_date (chống
+  chỉnh lùi ngày Windows khi mất mạng).
+- Tối ưu hiệu năng M4: thêm get_device_identity() tránh giải mã DPAPI thừa trên
+  đường nóng ghi sự kiện; dọn bộ đệm _event_dedup hết hạn; giới hạn kích thước
+  các danh sách lịch sử trong RAM; đóng hWaitStop handle sạch sẽ.
+- Kết quả hồi quy: 95/95 PASS.
+
+[Giai đoạn Tích hợp Lượt 1 & 2 — Hậu hợp nhất main]
+- Lượt 1: Thêm sự kiện IPC blocked_domain (lọc trùng 5s theo SLD) đẩy từ
+  LocalDnsProxy sang Child Tray UI (96/96 PASS).
+- Lượt 2:
+  + Bổ sung hành động IPC "enroll" (rate-limit 3s, lọc tuyệt đối token/secret khỏi
+    phản hồi), sự kiện "device_revoked", chế độ TCP loopback 127.0.0.1 cho test
+    non-Admin, và hot-start tầng mạng ngay trong FamilioAgentDaemon.enroll_online().
+  + Thống nhất app_control.mode chuẩn BLOCKLIST / ALLOWLIST.
+  + Vá lỗi thực tế: bổ sung cờ _manual_lock_active trong ScreenTimeEnforcer để
+    lệnh LOCK khẩn cấp từ phụ huynh KHÔNG bị tick() kế tiếp tự mở khóa; đẩy ngay
+    lock_countdown qua IPC khi nhận lệnh LOCK.
+  + Kết quả hồi quy: 99/99 PASS + 6/6 kịch bản live 4 chiều PASS.
+
+[Giai đoạn 1 (commit 929b556) — Hoàn thiện tính năng thật F1–F5 & 2 chiều]
+- Bổ sung schedule_grace_sec = 3.0s trong ScreenTimeEnforcer để ngoài khung giờ
+  7x48 khóa thật trong vòng <= 5 giây (đúng yêu cầu F1).
+- Bổ sung 3 hành động IPC minh bạch & bảo mật mới trong agent/ipc/pipe_server.py
+  và nối trực tiếp vào FamilioAgentDaemon (agent/main.py) & LocalStorage (db.py):
+  + get_today_activity: tổng hợp thời lượng ứng dụng/website thật hôm nay từ SQLite.
+  + get_audit_logs: tải nhật ký thay đổi thật từ Server GET /api/v1/device/audit-logs.
+  + verify_parent_password: xác thực mật khẩu phụ huynh thật qua Server
+    POST /api/v1/device/verify-parent (phục vụ nút Xác thực & Gỡ cài đặt trên Tray).
+- Tích hợp đẩy thông báo tức thời sang Child Tray UI cho mọi lệnh từ phụ huynh
+  (LOCK, UNLOCK, ADD_TIME, SYNC_POLICY, WIPE_LOCAL_DATA).
+
+================================================================================
+3. QUYẾT ĐỊNH KỸ THUẬT NỔI BẬT
+================================================================================
+1. Monotonic Clock tách biệt Wall Clock UTC+7 + Chặn nhảy Sleep (>15s):
+   Đo thời lượng và ân hạn hoàn toàn bằng time.monotonic(); chống chỉnh lùi giờ
+   hoặc chỉnh lùi ngày (chỉ reset khi today_str > quota_date).
+2. Nhận diện ứng dụng 2 tầng (SHA-256 ưu tiên, fallback tên .exe):
+   Ngăn trẻ đổi tên notepad.exe -> game.exe (hoặc ngược lại) bằng SHA-256 cached
+   theo (path, mtime_ns, size), đồng thời vẫn xử lý được app UWP/WindowsApps.
+3. DNS Proxy NXDOMAIN (SOA TTL 60s) + SafeSearch CNAME/A + Khôi phục DNS đa lớp:
+   Tránh lỗi treo TLS của 0.0.0.0; chặn DoH Canary & 15 DoH endpoints; luôn sao
+   lưu và khôi phục nguyên trạng DHCP/Static DNS của Windows khi dừng/lỗi/Ctrl+C.
+4. Khắc phục Session 0 Isolation & Chống chạy ẩn F5 an toàn với SCM:
+   Dùng WTS API + Hybrid Idle 3 tầng + ủy quyền âm thanh IPC; khi thiếu Tray quá
+   90s trên phiên mở khóa, dừng sạch với exit code 0 để không bị SCM hồi sinh.
+5. Bảo vệ bí mật kép (Protected NTFS ACL + DPAPI + RAM-only access_token):
+   access_token không bao giờ ghi đĩa; IPC lọc tuyệt đối mọi token/secret;
+   WIPE_LOCAL_DATA chỉ xóa dữ liệu hoạt động F3 và giữ nguyên DPAPI.
+6. Chính sách ngoại tuyến Fail-Open sau N = 4 ngày (345.600 giây):
+   Đọc cấu hình offline_fail_open_days từ Policy (mặc định 4 ngày khớp
+   api_contract_v1.md, nằm gọn trong hạn 7 ngày của refresh_token). Khi kích hoạt,
+   tạm nới lỏng khóa/chặn nhưng vẫn ghi nhận sự kiện cục bộ và báo fail_open_active.
+
+================================================================================
+4. SỐ LIỆU & KẾT QUẢ KIỂM CHỨNG THỰC TẾ ĐÃ ĐO
+================================================================================
+A. Độ chính xác lọc DNS & độ trễ phân giải (docs/Technical-report/benchmark_m4.txt):
+   - Bộ kiểm thử: 60 tên miền (20 giáo dục, 10 giải trí, 8 MXH, 7 trò chơi,
+     5 DoH endpoints, 10 mô phỏng cần chặn chuẩn RFC 2606).
+   - Tỷ lệ chặn nhóm cấm        : 30/30 (100.00%, yêu cầu >= 95%: ĐẠT).
+   - Dương tính giả Giáo dục    : 0/20  (0.00%, yêu cầu = 0: ĐẠT).
+   - SafeSearch & DoH Canary    : ĐẠT (CNAME+A Google/YouTube/Bing/DDG; NXDOMAIN
+     cho use-application-dns.net).
+   - Độ trễ DNS (35 mẫu/kịch bản, upstream baseline ~2.5ms):
+     + Direct (không qua Proxy) : p50 = 2.630 ms | p95 = 2.706 ms | max = 2.722 ms
+     + Proxy Cache Miss         : p50 = 2.859 ms | p95 = 3.046 ms | max = 3.168 ms
+     + Proxy Cache Hit (RAM)    : p50 = 0.047 ms | p95 = 0.073 ms | max = 0.115 ms
+
+B. Độ trễ tích hợp Agent <-> Server (Bước 9 & Lượt 2, 127.0.0.1:8443):
+   - Bắt tay TLS                : TLSv1.3 (TLS_AES_256_GCM_SHA384), pin sai bị từ chối.
+   - Giữ kết nối WSS            : 46.47 giây liên tục (qua mốc PING 30s) -> 0 lần rớt.
+   - Độ trễ lệnh khẩn WSS (Agent <-> Server trực tiếp, M4 < 5.000 ms):
+     + ADD_TIME (+15 phút)      : 36.37 ms
+     + LOCK                     : 20.61 ms
+     + WIPE_LOCAL_DATA          : 24.01 ms
+   - Độ trễ luồng 4 chiều (Parent UI <-> Server <-> Agent <-> Child Tray UI):
+     + Ghép đôi qua IPC         : 184.9 ms
+     + PUT Policy -> WS -> Tray : 759.2 ms
+     + Xin thêm giờ khép kín    : 1.661 s (< 5.0 s)
+     + Thu hồi -> WS 4003 -> UI : 56.6 ms
+
+C. Kết quả kiểm thử tự động & ổn định tiến trình:
+   - Trước khi dọn test cũ ở GĐ1: 99/99 unit/integration tests Agent PASS.
+   - Kiểm chứng CLI không cảnh báo: python -W error::RuntimeWarning -m agent.main
+     --help và -m agent.service --help -> exit 0, 0 RuntimeWarning.
+   - Graceful shutdown Offline smoke test: dừng sạch trong 0.057 s, 0 luồng sót.
+
+================================================================================
+5. GIỚI HẠN & LƯU Ý KHI VIẾT BÁO CÁO
+================================================================================
+- Mức tiêu thụ CPU/RAM dài hạn (30 mẫu) theo Mục M4 sẽ được đo bằng script
+  benchmark riêng ở đợt tiếp theo; chưa bịa số liệu trong báo cáo hiện tại.
+- Chế độ cưỡng chế thật (UDP port 53 + sửa DNS card mạng Windows + LockWorkStation
+  + Named Pipe ACL chuẩn) yêu cầu chạy PowerShell bằng quyền Administrator
+  (.\run_familio.ps1). Khi demo không cần quyền Admin, sử dụng .\run_familio.ps1
+  -SafeMode (DNS cổng 15353, không sửa DNS Windows, không khóa màn hình thật).
+- Ngưỡng Fail-Open hiện đồng nhất 4 ngày (345.600s) giữa mã nguồn Agent, Server
+  và docs/api_contract_v1.md (cấu hình được qua offline_fail_open_days trong Policy).
+================================================================================
