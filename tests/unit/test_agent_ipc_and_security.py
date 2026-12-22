@@ -1,0 +1,272 @@
+"""Unit tests for Familio Agent F3 Schema, F4 HMAC Integrity, and F5 IPC & Anti-Hidden Watchdog."""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent.enforcer.dns_proxy import extract_second_level_domain
+from agent.ipc.pipe_server import IpcPipeServer
+from agent.main import FamilioAgentDaemon
+from agent.storage.crypto import compute_policy_hmac, verify_policy_hmac
+from agent.storage.db import LocalStorage, VALID_EVENT_TYPES
+
+
+def _send_tcp_ndjson(port: int, frame: dict[str, Any], timeout: float = 4.0) -> dict[str, Any]:
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall((json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf = bytearray()
+        while b"\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        line = bytes(buf).split(b"\n", 1)[0].decode("utf-8")
+        return json.loads(line)
+
+
+def test_01_f3_event_schema_7_fields_9_types_and_sld_only(tmp_path: Path) -> None:
+    """Events strictly match the 7-field / 9-type F3 schema and domain subjects reduce to SLD."""
+    storage = LocalStorage(tmp_path / "f3.db")
+    storage.init_db()
+    storage.save_device_config("dev-f3", 3, "rt", "ps")
+
+    expected_types = {
+        "app_start",
+        "app_stop",
+        "domain_query",
+        "blocked_domain",
+        "blocked_app",
+        "quota_warning",
+        "locked",
+        "unlock_request",
+        "override_granted",
+    }
+    assert set(VALID_EVENT_TYPES) == expected_types
+
+    # SLD extraction handles multi-part TLDs and subdomains without full URLs
+    assert extract_second_level_domain("www.fit.hcmus.edu.vn.") == "hcmus.edu.vn"
+    assert extract_second_level_domain("learn.khanacademy.org") == "khanacademy.org"
+    assert extract_second_level_domain("m.tiktok.com") == "tiktok.com"
+
+    storage.enqueue_event(
+        ts=int(time.time()),
+        device_id="dev-f3",
+        child_id=3,
+        event_type="domain_query",
+        subject=extract_second_level_domain("www.fit.hcmus.edu.vn"),
+        duration_sec=0,
+        policy_id=2,
+    )
+    batch_key, events = storage.get_unsynced_batch(limit=10)
+    assert batch_key
+    assert len(events) == 1
+    ev = events[0]
+    assert set(ev.keys()) == {
+        "ts",
+        "device_id",
+        "child_id",
+        "type",
+        "subject",
+        "duration_sec",
+        "policy_id",
+    }
+    assert ev["subject"] == "hcmus.edu.vn"
+    storage.close()
+
+
+def test_02_f4_policy_hmac_rejects_tampered_policy() -> None:
+    """HMAC-SHA256 accepts genuine Vietnamese Canonical JSON policy and rejects any modification."""
+    secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    policy = {
+        "policy_version": 5,
+        "daily_quota_min": {"weekday": 90, "weekend": 120},
+        "note": "Chính sách học tập tiếng Việt có dấu",
+    }
+    sig = compute_policy_hmac(policy, secret)
+    assert verify_policy_hmac(policy, secret, sig) is True
+
+    tampered = dict(policy)
+    tampered["daily_quota_min"] = {"weekday": 999, "weekend": 120}
+    assert verify_policy_hmac(tampered, secret, sig) is False
+    assert verify_policy_hmac(policy, secret, sig[:-1] + ("0" if sig[-1] != "0" else "1")) is False
+
+
+def test_03_f5_ipc_strips_tokens_and_handles_enroll_and_device_revoked(tmp_path: Path) -> None:
+    """IPC strips secrets from enroll responses, rejects non-loopback TCP, and pushes revoked/domain events."""
+    with pytest.raises(ValueError):
+        IpcPipeServer(tcp_address=("0.0.0.0", 0))
+
+    storage = LocalStorage(tmp_path / "ipc.db")
+    storage.init_db()
+
+    def _fake_enroll(server_url: str, code: str) -> dict[str, Any]:
+        return {
+            "device_id": "dev-new-01",
+            "child_id": 3,
+            "server_url": server_url,
+            "access_token": "MUST_BE_STRIPPED_JWT",
+            "refresh_token": "MUST_BE_STRIPPED_REFRESH",
+            "policy_secret": "MUST_BE_STRIPPED_SECRET",
+        }
+
+    ipc = IpcPipeServer(
+        storage=storage,
+        tcp_address=("127.0.0.1", 0),
+        on_enroll=_fake_enroll,
+        enroll_cooldown_sec=0.0,
+    )
+    ipc.start()
+    try:
+        port = ipc.tcp_bound_port
+        assert port is not None and port > 0
+
+        # Enroll response must strip all secrets
+        resp = _send_tcp_ndjson(
+            port,
+            {
+                "kind": "request",
+                "id": "req-enroll-1",
+                "action": "enroll",
+                "payload": {"server_url": "https://127.0.0.1:8443", "enroll_code": "AB12-CD34"},
+            },
+        )
+        assert resp["ok"] is True
+        payload = resp["payload"]
+        assert payload["device_id"] == "dev-new-01"
+        assert "access_token" not in payload
+        assert "refresh_token" not in payload
+        assert "policy_secret" not in payload
+
+        # Connect persistent listener and verify blocked_domain + device_revoked push events
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.settimeout(3.0)
+            sock.sendall((json.dumps({"kind": "request", "id": "p1", "action": "ping", "payload": {}}) + "\n").encode())
+            first = sock.recv(4096).decode("utf-8")
+            assert '"alive"' in first
+
+            ipc.push_domain_blocked(domain="tiktok.com", reason="social_media")
+            ipc.push_device_revoked(reason="device_revoked")
+
+            received = ""
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and (
+                '"blocked_domain"' not in received or '"device_revoked"' not in received
+            ):
+                received += sock.recv(4096).decode("utf-8")
+            assert '"blocked_domain"' in received
+            assert '"device_revoked"' in received
+    finally:
+        ipc.stop()
+        storage.close()
+
+
+def test_04_f5_ipc_get_today_activity_audit_logs_and_verify_parent(tmp_path: Path) -> None:
+    """IPC serves real get_today_activity, get_audit_logs, and verify_parent_password actions."""
+    storage = LocalStorage(tmp_path / "ipc_real.db")
+    storage.init_db()
+    storage.save_device_config("dev-ipc-real", 3, "rt", "ps")
+    now_ts = int(time.time())
+    storage.enqueue_event(now_ts, "dev-ipc-real", 3, "app_stop", "mspaint.exe", 300, 1)
+    storage.enqueue_event(now_ts, "dev-ipc-real", 3, "domain_query", "khanacademy.org", 0, 1)
+
+    verify_calls: list[tuple[str, str, bool]] = []
+
+    def _on_verify(password: str, action: str, confirmed: bool) -> dict[str, Any]:
+        verify_calls.append((password, action, confirmed))
+        if password == "Familio@2026!":
+            return {"ok": True, "verified": True, "action": action, "message": "Xác thực thành công"}
+        return {"ok": False, "verified": False, "attempts_left": 4, "message": "Mật khẩu không đúng"}
+
+    def _on_audit(limit: int) -> list[dict[str, Any]]:
+        return [{"action": "UPDATE_POLICY", "actor": "Phụ huynh", "created_at": int(time.time())}]
+
+    ipc = IpcPipeServer(
+        storage=storage,
+        tcp_address=("127.0.0.1", 0),
+        on_verify_parent=_on_verify,
+        on_get_audit_logs=_on_audit,
+    )
+    ipc.start()
+    try:
+        port = ipc.tcp_bound_port
+        assert port is not None
+
+        act = _send_tcp_ndjson(
+            port,
+            {"kind": "request", "id": "r-act", "action": "get_today_activity", "payload": {}},
+        )
+        assert act["ok"] is True
+        apps = act["payload"].get("apps", [])
+        domains = act["payload"].get("domains", [])
+        assert any(
+            (a.get("subject") or a.get("name")) == "mspaint.exe"
+            and (a.get("duration_sec") or a.get("seconds") or 0) >= 300
+            for a in apps
+        )
+        assert any((d.get("subject") or d.get("domain") or d.get("name")) == "khanacademy.org" for d in domains)
+
+        aud = _send_tcp_ndjson(
+            port,
+            {"kind": "request", "id": "r-aud", "action": "get_audit_logs", "payload": {"limit": 20}},
+        )
+        assert aud["ok"] is True
+        aud_items = aud["payload"].get("logs") or aud["payload"].get("audit_logs") or aud["payload"].get("items") or []
+        assert aud_items and aud_items[0]["action"] == "UPDATE_POLICY"
+
+        ver = _send_tcp_ndjson(
+            port,
+            {
+                "kind": "request",
+                "id": "r-ver",
+                "action": "verify_parent_password",
+                "payload": {"password": "Familio@2026!", "purpose": "manage", "confirm_uninstall": False},
+            },
+        )
+        assert ver["ok"] is True
+        assert ver["payload"]["verified"] is True
+        assert len(verify_calls) == 1
+    finally:
+        ipc.stop()
+        storage.close()
+
+
+def test_05_f5_anti_hidden_tray_watchdog_stops_cleanly(tmp_path: Path) -> None:
+    """F5 Tray Watchdog stops Agent cleanly when interactive user is unlocked with no Tray connected."""
+    stop_reasons: list[str] = []
+    done = threading.Event()
+
+    def _on_internal_stop(reason: str) -> None:
+        stop_reasons.append(reason)
+        done.set()
+
+    daemon = FamilioAgentDaemon(
+        offline=True,
+        safe_mode=True,
+        ipc_mode="tcp",
+        ipc_port=0,
+        dns_port=0,
+        tick_interval_sec=0.1,
+        db_path=tmp_path / "watchdog.db",
+        dpapi_path=tmp_path / "watchdog.dpapi",
+        cert_path=tmp_path / "missing_ca.crt",
+        require_tray=True,
+        tray_grace_sec=1.0,
+        interactive_user_check_fn=lambda: True,
+        on_internal_stop=_on_internal_stop,
+        process_iter_fn=lambda: [],
+    )
+    daemon.start()
+    try:
+        assert done.wait(timeout=5.0), "Anti-hidden watchdog did not trigger within timeout"
+        assert stop_reasons == ["anti_hidden_missing_tray"]
+        assert daemon.stop_reason == "anti_hidden_missing_tray"
+    finally:
+        daemon.stop()

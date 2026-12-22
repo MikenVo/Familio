@@ -1,0 +1,79 @@
+{
+  "metadata": {
+    "description": "60 safe benchmark and verification domains matching DoAn01.docx Appendix",
+    "total": 60,
+    "policy_note": "Strictly public safe domains; simulated blocked domains use RFC 2606 (.example/.test) only."
+  },
+  "education": [
+    "hcmus.edu.vn",
+    "vnuhcm.edu.vn",
+    "moet.gov.vn",
+    "khanacademy.org",
+    "wikipedia.org",
+    "coursera.org",
+    "edx.org",
+    "duolingo.com",
+    "scratch.mit.edu",
+    "code.org",
+    "brilliant.org",
+    "cambridge.org",
+    "oxfordlearnersdictionaries.com",
+    "hocmai.vn",
+    "olm.vn",
+    "vio.edu.vn",
+    "hcmut.edu.vn",
+    "uit.edu.vn",
+    "mit.edu",
+    "stanford.edu"
+  ],
+  "entertainment": [
+    "youtubekids.com",
+    "kids.nationalgeographic.com",
+    "nasa.gov",
+    "pbskids.org",
+    "vnexpress.net",
+    "tuoitre.vn",
+    "vtv.vn",
+    "sciencekids.co.nz",
+    "sesamestreet.org",
+    "chesskid.com"
+  ],
+  "social_media": [
+    "facebook.com",
+    "tiktok.com",
+    "instagram.com",
+    "x.com",
+    "twitter.com",
+    "reddit.com",
+    "discord.com",
+    "snapchat.com"
+  ],
+  "games": [
+    "roblox.com",
+    "steampowered.com",
+    "epicgames.com",
+    "minecraft.net",
+    "poki.com",
+    "crazygames.com",
+    "y8.com"
+  ],
+  "doh_endpoints": [
+    "dns.google",
+    "cloudflare-dns.com",
+    "mozilla.cloudflare-dns.com",
+    "dns.quad9.net",
+    "doh.opendns.com"
+  ],
+  "inappropriate": [
+    "blocked-adult-sim-01.example",
+    "blocked-adult-sim-02.example",
+    "blocked-adult-sim-03.example",
+    "blocked-adult-sim-04.example",
+    "blocked-adult-sim-05.example",
+    "test-inappropriate-01.test",
+    "test-inappropriate-02.test",
+    "test-inappropriate-03.test",
+    "demo-unsafe-site-01.example",
+    "demo-unsafe-site-02.example"
+  ]
+}
