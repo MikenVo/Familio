@@ -13,6 +13,12 @@
       Chạy đồng hồ thật, đồng bộ thật, thông báo 2 chiều thật; không khóa máy thật, không sửa DNS Windows,
       không đóng tiến trình thật (DNS cổng an toàn 15353).
 
+    - Chế độ LAN Wi-Fi cho điện thoại (OPPO Reno 12, iPhone 14, OPPO Reno 14 Pro):
+        .\run_familio.ps1 -SafeMode -Lan
+        .\run_familio.ps1 -SafeMode -Lan -LanIp 192.168.1.50
+      Giữ nguyên Root CA sẵn có, ký lại server.crt có SAN chứa cả 127.0.0.1 và IP LAN,
+      mở Web Dashboard tại https://<LAN_IP>:8443/dashboard và tải chứng chỉ công khai tại /ca.crt.
+
     - Làm sạch dữ liệu runtime (tạo lại DB & trạng thái Agent sạch):
         .\run_familio.ps1 -SafeMode -Fresh
 #>
@@ -20,6 +26,8 @@
 param(
     [switch]$SafeMode,
     [switch]$Fresh,
+    [switch]$Lan,
+    [string]$LanIp = "",
     [int]$ServerPort = 8443,
     [int]$IpcPort = 47890,
     [int]$SafeDnsPort = 15353
@@ -56,6 +64,48 @@ function Resolve-AgentPython {
         return $cmd.Source
     }
     throw "Không tìm thấy Python cho Agent (Miniconda base). Hãy cài đặt Miniconda hoặc đặt biến môi trường FAMILIO_AGENT_PYTHON."
+}
+
+function Resolve-LanIpv4 {
+    param([string]$RequestedIp, [string]$PythonExe)
+    if ($RequestedIp -and $RequestedIp.Trim()) {
+        $ip = $RequestedIp.Trim()
+        $parsed = $null
+        if (-not [System.Net.IPAddress]::TryParse($ip, [ref]$parsed) -or $parsed.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            throw "Tham số -LanIp không phải địa chỉ IPv4 hợp lệ: $ip"
+        }
+        return $ip
+    }
+    try {
+        $addrs = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
+            $_.IPAddress -ne "127.0.0.1" -and
+            $_.IPAddress -notlike "169.254.*" -and
+            $_.PrefixOrigin -in @("Dhcp", "Manual") -and
+            $_.InterfaceAlias -notmatch "Loopback|vEthernet|WSL|Docker|VirtualBox|VMware|Tailscale"
+        } | Sort-Object -Property @{ Expression = { if ($_.InterfaceAlias -match "Wi-?Fi|WLAN") { 0 } else { 1 } } }, InterfaceMetric
+        if ($addrs -and $addrs.Count -gt 0) {
+            return $addrs[0].IPAddress
+        }
+    } catch {}
+    $fallback = (& $PythonExe -c "import sys; sys.path.insert(0, 'server'); from gen_certs import get_lan_ip; print(get_lan_ip())" 2>$null)
+    if ($fallback -and $fallback.Trim() -and $fallback.Trim() -ne "127.0.0.1") {
+        return $fallback.Trim()
+    }
+    return "127.0.0.1"
+}
+
+function Test-FirewallRuleForPort {
+    param([int]$Port)
+    try {
+        $filters = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq "$Port" }
+        foreach ($f in $filters) {
+            $rule = Get-NetFirewallRule -AssociatedNetFirewallPortFilter $f -ErrorAction SilentlyContinue | Where-Object {
+                $_.Enabled -eq "True" -and $_.Direction -eq "Inbound" -and $_.Action -eq "Allow"
+            }
+            if ($rule) { return $true }
+        }
+    } catch {}
+    return $false
 }
 
 function Stop-ProcessTree {
@@ -121,9 +171,28 @@ $DpapiPath = Join-Path $AgentDir "creds.dpapi"
 $DnsBackupPath = Join-Path $AgentDir "dns_backup.json"
 $ServerUrl = "https://127.0.0.1:$ServerPort"
 
-if (-not ((Test-Path $ServerCert) -and (Test-Path $ServerKey) -and (Test-Path $RootCaCert) -and (Test-Path $RootCaPin))) {
-    Write-Host "[1/5] Đang sinh chứng chỉ TLS 1.2+ cho 127.0.0.1 tại .runtime\certs\..." -ForegroundColor Cyan
-    & $ServerPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import generate_certs; generate_certs('127.0.0.1', Path(r'$CertsDir'))"
+$ResolvedLanIp = ""
+$BindHost = "127.0.0.1"
+$CertTargetIp = "127.0.0.1"
+
+if ($Lan) {
+    $ResolvedLanIp = Resolve-LanIpv4 -RequestedIp $LanIp -PythonExe $ServerPython
+    $BindHost = "0.0.0.0"
+    $CertTargetIp = $ResolvedLanIp
+}
+
+$needCertGen = -not ((Test-Path $ServerCert) -and (Test-Path $ServerKey) -and (Test-Path $RootCaCert) -and (Test-Path $RootCaPin))
+if (-not $needCertGen -and $Lan) {
+    & $ServerPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import cert_has_ip; sys.exit(0 if (cert_has_ip(Path(r'$ServerCert'), '127.0.0.1') and cert_has_ip(Path(r'$ServerCert'), '$CertTargetIp')) else 1)"
+    if ($LASTEXITCODE -ne 0) {
+        $needCertGen = $true
+    }
+}
+
+if ($needCertGen) {
+    $keepFlag = if ((Test-Path $RootCaCert) -and (Test-Path (Join-Path $CertsDir "root_ca.key"))) { "True" } else { "False" }
+    Write-Host "[1/5] Đang sinh/cập nhật chứng chỉ TLS 1.2+ (SAN: 127.0.0.1$(if ($Lan -and $CertTargetIp -ne '127.0.0.1') { ", $CertTargetIp" }))..." -ForegroundColor Cyan
+    & $ServerPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import generate_certs; generate_certs('$CertTargetIp', Path(r'$CertsDir'), keep_existing_ca=$keepFlag)"
     if ($LASTEXITCODE -ne 0) {
         throw "Không thể sinh chứng chỉ TLS tại $CertsDir."
     }
@@ -134,6 +203,14 @@ if (-not $env:OGK_JWT_SECRET) {
     $env:OGK_JWT_SECRET = "familio_runtime_jwt_secret_key_min_32_bytes_2026"
 }
 $env:OGK_COOKIE_SECURE = "true"
+if ($Lan) {
+    $env:OGK_CORS_ORIGINS = "https://127.0.0.1:$ServerPort,https://localhost:$ServerPort,https://${ResolvedLanIp}:$ServerPort"
+    $env:OGK_ALLOW_CA_DOWNLOAD = "1"
+    $env:OGK_ROOT_CA_PATH = $RootCaCert
+} else {
+    $env:OGK_ALLOW_CA_DOWNLOAD = "0"
+    $env:OGK_ROOT_CA_PATH = ""
+}
 
 if (-not (Test-Path $ServerDb)) {
     Write-Host "[2/5] Đang khởi tạo cơ sở dữ liệu mẫu tại .runtime\server.db..." -ForegroundColor Cyan
@@ -145,6 +222,7 @@ if (-not (Test-Path $ServerDb)) {
 
 $IpcMode = if ($SafeMode -and -not $IsAdmin) { "tcp" } else { "pipe" }
 $ModeLabel = if ($SafeMode) { "SAFE MODE (Demo an toàn)" } else { "REAL MODE (Thực thi thật)" }
+if ($Lan) { $ModeLabel = "$ModeLabel + LAN ($ResolvedLanIp)" }
 
 $ServerProc = $null
 $AgentProc = $null
@@ -152,13 +230,13 @@ $ChildUiProc = $null
 $ParentUiProc = $null
 
 try {
-    Write-Host "[3/5] Đang khởi động OGK-Server HTTPS tại $ServerUrl..." -ForegroundColor Cyan
+    Write-Host "[3/5] Đang khởi động OGK-Server HTTPS tại https://${BindHost}:$ServerPort..." -ForegroundColor Cyan
     $serverOutLog = Join-Path $LogsDir "server.out.log"
     $serverErrLog = Join-Path $LogsDir "server.err.log"
     $serverArgs = @(
         "-m", "uvicorn", "main:app",
         "--app-dir", "server",
-        "--host", "127.0.0.1",
+        "--host", $BindHost,
         "--port", "$ServerPort",
         "--ssl-certfile", $ServerCert,
         "--ssl-keyfile", $ServerKey,
@@ -252,16 +330,25 @@ except Exception:
 
     Write-Host ""
     Write-Host "========================================================================" -ForegroundColor Green
-    Write-Host "  FAMILIO ĐÃ KHỞI CHẠY THÀNH CÔNG (4/4 PHÂN HỆ)" -ForegroundColor Green
+    Write-Host "  FAMILIO ĐÃ KHỞI CHẠY THÀNH CÔNG (4/4 PHÂN HỆ + WEB DASHBOARD)" -ForegroundColor Green
     Write-Host "========================================================================" -ForegroundColor Green
-    Write-Host "  Chế độ      : $ModeLabel"
-    Write-Host "  Kênh IPC    : $IpcMode $(if ($IpcMode -eq 'tcp') { "(127.0.0.1:$IpcPort)" } else { "(\\.\pipe\FamilioAgent)" })"
-    Write-Host "  DNS Proxy   : 127.0.0.1:$(if ($SafeMode) { $SafeDnsPort } else { 53 })"
-    Write-Host "  Server URL  : $ServerUrl"
-    Write-Host "  PIDs        : Server=$($ServerProc.Id) | Agent=$($AgentProc.Id) | ChildUI=$($ChildUiProc.Id) | Parentio=$($ParentUiProc.Id)"
-    Write-Host "  Log runtime : .runtime\logs\"
+    Write-Host "  Chế độ        : $ModeLabel"
+    Write-Host "  Kênh IPC      : $IpcMode $(if ($IpcMode -eq 'tcp') { "(127.0.0.1:$IpcPort)" } else { "(\\.\pipe\FamilioAgent)" })"
+    Write-Host "  DNS Proxy     : 127.0.0.1:$(if ($SafeMode) { $SafeDnsPort } else { 53 })"
+    Write-Host "  Server cục bộ : $ServerUrl/dashboard"
+    if ($Lan) {
+        Write-Host "  Web điện thoại: https://${ResolvedLanIp}:$ServerPort/dashboard" -ForegroundColor Cyan
+        Write-Host "  Tải Root CA   : https://${ResolvedLanIp}:$ServerPort/ca.crt" -ForegroundColor Cyan
+        if (-not (Test-FirewallRuleForPort -Port $ServerPort)) {
+            Write-Host "  [FIREWALL] Chưa thấy rule mở cổng TCP $ServerPort. Nếu điện thoại không truy cập được," -ForegroundColor Yellow
+            Write-Host "             mở PowerShell Run as Administrator và chạy 1 lần:" -ForegroundColor Yellow
+            Write-Host "             New-NetFirewallRule -DisplayName 'Familio Server $ServerPort' -Direction Inbound -Protocol TCP -LocalPort $ServerPort -Action Allow" -ForegroundColor White
+        }
+    }
+    Write-Host "  PIDs          : Server=$($ServerProc.Id) | Agent=$($AgentProc.Id) | ChildUI=$($ChildUiProc.Id) | Parentio=$($ParentUiProc.Id)"
+    Write-Host "  Log runtime   : .runtime\logs\"
     Write-Host "------------------------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  Tài khoản đăng nhập mặc định (Parentio):" -ForegroundColor Cyan
+    Write-Host "  Tài khoản đăng nhập mặc định (Web Dashboard & Parentio):" -ForegroundColor Cyan
     Write-Host "    - Phụ huynh  : parent@familio.local / Familio@2026!"
     Write-Host "    - Trẻ (xem)  : child@familio.local  / FamilioChild@2026!"
     Write-Host "    - Quản trị   : admin@familio.local  / FamilioAdmin@2026!"

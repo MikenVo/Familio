@@ -11,6 +11,7 @@ import hmac
 import io
 import json
 import logging
+import mimetypes
 import os
 import secrets
 import time
@@ -22,7 +23,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from auth import (
@@ -167,9 +168,127 @@ async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse
     return JSONResponse(status_code=exc.status_code, content=detail, headers=exc.headers)
 
 
+DASHBOARD_DIR = (Path(__file__).resolve().parent.parent / "dashboard").resolve()
+_DASHBOARD_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self'; "
+        "img-src 'self' data:; "
+        "font-src 'self'; "
+        "connect-src 'self' wss: https:; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none'"
+    ),
+}
+_DASHBOARD_ALLOWED_EXTS = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".ttf": "font/ttf",
+    ".woff2": "font/woff2",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+}
+
+
 @app.get("/health")
 async def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/", include_in_schema=False)
+async def root_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/dashboard", status_code=307)
+
+
+def _serve_dashboard_file(rel_path: str, *, no_cache: bool = False) -> Response:
+    candidate = (DASHBOARD_DIR / rel_path).resolve()
+    try:
+        candidate.relative_to(DASHBOARD_DIR)
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "NOT_FOUND", "message": "Resource not found"},
+        )
+    if not candidate.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "NOT_FOUND", "message": "Resource not found"},
+        )
+    ext = candidate.suffix.lower()
+    if ext not in _DASHBOARD_ALLOWED_EXTS:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "NOT_FOUND", "message": "Unsupported asset type"},
+        )
+    media_type = _DASHBOARD_ALLOWED_EXTS[ext] or mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
+    headers = dict(_DASHBOARD_SECURITY_HEADERS)
+    headers["Cache-Control"] = "no-store" if no_cache else "public, max-age=300"
+    return Response(content=candidate.read_bytes(), media_type=media_type, headers=headers)
+
+
+@app.get("/dashboard", include_in_schema=False)
+@app.get("/dashboard/", include_in_schema=False)
+async def dashboard_index() -> Response:
+    return _serve_dashboard_file("index.html", no_cache=True)
+
+
+@app.get("/dashboard/assets/{asset_path:path}", include_in_schema=False)
+async def dashboard_asset(asset_path: str) -> Response:
+    clean = asset_path.lstrip("/").replace("\\", "/")
+    if not clean or ".." in clean.split("/"):
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "NOT_FOUND", "message": "Resource not found"},
+        )
+    return _serve_dashboard_file(f"assets/{clean}", no_cache=clean.endswith((".js", ".css")))
+
+
+@app.get("/ca.crt", include_in_schema=False)
+async def download_public_root_ca() -> Response:
+    """Cho phép tải duy nhất chứng chỉ công khai root_ca.crt khi bật OGK_ALLOW_CA_DOWNLOAD=1 (chế độ LAN)."""
+    allowed = os.getenv("OGK_ALLOW_CA_DOWNLOAD", "0").strip().lower() in ("1", "true", "yes")
+    if not allowed:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "CA_DOWNLOAD_DISABLED", "message": "CA download is disabled"},
+        )
+    raw_path = os.getenv("OGK_ROOT_CA_PATH", "").strip()
+    if not raw_path:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "CA_NOT_CONFIGURED", "message": "Root CA path is not configured"},
+        )
+    ca_path = Path(raw_path).resolve()
+    if ca_path.suffix.lower() != ".crt" or ca_path.name.lower().endswith(".key") or not ca_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "CA_NOT_FOUND", "message": "Public Root CA certificate not found"},
+        )
+    cert_bytes = ca_path.read_bytes()
+    if not cert_bytes.startswith(b"-----BEGIN CERTIFICATE-----") or b"PRIVATE KEY" in cert_bytes:
+        raise HTTPException(
+            status_code=500,
+            detail={"error_code": "INVALID_CA_FILE", "message": "Configured file is not a public certificate"},
+        )
+    return Response(
+        content=cert_bytes,
+        media_type="application/x-x509-ca-cert",
+        headers={
+            "Content-Disposition": 'attachment; filename="familio-root-ca.crt"',
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.exception_handler(RequestValidationError)

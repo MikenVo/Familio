@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#6366F1">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Familio">
+  <title>Familio — Bảng điều khiển phụ huynh</title>
+  <link rel="icon" type="image/svg+xml" href="/dashboard/assets/icon.svg">
+  <link rel="apple-touch-icon" href="/dashboard/assets/icon.svg">
+  <link rel="manifest" href="/dashboard/assets/manifest.webmanifest">
+  <link rel="stylesheet" href="/dashboard/assets/styles.css">
+</head>
+<body>
+  <div id="app" class="app-root">
+    <!-- Màn hình đăng nhập -->
+    <main id="login-view" class="login-shell hidden" aria-label="Đăng nhập phụ huynh">
+      <section class="login-card">
+        <div class="brand-row">
+          <img src="/dashboard/assets/icon.svg" alt="Familio" class="brand-logo" width="44" height="44">
+          <div>
+            <h1 class="brand-title">Familio</h1>
+            <p class="brand-sub">Bảng điều khiển phụ huynh</p>
+          </div>
+        </div>
+        <form id="login-form" class="stack-md" autocomplete="on">
+          <div class="field">
+            <label for="login-email">Email tài khoản</label>
+            <input id="login-email" name="email" type="email" inputmode="email" autocomplete="username" required placeholder="parent@familio.local">
+          </div>
+          <div class="field">
+            <label for="login-password">Mật khẩu</label>
+            <input id="login-password" name="password" type="password" autocomplete="current-password" required placeholder="Nhập mật khẩu">
+          </div>
+          <div id="login-error" class="alert alert-danger hidden" role="alert"></div>
+          <button id="login-submit" type="submit" class="btn btn-primary btn-block">Đăng nhập</button>
+        </form>
+        <p class="login-note">Kết nối an toàn HTTPS · Phiên đăng nhập có hiệu lực 12 giờ.</p>
+      </section>
+    </main>
+
+    <!-- Khung ứng dụng sau đăng nhập -->
+    <div id="shell-view" class="shell hidden">
+      <!-- Sidebar cho màn hình lớn (>= 768px) -->
+      <aside class="sidebar" aria-label="Điều hướng chính">
+        <div class="sidebar-head">
+          <img src="/dashboard/assets/icon.svg" alt="Familio" class="brand-logo-sm" width="36" height="36">
+          <div class="sidebar-brand">
+            <span class="sidebar-title">Familio</span>
+            <span id="sidebar-user" class="sidebar-user">Phụ huynh</span>
+          </div>
+        </div>
+        <nav id="desktop-nav" class="sidebar-nav"></nav>
+        <div class="sidebar-foot">
+          <div id="ws-pill-desktop" class="ws-pill ws-connecting">
+            <span class="ws-dot"></span>
+            <span class="ws-label">Đang kết nối…</span>
+          </div>
+          <button id="logout-btn-desktop" type="button" class="btn btn-ghost btn-block">Đăng xuất</button>
+        </div>
+      </aside>
+
+      <!-- Vùng nội dung chính -->
+      <div class="main-col">
+        <header class="topbar">
+          <div class="topbar-left">
+            <img src="/dashboard/assets/icon.svg" alt="Familio" class="topbar-logo" width="30" height="30">
+            <div class="topbar-titles">
+              <h2 id="page-title" class="page-title">Tổng quan</h2>
+              <span id="ws-pill-mobile" class="ws-mini">Đang kết nối…</span>
+            </div>
+          </div>
+          <div class="topbar-right">
+            <select id="child-selector" class="child-select" aria-label="Chọn hồ sơ trẻ"></select>
+            <button id="btn-refresh-top" type="button" class="icon-btn" title="Làm mới dữ liệu" aria-label="Làm mới dữ liệu">↻</button>
+          </div>
+        </header>
+
+        <div id="readonly-banner" class="banner-info hidden">
+          Bạn đang đăng nhập bằng vai trò chỉ xem (child-view). Các thao tác chỉnh sửa đã được ẩn.
+        </div>
+
+        <main id="page-content" class="page-content" tabindex="-1"></main>
+      </div>
+
+      <!-- Thanh điều hướng dưới đáy cho Mobile (< 768px) -->
+      <nav id="mobile-nav" class="bottom-nav" aria-label="Điều hướng di động"></nav>
+    </div>
+
+    <!-- Container Toast nổi (an toàn trên safe-area, không chặn thao tác) -->
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Modal xác nhận / biểu mẫu chung -->
+    <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-sheet">
+        <div class="modal-head">
+          <h3 id="modal-title" class="modal-title"></h3>
+          <button id="modal-close" type="button" class="icon-btn" aria-label="Đóng">×</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+        <div id="modal-footer" class="modal-footer"></div>
+      </div>
+    </div>
+  </div>
+  <script src="/dashboard/assets/app.js" defer></script>
+</body>
+</html>

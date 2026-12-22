@@ -1,0 +1,16 @@
+{
+  "name": "Familio — Bảng điều khiển phụ huynh",
+  "short_name": "Familio",
+  "start_url": "/dashboard",
+  "scope": "/dashboard",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#6366F1",
+  "icons": [
+    {
+      "src": "/dashboard/assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
