@@ -206,13 +206,55 @@ B3. QUYẾT ĐỊNH KỸ THUẬT & SỐ LIỆU KIỂM CHỨNG PARENT UI
   + Smoke test GĐ1: WebSocket /api/v1/ws/parent nhận push unlock_request tức thì.
 
 ================================================================================
-PHẦN C — GIỚI HẠN & LƯU Ý KHI VIẾT BÁO CÁO (CHUNG CẢ 2 PHÂN HỆ UI)
+PHẦN C — WEB DASHBOARD PHỤ HUYNH RESPONSIVE (/dashboard)
 ================================================================================
-- Theo đặc tả gốc DoAn01.docx, bảng điều khiển phụ huynh dự kiến có phiên bản Web
-  mobile (/dashboard). Hiện tại trên nhánh main, Parentio đang được triển khai
-  dưới dạng ứng dụng desktop PySide6 tại parent_ui/ nhằm hoàn thiện sớm luồng 4
-  chiều trên Windows; việc tách giao diện Web mobile /dashboard được lên kế hoạch
-  cho Giai đoạn 3 và cần ghi chú minh bạch trong README cũng như báo cáo nộp bài.
-- Các bài test giao diện tự động chạy ổn định với QT_QPA_PLATFORM=offscreen trên
-  môi trường CI/Windows mà không làm bật cửa sổ thật hoặc cướp tiêu điểm bàn phím.
+
+--------------------------------------------------------------------------------
+C1. TỔNG QUAN & KIẾN TRÚC AN TOÀN FRONTEND
+--------------------------------------------------------------------------------
+Trong Giai đoạn 3, phân hệ giao diện phụ huynh được mở rộng thêm phiên bản Web
+Dashboard chuẩn di động đặt tại thư mục gốc dashboard/, phục vụ trực tiếp từ
+OGK-Server tại route /dashboard (chuyển hướng / -> /dashboard) mà không cần
+Node.js hay bất kỳ CDN bên ngoài nào.
+
+Cấu trúc mã nguồn (dashboard/):
+- dashboard/index.html                   : Khung HTML5 chuẩn mobile (viewport-fit=cover,
+                                           theme-color, apple-mobile-web-app-capable)
+- dashboard/assets/styles.css            : CSS3 mobile-first (100dvh, env(safe-area-inset-*),
+                                           input >= 16px chống zoom Safari iOS, vùng chạm
+                                           >= 44x44px, bottom nav < 768px / sidebar >= 768px)
+- dashboard/assets/app.js                : Vanilla ES6 JS, chống XSS tuyệt đối (0 innerHTML,
+                                           chỉ dùng DOM builder + textContent)
+- dashboard/assets/manifest.webmanifest  : Web App Manifest hỗ trợ thêm ra màn hình chính
+- dashboard/assets/icon.svg & fonts/     : Biểu tượng Familio và font cục bộ Be Vietnam Pro
+
+Bảo mật & tương thích LAN HTTPS:
+- Gắn HTTP Security Headers chặt trên /dashboard và /dashboard/assets/*:
+  X-Content-Type-Options: nosniff, X-Frame-Options: DENY, Referrer-Policy: no-referrer,
+  Content-Security-Policy (default-src 'self', script-src 'self', style-src 'self',
+  connect-src 'self' wss: https:, img-src 'self' data:, font-src 'self').
+- Tái sử dụng 100% /api/v1/web/*, cookie ogk_session (HttpOnly, Secure, SameSite=Lax),
+  header X-CSRF-Token, xử lý 401/409/429 (đếm ngược Retry-After) và chế độ chỉ xem
+  cho vai trò child-view.
+- Kết nối WSS /api/v1/ws/parent tự động theo giao thức/host, backoff 1s -> 30s, tự nối
+  lại khi visibilitychange / online, kèm polling dự phòng 7 giây chỉ khi WS mất kết nối.
+- Đủ 7 mục nghiệp vụ (Tổng quan, Thiết bị & Ghép đôi, Thời gian & Lịch 7x48 tối ưu
+  cảm ứng theo từng ngày, Ứng dụng & Website, Yêu cầu thêm giờ kèm lý do tiếng Việt,
+  Báo cáo biểu đồ + xuất CSV/PDF + kiểm toán + xóa F3 2 bước, Bảo mật & Thông báo).
+- Hỗ trợ chạy LAN HTTPS cho điện thoại (OPPO Reno 12, iPhone 14, OPPO Reno 14 Pro):
+  gen_certs.py giữ nguyên Root CA khi ký lại server.crt (thời hạn 395 ngày chuẩn
+  iOS/Android), tùy chọn GET /ca.crt chỉ mở khi OGK_ALLOW_CA_DOWNLOAD=1 và cờ -Lan
+  trên run_familio.ps1.
+
+================================================================================
+PHẦN D — GIỚI HẠN & LƯU Ý KHI VIẾT BÁO CÁO (CHUNG CÁC PHÂN HỆ UI)
+================================================================================
+- Hệ thống hiện cung cấp song song 2 giao diện quản trị phụ huynh dùng chung một
+  bộ API /api/v1/web/* và WebSocket /api/v1/ws/parent:
+  + Web Dashboard responsive (/dashboard) dùng trực tiếp trên trình duyệt điện thoại
+    (Chrome Android, Safari iOS) và máy tính bảng/desktop qua HTTPS LAN.
+  + Ứng dụng desktop Parentio (parent_ui/, PySide6) chạy trực tiếp trên Windows.
+- Các bài test giao diện desktop chạy ổn định với QT_QPA_PLATFORM=offscreen; các bài
+  test Web Dashboard kiểm chứng tự động security headers, CSP, chống XSS (0 innerHTML),
+  meta responsive mobile, giữ nguyên Root CA trên LAN và luồng cookie/CSRF/WS.
 ================================================================================

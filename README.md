@@ -30,10 +30,11 @@ Familio được tổ chức theo kiến trúc **4 phân hệ độc lập** gia
   - **F2:** Lọc ứng dụng bằng mã băm **SHA-256** (chống đổi tên file `.exe`, hỗ trợ `BLOCKLIST`/`ALLOWLIST`); Local DNS Proxy (`127.0.0.1:53`) chặn tên miền & toàn bộ subdomain (`NXDOMAIN`), kho **250 tên miền** (6 nhóm sạch chuẩn RFC 2606), cưỡng chế SafeSearch/YouTube Restricted, chặn 15 DoH endpoints + 4 DoH canary, tự động sao lưu và khôi phục DNS Windows khi dừng.
   - **F3–F5:** Lược đồ sự kiện 7 trường / 9 loại (chỉ lưu SLD/tên app), ký HMAC-SHA256 chính sách, lưu bí mật bằng Windows DPAPI + Protected NTFS ACL, và cơ chế chống chạy ẩn **Tray Watchdog** (tự dừng sạch khi vắng biểu tượng khay).
 - **Child Tray UI (`agent/tray_ui/`):** Ứng dụng khay hệ thống & bảng điều khiển minh bạch (PySide6) hiển thị thời gian còn lại, lịch tuần, ngân sách, hoạt động thực tế hôm nay, nhật ký thay đổi thật, xin thêm giờ, cảnh báo chặn app/web, ghép đôi qua IPC và xác thực phụ huynh thật.
-- **Parentio (`parent_ui/`):** Ứng dụng quản trị phụ huynh (PySide6) gồm 12 màn hình đầy đủ (hồ sơ nhiều trẻ/thiết bị, chính sách & lịch `7×48`, lọc ứng dụng/website, duyệt yêu cầu thêm giờ kèm lý do, điều khiển từ xa `< 5s`, thông báo 2 chiều real-time với chấm đỏ & popup nổi, báo cáo tuần + xuất CSV/PDF, xóa toàn bộ dữ liệu F3).
+- **Web Dashboard Phụ huynh (`/dashboard`):** Giao diện web mobile-first thuần HTML5/CSS3/Vanilla ES6 JS phục vụ trực tiếp từ `OGK-Server` (0 CDN ngoài, 0 `innerHTML`, CSP chặt, tối ưu cảm ứng cho Chrome Android & Safari iOS, hỗ trợ kết nối LAN Wi-Fi HTTPS và WebSocket real-time `/api/v1/ws/parent`).
+- **Parentio Desktop (`parent_ui/`):** Ứng dụng desktop PySide6 chạy song song cho phụ huynh trên Windows, dùng chung 100% API `/api/v1/web/*` và WebSocket `/api/v1/ws/parent` với Web Dashboard.
 
-> **Ghi chú minh bạch các điểm khác biệt hiện tại so với đặc tả gốc:**
-> 1. **Giao diện phụ huynh (`parent_ui/`):** Hiện đang được triển khai dưới dạng ứng dụng desktop **PySide6** kết nối trực tiếp HTTPS/WSS tới `OGK-Server` nhằm hoàn thiện trọn vẹn luồng kiểm thử 4 chiều trên Windows; việc tách phiên bản Web mobile `/dashboard` được lên kế hoạch cho **Giai đoạn 3**.
+> **Ghi chú minh bạch kiến trúc so với đặc tả gốc:**
+> 1. **Giao diện phụ huynh:** Đã hoàn thiện cả **Web Dashboard responsive (`/dashboard`)** phục vụ điện thoại/trình duyệt lẫn **ứng dụng desktop PySide6 (`parent_ui/`)** chạy song song trên Windows.
 > 2. **Tầng lưu trữ Server (`server/database.py`):** Sử dụng thư viện chuẩn **`sqlite3` thuần** (bật chế độ `WAL`, `busy_timeout=5000`, `foreign_keys=ON`) thay vì ORM SQLAlchemy để tối ưu tốc độ cài đặt trên máy Windows sạch.
 > 3. **Ngưỡng `fail-open` ngoại tuyến:** Toàn bộ mã nguồn (`agent/`, `server/`) và hợp đồng `docs/api_contract_v1.md` hiện đồng nhất giá trị mặc định `offline_fail_open_days = 4` ngày (`345.600` giây, nằm gọn trong hạn 7 ngày của `refresh_token`) và hỗ trợ thay đổi động qua trường `offline_fail_open_days` trong chính sách.
 
@@ -97,6 +98,29 @@ Script `run_familio.ps1` tự động tạo thư mục tạm `.runtime/` (đã n
   .\run_familio.ps1 -SafeMode -Fresh
   ```
 
+### Chế độ LAN Wi-Fi — Kiểm thử trên điện thoại (Android & iOS)
+Để mở Web Dashboard `/dashboard` trực tiếp trên **OPPO Reno 12**, **OPPO Reno 14 Pro** (Chrome Android) và **iPhone 14** (Safari iOS) trong cùng mạng Wi-Fi:
+
+1. **Khởi chạy Server LAN trên máy Windows:**
+   ```powershell
+   .\run_familio.ps1 -SafeMode -Lan
+   ```
+   *(Hoặc truyền IP cụ thể bằng `-LanIp 192.168.1.50`. Script tự giữ nguyên Root CA sẵn có, ký lại `server.crt` có SAN chứa cả `127.0.0.1` lẫn IP LAN với hạn 395 ngày chuẩn iOS/Android, và bật tạm `GET /ca.crt`.)*
+2. **Mở cổng Windows Firewall (chỉ cần 1 lần nếu điện thoại không truy cập được):** Mở PowerShell *Run as Administrator* và chạy:
+   ```powershell
+   New-NetFirewallRule -DisplayName "Familio Server 8443" -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow
+   ```
+3. **Cài & tin cậy chứng chỉ công khai `root_ca.crt` trên từng điện thoại (chỉ làm 1 lần nhờ chế độ giữ Root CA):**
+   - **Trên OPPO Reno 12 / OPPO Reno 14 Pro (Android / ColorOS):**
+     1. Mở Chrome, truy cập `https://<LAN_IP>:8443/ca.crt` (chấp nhận cảnh báo lần đầu để tải tệp `familio-root-ca.crt`).
+     2. Vào **Cài đặt → Mật khẩu & Bảo mật → Bảo mật hệ thống → Thông tin xác thực và mã hóa → Cài đặt từ bộ nhớ thiết bị → Chứng chỉ CA** → chọn `familio-root-ca.crt` và xác nhận cài đặt.
+     3. Đóng hẳn Chrome rồi mở lại `https://<LAN_IP>:8443/dashboard`.
+   - **Trên iPhone 14 (Safari iOS):**
+     1. Mở **Safari** (bắt buộc Safari, không dùng Chrome trên bước này), truy cập `https://<LAN_IP>:8443/ca.crt` → bấm **Cho phép (Allow)** tải hồ sơ cấu hình.
+     2. Vào **Cài đặt → Đã tải về hồ sơ (Profile Downloaded)** → bấm **Cài đặt (Install)** cho *OpenGuard Kids Root CA*.
+     3. Vào **Cài đặt → Cài đặt chung → Giới thiệu → Cài đặt tin cậy chứng nhận (Certificate Trust Settings)** → bật công tắc **OpenGuard Kids Root CA**.
+     4. Mở `https://<LAN_IP>:8443/dashboard` trên Safari — kết nối HTTPS & WebSocket `wss://` hoạt động xanh mượt mà.
+
 ---
 
 ## 4. Tài khoản đăng nhập mẫu (Parentio)
@@ -135,7 +159,8 @@ Familio/
 ├── agent/                  # OGK-Agent (enforcer/, network/, ipc/, storage/, security/, service/, data/)
 │   └── tray_ui/            # Child Tray UI (PySide6 Figma Dashboard & System Tray)
 ├── server/                 # OGK-Server (FastAPI HTTPS/WSS, SQLite WAL, Auth/CSRF/IDOR, gen_certs.py)
-├── parent_ui/              # Parentio — Giao diện quản trị phụ huynh (PySide6 desktop; chờ tách web GĐ3)
+├── dashboard/              # Web Dashboard Phụ huynh responsive (HTML5/CSS3/Vanilla ES6 JS, mobile-first)
+├── parent_ui/              # Parentio — Ứng dụng desktop phụ huynh (PySide6 song song trên Windows)
 ├── tests/                  # Bộ kiểm thử chuẩn hóa (fixtures/, unit/, integration/, run_tests.ps1)
 ├── report/                 # Báo cáo tổng hợp nhật ký phát triển (log_agent, log_server, log_ui, FEATURES_SUMMARY)
 ├── docs/                   # Tài liệu kỹ thuật & tài liệu nộp bài bắt buộc

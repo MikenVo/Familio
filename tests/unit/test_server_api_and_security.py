@@ -389,3 +389,124 @@ def test_10_events_batch_idor_child_id_mismatch_and_idempotency(server_client: T
     assert dup.status_code == 200
     assert dup.json()["duplicate"] is True
     assert dup.json()["accepted"] == 0
+
+
+def test_11_dashboard_routes_security_headers_and_no_external_cdn(server_client: TestClient) -> None:
+    """/ redirects to /dashboard, serves static assets with strict CSP/security headers and zero external CDN."""
+    root = server_client.get("/", follow_redirects=False)
+    assert root.status_code in (302, 307)
+    assert root.headers.get("location") == "/dashboard"
+
+    for path, expected_ct in (
+        ("/dashboard", "text/html"),
+        ("/dashboard/assets/styles.css", "text/css"),
+        ("/dashboard/assets/app.js", "application/javascript"),
+        ("/dashboard/assets/icon.svg", "image/svg+xml"),
+    ):
+        resp = server_client.get(path)
+        assert resp.status_code == 200, f"Failed {path}: {resp.status_code}"
+        assert expected_ct in resp.headers.get("content-type", "")
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+        assert resp.headers.get("x-frame-options") == "DENY"
+        assert resp.headers.get("referrer-policy") == "no-referrer"
+        csp = resp.headers.get("content-security-policy", "")
+        assert "default-src 'self'" in csp
+        assert "script-src 'self'" in csp
+        assert "style-src 'self'" in csp
+        assert "connect-src 'self' wss: https:" in csp
+        body = resp.text.replace("http://www.w3.org/2000/svg", "")
+        assert "http://" not in body and "cdn." not in body.lower() and "unpkg.com" not in body.lower()
+
+    # Path traversal outside dashboard/ must return 404
+    traversal = server_client.get("/dashboard/assets/../../server/main.py")
+    assert traversal.status_code == 404
+
+
+def test_12_dashboard_static_xss_and_mobile_responsive_checks() -> None:
+    """Static checks confirm zero innerHTML/eval in app.js and mobile Android/iOS responsive CSS/meta."""
+    dash_dir = REPO_ROOT / "dashboard"
+    html = (dash_dir / "index.html").read_text(encoding="utf-8")
+    css = (dash_dir / "assets" / "styles.css").read_text(encoding="utf-8")
+    js = (dash_dir / "assets" / "app.js").read_text(encoding="utf-8")
+
+    # Mobile viewport + PWA meta
+    assert "viewport-fit=cover" in html
+    assert "theme-color" in html
+    assert "apple-mobile-web-app-capable" in html
+
+    # Mobile safe-area, 100dvh, anti-iOS-zoom 16px input font-size
+    assert "env(safe-area-inset-top" in css
+    assert "env(safe-area-inset-bottom" in css
+    assert "100dvh" in css
+    assert "font-size: 16px" in css
+
+    # Strict XSS prevention: zero innerHTML / outerHTML / insertAdjacentHTML / eval
+    for forbidden in (".innerHTML", ".outerHTML", "insertAdjacentHTML", "document.write(", "eval("):
+        assert forbidden not in js, f"Forbidden DOM/XSS sink found in app.js: {forbidden}"
+    assert "Đã lưu trong Demo" not in js and "Phụ huynh Demo" not in js
+
+
+def test_13_gen_certs_keep_ca_and_ca_crt_download_security(
+    server_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gen_certs preserves Root CA across LAN IP re-signs; /ca.crt requires OGK_ALLOW_CA_DOWNLOAD=1 and blocks keys."""
+    from cryptography import x509
+    import gen_certs
+
+    certs_dir = tmp_path / "lan_certs"
+    first = gen_certs.generate_certs("127.0.0.1", certs_dir, keep_existing_ca=False)
+    second = gen_certs.generate_certs("192.168.1.55", certs_dir, keep_existing_ca=True)
+
+    assert second["reused_ca"] is True
+    assert second["root_ca_sha256"] == first["root_ca_sha256"]
+    assert gen_certs.cert_has_ip(certs_dir / "server.crt", "127.0.0.1") is True
+    assert gen_certs.cert_has_ip(certs_dir / "server.crt", "192.168.1.55") is True
+
+    # Leaf cert validity must be <= 398 days for iOS Safari / Android Chrome
+    leaf = x509.load_pem_x509_certificate((certs_dir / "server.crt").read_bytes())
+    validity_days = (leaf.not_valid_after_utc - leaf.not_valid_before_utc).days
+    assert validity_days <= 398
+
+    # /ca.crt disabled by default -> 404
+    monkeypatch.delenv("OGK_ALLOW_CA_DOWNLOAD", raising=False)
+    assert server_client.get("/ca.crt").status_code == 404
+
+    # Enabled with public root_ca.crt -> 200 public certificate
+    monkeypatch.setenv("OGK_ALLOW_CA_DOWNLOAD", "1")
+    monkeypatch.setenv("OGK_ROOT_CA_PATH", str(certs_dir / "root_ca.crt"))
+    ok = server_client.get("/ca.crt")
+    assert ok.status_code == 200
+    assert ok.content.startswith(b"-----BEGIN CERTIFICATE-----")
+    assert b"PRIVATE KEY" not in ok.content
+
+    # Pointing OGK_ROOT_CA_PATH to private key must NEVER serve key
+    monkeypatch.setenv("OGK_ROOT_CA_PATH", str(certs_dir / "server.key"))
+    blocked = server_client.get("/ca.crt")
+    assert blocked.status_code in (404, 500)
+    assert b"PRIVATE KEY" not in blocked.content
+
+
+def test_14_dashboard_lan_e2e_cookie_csrf_enroll_ws_and_requests(server_client: TestClient) -> None:
+    """Verifies full /dashboard web workflow: login cookie + CSRF + enroll-code + WS /ws/parent + unlock-requests."""
+    login_data, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    assert login_data["role"] == "parent"
+    assert "Demo" not in login_data["full_name"]
+
+    code_resp = server_client.post(
+        "/api/v1/web/children/3/enroll-code",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert code_resp.status_code == 200
+    assert len(code_resp.json()["code"]) == 9  # XXXX-XXXX
+
+    reqs_resp = server_client.get("/api/v1/web/children/3/unlock-requests")
+    assert reqs_resp.status_code == 200
+    assert "unlock_requests" in reqs_resp.json()
+
+    sess_val = server_client.cookies.get("ogk_session")
+    with server_client.websocket_connect(
+        "/api/v1/ws/parent", headers={"cookie": f"ogk_session={sess_val}"}
+    ) as ws:
+        hello = ws.receive_json()
+        assert hello["msg_type"] == "CONNECTED"
+
