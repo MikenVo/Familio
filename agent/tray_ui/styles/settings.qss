@@ -1,8 +1,10 @@
-#settingsPage #authenticate, #settingsPage #uninstall {
+#settingsPage #authenticate, #settingsPage #uninstall, #settingsPage #themeBtn {
     font-family: "Be Vietnam Pro", "Segoe UI", Arial;
-    font-size: 12px; font-weight: 600; border-radius: 10px; padding: 0;
+    font-size: 12px; font-weight: 600; border-radius: 10px; padding: 6px 14px;
 }
 #settingsPage #authenticate { color: white; background: #6366f1; border: none; }
 #settingsPage #authenticate:hover { background: #5558e6; }
 #settingsPage #uninstall { color: #b91c1c; background: white; border: 1px solid #fecaca; }
 #settingsPage #uninstall:hover { background: #fef2f2; }
+#settingsPage #themeBtn { color: #334155; background: #f8fafc; border: 1px solid #cbd5e1; }
+#settingsPage #themeBtn[active="true"] { color: white; background: #6366f1; border: 1px solid #6366f1; }

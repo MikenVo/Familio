@@ -59,7 +59,7 @@ class ChildAlert(QDialog):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_QuitOnClose, False)
         self.setFixedSize(460, 390)
-        self.setStyleSheet(stylesheet("child_alert.qss"))
+        self.apply_theme()
         self.dashboard = dashboard
         self.client = dashboard.client
         self.mode = None
@@ -121,6 +121,9 @@ class ChildAlert(QDialog):
             self.client.alert_event.connect(self.present_event)
         dashboard.home.extra.clicked.connect(self.open_form)
         dashboard.destroyed.connect(self.deleteLater)
+
+    def apply_theme(self, mode: str | None = None):
+        self.setStyleSheet(stylesheet("child_alert.qss", mode))
 
     def _update_form_hint(self, mins: int):
         self.form_hint.setText(f"Bố mẹ sẽ nhận được yêu cầu xin thêm {mins} phút.")

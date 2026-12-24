@@ -168,7 +168,14 @@ if ($Fresh -and (Test-Path $RuntimeDir)) {
         if (Test-Path $AgentDir) { Remove-Item -Recurse -Force $AgentDir }
         if (Test-Path $TrayDir)  { Remove-Item -Recurse -Force $TrayDir }
     }
-    if (Test-Path $LogsDir) { Remove-Item -Recurse -Force $LogsDir }
+    if (Test-Path $LogsDir) {
+        if ($RunServer) {
+            Get-ChildItem -Path $LogsDir -Include "server.*.log", "parent_ui.*.log" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        if ($RunChild) {
+            Get-ChildItem -Path $LogsDir -Include "agent.*.log", "child_ui.*.log" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+    }
     if ($RegenCa -and (Test-Path $CertsDir)) {
         Write-Host "[FRESH + REGEN-CA] Đang xóa Root CA & chứng chỉ cũ để tạo mới..." -ForegroundColor Yellow
         Remove-Item -Recurse -Force $CertsDir

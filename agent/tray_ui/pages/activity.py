@@ -2,64 +2,119 @@ from collections import Counter
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
-from ..components.dashboard import Picture, label
+from ..components.dashboard import Card, Picture
 from ..formatting import duration
-from .records import RecordPage, card, scroll
+from ..resources import is_dark_theme
+from .records import RecordPage, make_label, make_scroll_body
 
 COLORS = ("#6366f1", "#818cf8", "#22c55e", "#94a3b8")
 
 
 class Distribution(QWidget):
-    def __init__(self, parent):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.setGeometry(237, 49, 426, 77)
+        self.setMinimumSize(240, 74)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.totals = {}
 
     def paintEvent(self, event):
         total = sum(self.totals.values())
         if not total:
             return
+        dark = is_dark_theme()
+        avail_w = max(180.0, float(self.width()) - 8.0)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             font = self.font()
             font.setPixelSize(10)
             painter.setFont(font)
-            x = 0
+            x = 0.0
+            n = len(self.totals)
             for i, (name, seconds) in enumerate(self.totals.items()):
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QColor(COLORS[i % len(COLORS)]))
-                width = (384 - 3 * (len(self.totals) - 1)) * seconds / total
-                painter.drawRoundedRect(QRectF(x, 0, width, 12), 4, 4)
-                x += width + 3
-                left, top = i % 3 * 140, 30 + i // 3 * 20
-                painter.drawEllipse(left, top, 8, 8)
-                painter.setPen(QColor("#64748b"))
-                painter.drawText(QRectF(left + 14, top - 6, 126, 20), Qt.AlignVCenter,
-                                 f"{name} {duration(seconds)}")
+                seg_w = max(4.0, (avail_w - 3.0 * (n - 1)) * seconds / total)
+                painter.drawRoundedRect(QRectF(x, 0, seg_w, 12), 4, 4)
+                x += seg_w + 3.0
+                col_w = max(120.0, avail_w / 3.0)
+                left, top = (i % 3) * col_w, 28 + (i // 3) * 20
+                painter.drawEllipse(QRectF(left, top, 8, 8))
+                painter.setPen(QColor("#94a3b8" if dark else "#64748b"))
+                painter.drawText(
+                    QRectF(left + 14, top - 6, col_w - 18, 20),
+                    Qt.AlignVCenter,
+                    f"{name} {duration(seconds)}",
+                )
 
 
 class ActivityPage(RecordPage):
     def __init__(self, client):
-        super().__init__(client, "Hôm nay em đã dùng gì?",
-                         "Một cái nhìn nhỏ về thời gian sử dụng của em.", "Hôm nay chưa có hoạt động")
-        summary = card(self.content, "", 32, 112, 672, 132)
-        label(summary, "Tổng thời gian", "detail", 24, 15, 180, 22)
-        self.total = label(summary, "", "total", 24, 37, 202, 34)
-        self.count = label(summary, "", "summary", 24, 75, 180, 22)
-        label(summary, "Phân bổ theo hoạt động", "detail", 237, 17, 300, 22)
+        super().__init__(
+            client,
+            "Hôm nay em đã dùng gì?",
+            "Một cái nhìn nhỏ về thời gian sử dụng của em.",
+            "Hôm nay chưa có hoạt động",
+        )
+        summary = Card("", 520, 126)
+        s_lay = QHBoxLayout(summary)
+        s_lay.setContentsMargins(24, 16, 24, 16)
+        s_lay.setSpacing(24)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(4)
+        left_col.addWidget(make_label("Tổng thời gian", "detail"))
+        self.total = make_label("", "total")
+        left_col.addWidget(self.total)
+        self.count = make_label("", "summary")
+        left_col.addWidget(self.count)
+        left_col.addStretch(1)
+        s_lay.addLayout(left_col, 1)
+
+        right_col = QVBoxLayout()
+        right_col.setSpacing(8)
+        right_col.addWidget(make_label("Phân bổ theo hoạt động", "detail"))
         self.chart = Distribution(summary)
-        self.lists = []
-        for x, title in ((32, "Ứng dụng đã dùng"), (376, "Hoạt động trang web")):
-            panel = card(self.content, title, x, 260, 328, 316)
-            label(panel, "Hôm nay", "summary", 249, 18, 73, 24)
-            label(panel, "", "divider", 20, 52, 288, 1)
-            self.lists.append(scroll(panel, 20, 53, 300, 250))
-        label(self.content, "Dữ liệu hiển thị theo giờ địa phương của thiết bị.", "summary", 32, 600, 630, 22)
+        right_col.addWidget(self.chart)
+        s_lay.addLayout(right_col, 2)
+        self.content_layout.addWidget(summary)
+
+        cols_row = QHBoxLayout()
+        cols_row.setSpacing(16)
+        self.list_layouts = []
+        for title_txt in ("Ứng dụng đã dùng", "Hoạt động trang web"):
+            panel = Card("", 260, 260)
+            p_lay = QVBoxLayout(panel)
+            p_lay.setContentsMargins(20, 16, 20, 16)
+            p_lay.setSpacing(10)
+            p_head = QHBoxLayout()
+            p_head.addWidget(make_label(title_txt, "heading"), 1)
+            p_head.addWidget(make_label("Hôm nay", "summary"))
+            p_lay.addLayout(p_head)
+            div = QFrame()
+            div.setObjectName("divider")
+            div.setFixedHeight(1)
+            p_lay.addWidget(div)
+            area, _body, list_lay = make_scroll_body()
+            p_lay.addWidget(area, 1)
+            cols_row.addWidget(panel, 1)
+            self.list_layouts.append(list_lay)
+        self.content_layout.addLayout(cols_row, 1)
+
+        self.content_layout.addWidget(make_label("Dữ liệu hiển thị theo giờ địa phương của thiết bị.", "summary"))
         self.last = None
         client.changed.connect(self.refresh)
         self.refresh()
+
+    @staticmethod
+    def _clear_layout(lay: QVBoxLayout) -> None:
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
 
     def refresh(self):
         apps = self.client.applications()
@@ -76,41 +131,85 @@ class ActivityPage(RecordPage):
             totals[app.category] += app.seconds
         self.chart.totals = totals
         self.chart.update()
+
         dom_snap = [(d.get("domain"), d.get("count"), d.get("blocked")) for d in raw_domains]
-        snapshot = ([(a.name, a.site, a.category, a.icon, a.seconds // 60) for a in apps], dom_snap)
+        snapshot = ([(a.name, a.site, a.category, a.icon, int(a.seconds)) for a in apps], dom_snap)
         if self.last == snapshot:
             return
         self.last = snapshot
-        for index, body in enumerate(self.lists):
-            for child in body.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
-                child.hide()
-                child.deleteLater()
-            if index == 1 and raw_domains:
-                body.setFixedHeight(max(1, len(raw_domains)) * 75)
-                for i, dom in enumerate(raw_domains):
-                    row = QWidget(body)
-                    row.setGeometry(0, i * 75, 288, 75)
-                    tile = label(row, "", "tile", 0, 17, 40, 40)
-                    Picture(tile, "shield" if dom.get("blocked") else "globe", 10, 10, 20)
-                    label(row, str(dom.get("domain") or ""), "recordTitle", 52, 14, 150, 23)
-                    label(row, "Đã chặn" if dom.get("blocked") else "Đã truy cập", "summary", 52, 35, 152, 21)
-                    cnt = label(row, f"{int(dom.get('count') or 0)} lượt", "recordValue", 178, 24, 105, 24)
-                    cnt.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                    if i < len(raw_domains) - 1:
-                        label(row, "", "divider", 0, 74, 288, 1)
-                    row.show()
-                continue
-            entries = [a for a in apps if not index or a.site]
-            body.setFixedHeight(max(1, len(entries)) * 75)
-            for i, app in enumerate(entries):
-                row = QWidget(body)
-                row.setGeometry(0, i * 75, 288, 75)
-                tile = label(row, "", "tile", 0, 17, 40, 40)
-                Picture(tile, "globe" if index else app.icon, 10, 10, 20)
-                label(row, app.site if index else app.name, "recordTitle", 52, 14, 150, 23)
-                label(row, app.category, "summary", 52, 35, 152, 21)
-                time = label(row, duration(app.seconds), "recordValue", 178, 24, 105, 24)
-                time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if i < len(entries) - 1:
-                    label(row, "", "divider", 0, 74, 288, 1)
-                row.show()
+
+        # Column 0: Apps
+        app_lay = self.list_layouts[0]
+        self._clear_layout(app_lay)
+        for i, app in enumerate(apps):
+            row_w = QWidget()
+            r_lay = QHBoxLayout(row_w)
+            r_lay.setContentsMargins(0, 8, 0, 8)
+            r_lay.setSpacing(12)
+            tile = make_label("", "tile")
+            tile.setFixedSize(40, 40)
+            Picture(tile, app.icon, 10, 10, 20)
+            r_lay.addWidget(tile)
+            txt = QVBoxLayout()
+            txt.setSpacing(2)
+            txt.addWidget(make_label(app.name, "recordTitle"))
+            txt.addWidget(make_label(app.category, "summary"))
+            r_lay.addLayout(txt, 1)
+            r_lay.addWidget(make_label(duration(app.seconds), "recordValue"))
+            app_lay.addWidget(row_w)
+            if i < len(apps) - 1:
+                div = QFrame()
+                div.setObjectName("divider")
+                div.setFixedHeight(1)
+                app_lay.addWidget(div)
+        app_lay.addStretch(1)
+
+        # Column 1: Websites
+        web_lay = self.list_layouts[1]
+        self._clear_layout(web_lay)
+        if raw_domains:
+            for i, dom in enumerate(raw_domains):
+                row_w = QWidget()
+                r_lay = QHBoxLayout(row_w)
+                r_lay.setContentsMargins(0, 8, 0, 8)
+                r_lay.setSpacing(12)
+                tile = make_label("", "tile")
+                tile.setFixedSize(40, 40)
+                Picture(tile, "shield" if dom.get("blocked") else "globe", 10, 10, 20)
+                r_lay.addWidget(tile)
+                txt = QVBoxLayout()
+                txt.setSpacing(2)
+                txt.addWidget(make_label(str(dom.get("domain") or ""), "recordTitle"))
+                txt.addWidget(make_label("Đã chặn" if dom.get("blocked") else "Đã truy cập", "summary"))
+                r_lay.addLayout(txt, 1)
+                r_lay.addWidget(make_label(f"{int(dom.get('count') or 0)} lượt", "recordValue"))
+                web_lay.addWidget(row_w)
+                if i < len(raw_domains) - 1:
+                    div = QFrame()
+                    div.setObjectName("divider")
+                    div.setFixedHeight(1)
+                    web_lay.addWidget(div)
+        else:
+            site_apps = [a for a in apps if a.site]
+            for i, app in enumerate(site_apps):
+                row_w = QWidget()
+                r_lay = QHBoxLayout(row_w)
+                r_lay.setContentsMargins(0, 8, 0, 8)
+                r_lay.setSpacing(12)
+                tile = make_label("", "tile")
+                tile.setFixedSize(40, 40)
+                Picture(tile, "globe", 10, 10, 20)
+                r_lay.addWidget(tile)
+                txt = QVBoxLayout()
+                txt.setSpacing(2)
+                txt.addWidget(make_label(app.site, "recordTitle"))
+                txt.addWidget(make_label(app.category, "summary"))
+                r_lay.addLayout(txt, 1)
+                r_lay.addWidget(make_label(duration(app.seconds), "recordValue"))
+                web_lay.addWidget(row_w)
+                if i < len(site_apps) - 1:
+                    div = QFrame()
+                    div.setObjectName("divider")
+                    div.setFixedHeight(1)
+                    web_lay.addWidget(div)
+        web_lay.addStretch(1)

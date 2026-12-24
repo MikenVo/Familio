@@ -1,0 +1,25 @@
+#recordPage QPushButton {
+    border: none; padding: 0; background: transparent; border-radius: 10px;
+    color: #94a3b8; font-size: 11px;
+}
+#recordPage QPushButton:hover { background: #334155; }
+#recordPage QPushButton:focus { border: 1px solid #818cf8; }
+#recordPage #noticeNew { background: #1e293b; border: 1px solid #312e81; }
+#recordPage #noticeNew:hover { background: #312e81; }
+#recordPage #readAll { color: #818cf8; font-weight: 600; }
+#recordPage #readAll:disabled { color: #475569; }
+#recordPage #recordTitle { font-size: 12px; font-weight: 600; color: #f1f5f9; }
+#recordPage #recordValue { font-size: 11px; font-weight: 500; color: #f1f5f9; }
+#recordPage #recordLink { color: #818cf8; font-size: 10px; font-weight: 600; }
+#recordPage #recordDetail { background: #0f172a; border: 1px solid #334155; border-radius: 10px; }
+#recordPage #recordDot { background: #818cf8; border-radius: 4px; }
+#recordPage QLineEdit, #recordPage QDateEdit, #recordPage QComboBox {
+    background: #0f172a; color: #f1f5f9; border-radius: 10px; border: 1px solid #334155;
+    padding: 0 9px; font-size: 11px;
+}
+#recordPage QLineEdit:focus, #recordPage QComboBox:focus { border-color: #818cf8; }
+#recordPage QScrollArea, #recordPage #listBody { border: none; background: transparent; }
+#recordPage QScrollBar:vertical { width: 7px; background: transparent; }
+#recordPage QScrollBar::handle:vertical { background: #475569; min-height: 24px; border-radius: 3px; }
+#recordPage QScrollBar::add-line:vertical, #recordPage QScrollBar::sub-line:vertical { height: 0; }
+#recordPage #readOnly { background: #334155; color: #cbd5e1; font-size: 10px; font-weight: 600; }

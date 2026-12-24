@@ -1854,6 +1854,14 @@ class IpcPipeServer:
             if self.storage is not None and hasattr(self.storage, "get_today_activity_summary")
             else {"quota_date": quota_date, "apps": [], "domains": []}
         )
+        apps_list = summary.get("apps", [])
+        if self.app_controller is not None and hasattr(self.app_controller, "get_live_today_activity_apps"):
+            try:
+                live_apps = self.app_controller.get_live_today_activity_apps()
+                if live_apps:
+                    apps_list = live_apps
+            except Exception:
+                pass
         policy_version = 0
         weekly_schedule = None
         daily_quota_min: dict[str, int] = {"weekday": 0, "weekend": 0}
@@ -1881,7 +1889,7 @@ class IpcPipeServer:
                 "policy_version": policy_version,
                 "daily_quota_min": daily_quota_min,
                 "weekly_schedule": weekly_schedule,
-                "apps": summary.get("apps", []),
+                "apps": apps_list,
                 "domains": summary.get("domains", []),
             },
         )

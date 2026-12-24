@@ -846,6 +846,7 @@ async def events_batch(
                 ts=e.ts,
             )
         elif e.type == "blocked_app":
+            clean_app = _friendly_subject_app_name(e.subject)
             await push_parent_event(
                 event="blocked_app",
                 category="activity",
@@ -853,8 +854,8 @@ async def events_batch(
                 child_id=int(e.child_id),
                 device_id=e.device_id,
                 title="Đã chặn ứng dụng",
-                message=f"{dev_name}: đã chặn ứng dụng {e.subject}.",
-                data={"subject": e.subject, "device_name": dev_name},
+                message=f"{dev_name}: đã chặn ứng dụng {clean_app}.",
+                data={"subject": clean_app, "device_name": dev_name},
                 ts=e.ts,
             )
         elif e.type == "blocked_domain":
@@ -870,43 +871,134 @@ async def events_batch(
                 ts=e.ts,
             )
         elif e.type == "quota_warning":
+            q_title, q_msg = _format_friendly_device_event("quota_warning", dev_name, e.subject, e.duration_sec)
             await push_parent_event(
                 event="quota_warning",
                 category="activity",
                 parent_id=parent_id,
                 child_id=int(e.child_id),
                 device_id=e.device_id,
-                title="Cảnh báo sắp hết giờ",
-                message=f"{dev_name}: sắp hết hạn mức sử dụng ({e.subject}).",
-                data={"subject": e.subject, "duration_sec": e.duration_sec, "device_name": dev_name},
+                title=q_title,
+                message=q_msg,
+                data={"duration_sec": e.duration_sec, "device_name": dev_name},
                 ts=e.ts,
             )
         elif e.type == "locked":
+            l_title, l_msg = _format_friendly_device_event("locked", dev_name, e.subject, e.duration_sec)
             await push_parent_event(
                 event="locked",
                 category="activity",
                 parent_id=parent_id,
                 child_id=int(e.child_id),
                 device_id=e.device_id,
-                title="Thiết bị đã khóa",
-                message=f"{dev_name}: thiết bị đã chuyển sang trạng thái khóa ({e.subject}).",
-                data={"subject": e.subject, "device_name": dev_name},
+                title=l_title,
+                message=l_msg,
+                data={"device_name": dev_name},
                 ts=e.ts,
             )
         elif e.type == "override_granted":
+            u_title, u_msg = _format_friendly_device_event("unlocked", dev_name, e.subject, e.duration_sec)
             await push_parent_event(
                 event="unlocked",
                 category="activity",
                 parent_id=parent_id,
                 child_id=int(e.child_id),
                 device_id=e.device_id,
-                title="Thiết bị đã mở khóa",
-                message=f"{dev_name}: thiết bị đã được mở khóa ({e.subject}).",
-                data={"subject": e.subject, "device_name": dev_name},
+                title=u_title,
+                message=u_msg,
+                data={"device_name": dev_name},
                 ts=e.ts,
             )
+        elif e.type == "app_start":
+            clean_app = _friendly_subject_app_name(e.subject)
+            if clean_app and clean_app.lower() not in ("máy tính", "system", "unknown"):
+                c_row = None
+                with get_connection() as conn:
+                    c_row = conn.execute("SELECT name FROM children WHERE child_id = ?", (int(e.child_id),)).fetchone()
+                c_name = str(c_row["name"]).strip() if c_row and c_row["name"] else dev_name
+                await push_parent_event(
+                    event="app_launched",
+                    category="activity",
+                    parent_id=parent_id,
+                    child_id=int(e.child_id),
+                    device_id=e.device_id,
+                    title=f"{c_name} vừa mở {clean_app}",
+                    message=f"Trên thiết bị {dev_name}.",
+                    data={"app_name": clean_app, "child_name": c_name, "device_name": dev_name},
+                    ts=e.ts,
+                )
 
     return {"accepted": len(body.events), "duplicate": False}
+
+
+_FRIENDLY_LOCK_REASONS: dict[str, str] = {
+    "parent_command": "theo yêu cầu của phụ huynh",
+    "emergency": "theo yêu cầu của phụ huynh",
+    "quota_exceeded": "vì đã hết thời gian sử dụng hôm nay",
+    "outside_schedule": "vì đang ngoài khung giờ cho phép",
+    "schedule_restricted": "vì đang ngoài khung giờ cho phép",
+    "add_time": "sau khi được cộng thêm thời gian",
+    "pause_mode": "vì đang trong chế độ tạm nghỉ",
+    "fail_open": "do tạm nới hạn chế khi ngoại tuyến",
+    "policy_updated": "sau khi cập nhật quy tắc mới",
+    "new_day_reset": "khi bắt đầu ngày mới",
+    "lock_duration_expired": "khi hết thời gian khóa",
+    "condition_cleared": "khi điều kiện khóa đã kết thúc",
+}
+
+
+def _friendly_subject_app_name(raw_subject: str) -> str:
+    txt = str(raw_subject or "").strip()
+    if "|" in txt:
+        txt = txt.split("|", 1)[0].strip()
+    if txt.lower().endswith(".exe"):
+        txt = txt[:-4].strip()
+    return txt or "Ứng dụng"
+
+
+def _format_friendly_device_event(
+    event_kind: str,
+    dev_name: str,
+    subject: str,
+    duration_sec: int = 0,
+) -> tuple[str, str]:
+    """Chuyển sự kiện khóa/mở khóa/cảnh báo sang câu tiếng Việt tự nhiên, không lộ chuỗi kỹ thuật."""
+    raw = str(subject or "").strip()
+    reason_key = ""
+    rem_sec = 0.0
+    for part in raw.split("|"):
+        seg = part.strip()
+        if seg.startswith("reason="):
+            reason_key = seg.split("=", 1)[1].strip().lower()
+        elif seg.startswith("lock_remaining_sec="):
+            try:
+                rem_sec = max(0.0, float(seg.split("=", 1)[1].strip()))
+            except ValueError:
+                rem_sec = 0.0
+        elif seg.lower() in _FRIENDLY_LOCK_REASONS and not reason_key:
+            reason_key = seg.lower()
+
+    reason_phrase = _FRIENDLY_LOCK_REASONS.get(reason_key, "")
+    mins_val = int(round(rem_sec / 60.0)) if rem_sec >= 30.0 else (int(round(duration_sec / 60.0)) if duration_sec >= 60 else 0)
+    dur_phrase = f" trong {mins_val} phút" if mins_val > 0 else ""
+
+    if event_kind == "locked":
+        if reason_phrase:
+            return ("Thiết bị đã khóa", f"{dev_name} đã được khóa {reason_phrase}{dur_phrase}.")
+        return ("Thiết bị đã khóa", f"{dev_name} đã được khóa{dur_phrase}.")
+
+    if event_kind == "unlocked":
+        if reason_phrase:
+            return ("Thiết bị đã mở khóa", f"{dev_name} đã được mở khóa {reason_phrase}.")
+        return ("Thiết bị đã mở khóa", f"{dev_name} đã được mở khóa.")
+
+    if event_kind == "quota_warning":
+        rem_min = max(1, int(round(duration_sec / 60.0))) if duration_sec > 0 else 0
+        if rem_min > 0:
+            return ("Sắp hết giờ sử dụng", f"{dev_name} chỉ còn khoảng {rem_min} phút sử dụng hôm nay.")
+        return ("Sắp hết giờ sử dụng", f"{dev_name} sắp hết thời gian sử dụng hôm nay.")
+
+    return ("Cập nhật thiết bị", f"{dev_name} vừa có cập nhật mới.")
 
 
 _FRIENDLY_CMD_LABELS: dict[str, tuple[str, str, bool]] = {

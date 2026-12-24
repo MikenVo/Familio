@@ -1,7 +1,16 @@
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QMainWindow, QScrollArea, QStackedWidget, QWidget
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QMainWindow,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QWidget,
+)
 
 from .components.dashboard import Picture, label
 from .components.sidebar import Sidebar
@@ -17,10 +26,12 @@ from .pages.limits import BudgetPage, QuotaPage
 from .pages.notifications import NotificationsPage
 from .pages.settings import SettingsPage
 from .pages.week import WeekPage
+from .resources import apply_app_theme
+from .services.prefs import set_tray_theme
 
 
 class MainWindow(QMainWindow):
-    """Official Figma Child Dashboard — works seamlessly with LiveDashboardClient (IPC V2) or MockAgentClient (--demo)."""
+    """Responsive Child Dashboard — works seamlessly with LiveDashboardClient (IPC V2) or MockAgentClient (--demo)."""
 
     def __init__(self, data_or_client, now=datetime.now):
         super().__init__()
@@ -32,27 +43,31 @@ class MainWindow(QMainWindow):
             if self.client.parent() is None:
                 self.client.setParent(self)
         is_live = bool(getattr(self.client, "is_live", False))
-        self.setWindowTitle(
-            "Familio" if is_live else "Familio · Dữ liệu mô phỏng (không kết nối Agent)"
-        )
-        self.resize(960, 680)
-        # Keep the Figma canvas centered, with scrolling on smaller screens.
+        self.setWindowTitle("Familio" if is_live else "Familio · Demo")
+        self.setMinimumSize(880, 620)
+        self.resize(1040, 720)
+
         self.viewport = QScrollArea()
         self.viewport.setFrameShape(QFrame.NoFrame)
-        self.viewport.setAlignment(Qt.AlignCenter)
+        self.viewport.setWidgetResizable(True)
         self.viewport.viewport().setObjectName("dashboardBackground")
         self.setCentralWidget(self.viewport)
-        root = QWidget()
-        root.setObjectName("dashboard")
-        root.setFixedSize(960, 680)
-        self.viewport.setWidget(root)
-        layout = QHBoxLayout(root)
+
+        self.root = QWidget()
+        self.root.setObjectName("dashboard")
+        self.root.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.viewport.setWidget(self.root)
+
+        layout = QHBoxLayout(self.root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.sidebar = Sidebar(self.client)
         layout.addWidget(self.sidebar)
+
         self.stack = QStackedWidget()
-        layout.addWidget(self.stack)
+        self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout.addWidget(self.stack, 1)
+
         self.home = HomePage(self.client)
         self.alert = ChildAlert(self)
         self.tasks_dialog = RewardTasksDialog(self.client, self)
@@ -62,6 +77,10 @@ class MainWindow(QMainWindow):
         self.warning_popup = TimeWarning(self.client)
         self.warning_popup.request_extra.connect(self.alert.open_form)
         self.destroyed.connect(self.warning_popup.deleteLater)
+
+        self.settings_page = SettingsPage(self.client)
+        self.settings_page.theme_changed.connect(self.apply_theme)
+
         self.pages = {
             "home": self.home,
             "calendar": WeekPage(self.client),
@@ -70,7 +89,7 @@ class MainWindow(QMainWindow):
             "activity": ActivityPage(self.client),
             "bell": NotificationsPage(self.client),
             "history": HistoryPage(self.client),
-            "settings": SettingsPage(self.client),
+            "settings": self.settings_page,
         }
         for name, page in self.pages.items():
             self.stack.addWidget(page)
@@ -80,7 +99,8 @@ class MainWindow(QMainWindow):
         self.home.budget.setCursor(Qt.PointingHandCursor)
         self.home.budget.setToolTip("Xem hạn mức hằng ngày")
         self.home.budget.pressed.connect(lambda: self.navigate("quota"))
-        self.toast = label(root, "Em không có quyền chỉnh sửa", "toast", 398, 605, 388, 46, True)
+
+        self.toast = label(self.root, "Em không có quyền chỉnh sửa", "toast", 398, 605, 388, 46, True)
         Picture(self.toast, "lock_light", 18, 14, 18)
         self.toast.hide()
         self.toast_timer = QTimer(self)
@@ -95,6 +115,28 @@ class MainWindow(QMainWindow):
             self.client.eye_care_reminder.connect(self._on_eye_care_reminder)
         if hasattr(self.client, "eye_care_dismiss"):
             self.client.eye_care_dismiss.connect(self.eye_care_toast.dismiss)
+
+    def apply_theme(self, mode: str):
+        clean = set_tray_theme(mode)
+        apply_app_theme(clean)
+        self.alert.apply_theme(clean)
+        self.tasks_dialog.apply_theme(clean)
+        self.settings_page.apply_theme(clean)
+        for key in ("activity", "bell", "history"):
+            pg = self.pages.get(key)
+            if pg is not None and hasattr(pg, "apply_theme"):
+                pg.apply_theme(clean)
+        # Repaint custom-painted widgets
+        self.home.clock.update()
+        self.home.avatar.update()
+        self.pages["calendar"].grid.update()
+        self.pages["activity"].chart.update()
+
+    def _reposition_toast(self):
+        tw, th = 388, 46
+        x = max(232, (self.root.width() + 224 - tw) // 2)
+        y = max(20, self.root.height() - th - 24)
+        self.toast.setGeometry(x, y, tw, th)
 
     def _on_eye_care_reminder(self):
         cname = str(getattr(self.client, "child_name", "") or "")
@@ -124,28 +166,52 @@ class MainWindow(QMainWindow):
         self.sidebar.select(page)
         for bar in (self.viewport.horizontalScrollBar(), self.viewport.verticalScrollBar()):
             bar.setValue(0)
+        if hasattr(self.client, "refresh_realtime_now"):
+            self.client.refresh_realtime_now()
 
     def show_denied(self):
+        self._reposition_toast()
         self.toast.show()
         self.toast.raise_()
-        self.viewport.ensureWidgetVisible(self.toast, 0, 0)
         self.toast_timer.start(2500)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reposition_toast()
 
     def showEvent(self, event):
         if not self.client.timer.isActive():
             self.client.tick()
             self.client.timer.start()
+        if hasattr(self.client, "set_window_visible"):
+            self.client.set_window_visible(True)
         super().showEvent(event)
+
+    def hideEvent(self, event):
+        if hasattr(self.client, "set_window_visible"):
+            self.client.set_window_visible(False)
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.WindowStateChange and hasattr(self.client, "set_window_visible"):
+            minimized = bool(self.windowState() & Qt.WindowMinimized)
+            self.client.set_window_visible(not minimized and self.isVisible())
+        super().changeEvent(event)
 
     def closeEvent(self, event):
         self.toast_timer.stop()
         self.toast.hide()
         if self.tray and self.tray.isVisible():
+            if hasattr(self.client, "set_window_visible"):
+                self.client.set_window_visible(False)
             event.ignore()
             self.hide()
         else:
+            if hasattr(self.client, "set_window_visible"):
+                self.client.set_window_visible(False)
             self.client.timer.stop()
             self.warning_popup.close()
             self.alert.close()
+            self.tasks_dialog.close()
             self.eye_care_toast.close()
             super().closeEvent(event)

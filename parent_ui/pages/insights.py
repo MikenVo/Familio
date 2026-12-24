@@ -359,8 +359,23 @@ class Insights(QWidget):
             action(layout,"Demo · Tạo cảnh báo",simulate)
 
     def account(self, layout):
+        from parent_ui.resources import apply_theme, current_theme
+
         session = self.dash.session
         cid = self.family.child_id
+
+        # Giao diện Sáng / Tối
+        theme_panel = panel(layout, "Giao diện")
+        active_mode = current_theme()
+        theme_panel.addWidget(label("Chọn chế độ Sáng hoặc Tối dễ nhìn cho mắt.", "note"))
+        t_row = QHBoxLayout()
+        theme_panel.addLayout(t_row)
+        def _switch_theme(mode: str):
+            apply_theme(mode, persist=True)
+            self.render()
+        action(t_row, "☀ Sáng", lambda: _switch_theme("light"), "primary" if active_mode == "light" else "outline")
+        action(t_row, "🌙 Tối", lambda: _switch_theme("dark"), "primary" if active_mode == "dark" else "outline")
+
         if cid is not None:
             priv = panel(layout, "Quyền riêng tư dữ liệu")
             priv.addWidget(label("Lịch sử hoạt động tự động xóa sau 90 ngày. Bạn có thể xóa ngay lịch sử hoạt động của bé đang chọn.", "note"))

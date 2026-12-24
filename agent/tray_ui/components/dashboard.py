@@ -1,11 +1,11 @@
 import logging
 
 from PySide6.QtCore import QByteArray, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QApplication, QFrame, QGraphicsDropShadowEffect, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QGraphicsDropShadowEffect, QLabel, QSizePolicy, QWidget
 
-from ..resources import ASSETS
+from ..resources import ASSETS, is_dark_theme
 
 
 def load_fonts():
@@ -54,13 +54,20 @@ def label(parent, text, role, x, y, width, height, center=False):
 class Picture(QWidget):
     """Paint in logical coordinates. Qt applies the screen DPR exactly once."""
 
-    def __init__(self, parent, name, x, y, size, *, selected=False):
+    clicked = Signal()
+
+    def __init__(self, parent, name, x=0, y=0, size=24, *, selected=False):
         super().__init__(parent)
         self.setObjectName(name)
-        self.setGeometry(x, y, size, size)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        if x or y:
+            self.setGeometry(x, y, size, size)
+        else:
+            self.setFixedSize(size, size)
+        self._clickable = False
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.layers = []
         self.avatar = None
+        self.custom_avatar: QPixmap | None = None
         self.neutral = False
         if name == "avatar":
             self.avatar = QPixmap(str(ASSETS / "figma/avatar.png"))
@@ -89,30 +96,52 @@ class Picture(QWidget):
                 target.moveCenter(QRectF(self.rect()).center())
             self.layers.append((svg, target))
 
+    def set_clickable(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self._clickable = flag
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, not flag)
+        self.setCursor(Qt.PointingHandCursor if flag else Qt.ArrowCursor)
+        self.setToolTip("Bấm để đổi ảnh đại diện" if flag else "")
+
+    def set_custom_avatar(self, pixmap: QPixmap | None) -> None:
+        self.custom_avatar = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        self.update()
+
     def set_neutral(self, neutral: bool) -> None:
         flag = bool(neutral)
         if self.neutral != flag:
             self.neutral = flag
             self.update()
 
+    def mousePressEvent(self, event):
+        if self._clickable and event.button() == Qt.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             if self.avatar is not None:
+                dark = is_dark_theme()
                 if self.neutral:
-                    # Biểu tượng vòng tròn trung tính tối giản khi chưa ghép đôi
                     outer = QRectF(1, 1, self.width() - 2, self.height() - 2)
-                    painter.setPen(QPen(QColor("#CBD5E1"), 1.5))
-                    painter.setBrush(QColor("#F1F5F9"))
+                    painter.setPen(QPen(QColor("#475569" if dark else "#CBD5E1"), 1.5))
+                    painter.setBrush(QColor("#1E293B" if dark else "#F1F5F9"))
                     painter.drawEllipse(outer)
                     cx = self.width() / 2.0
                     painter.setPen(Qt.NoPen)
-                    painter.setBrush(QColor("#94A3B8"))
+                    painter.setBrush(QColor("#64748B" if dark else "#94A3B8"))
                     painter.drawEllipse(QRectF(cx - 6, self.height() * 0.25, 12, 12))
                     painter.drawRoundedRect(QRectF(cx - 10, self.height() * 0.58, 20, 10), 5, 5)
                 else:
+                    src_pix = self.custom_avatar if self.custom_avatar is not None else self.avatar
                     painter.setRenderHint(QPainter.SmoothPixmapTransform)
-                    painter.drawPixmap(self.rect(), self.avatar)
+                    clip = QPainterPath()
+                    clip.addEllipse(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1))
+                    painter.setClipPath(clip)
+                    painter.drawPixmap(self.rect(), src_pix)
             for svg, target in self.layers:
                 svg.render(painter, target)
 
@@ -125,17 +154,30 @@ class Card(QFrame):
             self.pressed.emit()
         super().mousePressEvent(event)
 
-    def __init__(self, title, width, height):
+    def __init__(self, title="", width=0, height=0, *, fixed=False):
         super().__init__()
         self.setObjectName("card")
-        self.setFixedSize(width, height)
+        if fixed and width > 0 and height > 0:
+            self.setFixedSize(width, height)
+        else:
+            if width > 0:
+                self.setMinimumWidth(min(width, 240))
+            if height > 0:
+                self.setMinimumHeight(min(height, 140))
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         shadow = QGraphicsDropShadowEffect(self)
         shadow.setOffset(0, 4)
         shadow.setBlurRadius(16)
         shadow.setColor(QColor(31, 41, 59, 10))
         self.setGraphicsEffect(shadow)
+        self.title_label = None
         if title:
-            label(self, title, "heading", 20 if width < 400 else 24, 18, width - 44, 24)
+            if fixed and width > 0:
+                self.title_label = label(self, title, "heading", 20 if width < 400 else 24, 18, max(120, width - 44), 24)
+            else:
+                self.title_label = QLabel(title, self)
+                self.title_label.setTextFormat(Qt.PlainText)
+                self.title_label.setObjectName("heading")
 
 
 class Countdown(QWidget):
@@ -168,12 +210,13 @@ class Countdown(QWidget):
         self.update()
 
     def paintEvent(self, event):
+        dark = is_dark_theme()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             rect = QRectF(5, 5, 138, 138)
-            painter.setPen(QPen(QColor("#E7EAFE"), 10))
-            painter.setBrush(QColor("#F8F9FF"))
+            painter.setPen(QPen(QColor("#334155" if dark else "#E7EAFE"), 10))
+            painter.setBrush(QColor("#0F172A" if dark else "#F8F9FF"))
             painter.drawEllipse(rect)
             if not self._is_unconfigured() and self.client.remaining and self.client.quota > 0:
-                painter.setPen(QPen(QColor("#6366F1"), 10, Qt.SolidLine, Qt.RoundCap))
+                painter.setPen(QPen(QColor("#818CF8" if dark else "#6366F1"), 10, Qt.SolidLine, Qt.RoundCap))
                 painter.drawArc(rect, 90 * 16, -round(5760 * self.client.remaining / self.client.quota))

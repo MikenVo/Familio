@@ -1,0 +1,102 @@
+QMainWindow, QDialog { background: #0f172a; }
+QLabel { color: #f1f5f9; }
+QLabel#brand { color: #818cf8; font-size: 26px; font-weight: 700; }
+QLabel#timer { color: #818cf8; font-size: 44px; font-weight: 700; }
+QLabel#section { font-weight: 700; color: #f1f5f9; }
+QLabel#status { color: #cbd5e1; padding-bottom: 8px; }
+QTabWidget::pane { background: #1e293b; border: 1px solid #334155; border-radius: 6px; }
+QTabBar::tab { background: #1e293b; color: #94a3b8; padding: 8px 14px; margin-right: 3px; }
+QTabBar::tab:selected { background: #6366f1; color: white; }
+QHeaderView::section { background: #1e293b; color: #cbd5e1; border: 0; padding: 6px; }
+QTableWidget { color: #f1f5f9; background: #1e293b; alternate-background-color: #0f172a; border: 1px solid #334155; gridline-color: #334155; }
+QPushButton { background: #1e293b; color: #f1f5f9; border: 1px solid #334155; border-radius: 6px; padding: 8px 13px; }
+QPushButton#primary { background: #6366f1; color: white; border-color: #6366f1; }
+QPushButton:hover { border-color: #818cf8; }
+QPushButton#primary:hover { background: #4f46e5; }
+QPushButton:focus, QLineEdit:focus, QSpinBox:focus { border: 2px solid #818cf8; }
+QPushButton:disabled, QPushButton#primary:disabled { color: #64748b; background: #1e293b; border: 1px solid #334155; }
+
+/* Child Dashboard — Dark Theme */
+#dashboardBackground, #dashboard { background: #0f172a; }
+#dashboard QWidget, QMenu#dashboardMenu {
+    font-family: "Be Vietnam Pro", "Segoe UI", Arial;
+    font-size: 12px;
+    color: #94a3b8;
+}
+#dashboard #sidebar { background: #111827; border-right: 1px solid #1e293b; }
+#dashboard #card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; }
+#dashboard #logo { font-size: 21px; font-weight: 700; color: #f8fafc; }
+#dashboard #welcome { font-size: 23px; font-weight: 700; color: #f8fafc; }
+#dashboard #subtitle { color: #94a3b8; }
+#dashboard #caption { color: #64748b; font-size: 10px; font-weight: 600; }
+#dashboard #footnote { color: #64748b; font-size: 10px; }
+#dashboard #nav {
+    text-align: left; padding: 0 0 0 46px; font-weight: 500;
+    background: transparent; color: #cbd5e1; border: none; border-radius: 10px;
+}
+#dashboard #nav:enabled:unchecked:hover, #dashboard #subNav:hover { background: #1e293b; }
+#dashboard #nav:checked, #dashboard #nav[active="true"] {
+    padding-left: 42px; background: #312e81; color: #e0e7ff; font-weight: 600;
+}
+#dashboard #nav[active="false"] {
+    background: transparent; color: #cbd5e1; padding-left: 42px; font-weight: 500;
+}
+#dashboard #nav[active="false"]:hover { background: #1e293b; }
+#dashboard #subNav {
+    text-align: left; padding: 0 0 0 14px; font-weight: 500;
+    background: transparent; color: #cbd5e1; border: none; border-radius: 8px;
+}
+#dashboard #subNav:checked { background: #312e81; color: #e0e7ff; font-weight: 600; }
+#dashboard #heading { font-size: 14px; font-weight: 600; color: #f1f5f9; }
+#dashboard #detail { font-size: 11px; color: #94a3b8; }
+#dashboard #summary { font-size: 10px; color: #94a3b8; }
+#dashboard #unit { font-size: 11px; font-weight: 500; color: #cbd5e1; }
+#dashboard #today { font-size: 10px; font-weight: 600; color: #c7d2fe; background: #312e81; border-radius: 11px; }
+#dashboard #clock { font-size: 34px; font-weight: 700; color: #f8fafc; }
+#dashboard #request {
+    color: white; background: #6366f1; border-radius: 10px;
+    padding: 0 14px; border: none; font-size: 13px; font-weight: 600;
+}
+#dashboard #request:hover { background: #4f46e5; }
+#dashboard #total { font-size: 22px; font-weight: 700; color: #f8fafc; }
+#dashboard #used, #dashboard #left { font-size: 16px; font-weight: 600; color: #f1f5f9; }
+#dashboard #left { color: #818cf8; }
+#dashboard #divider { background: #334155; }
+#dashboard #line { background: #312e81; }
+#dashboard QProgressBar { border: none; border-radius: 4px; background: #334155; }
+#dashboard QProgressBar::chunk { background: #818cf8; border-radius: 4px; }
+#dashboard #connected {
+    background: #064e3b; color: #6ee7b7; border-radius: 10px;
+    font-size: 11px; font-weight: 600;
+}
+QMenu#dashboardMenu {
+    background: #1e293b; border: 1px solid #334155; border-radius: 12px;
+    padding: 8px; color: #f1f5f9; font-weight: 500;
+}
+QMenu#dashboardMenu::item { padding: 8px 16px 9px 12px; border-radius: 8px; }
+QMenu#dashboardMenu::item:selected { background: #312e81; color: #e0e7ff; }
+QMenu#dashboardMenu::separator { height: 1px; background: #334155; margin: 4px 8px; }
+
+#dashboard #readOnly, #dashboard #state {
+    background: #334155; color: #cbd5e1; font-size: 10px; font-weight: 600;
+    border: none; border-radius: 12px; padding: 0 10px;
+}
+#dashboard #smallBold { font-size: 10px; font-weight: 600; color: #94a3b8; }
+#dashboard #quotaLeft { font-size: 22px; font-weight: 700; color: #818cf8; }
+#dashboard #ratio { color: #818cf8; font-weight: 600; }
+#dashboard #rowTitle, #dashboard #budgetLeft { color: #f1f5f9; font-size: 13px; font-weight: 600; }
+#dashboard #allowed { background: #22c55e; border-radius: 3px; }
+#dashboard #restricted { background: #334155; border-radius: 3px; }
+#dashboard #tile { background: #312e81; border-radius: 12px; }
+#dashboard ReadOnlyPage #card QProgressBar::chunk { background: #818cf8; }
+#dashboard #card[status="warning"] #tile, #dashboard #card[status="warning"] #state {
+    background: #451a03; color: #fcd34d;
+}
+#dashboard #card[status="warning"] #budgetLeft { color: #fcd34d; }
+#dashboard #card[status="warning"] QProgressBar::chunk { background: #f59e0b; }
+#dashboard #card[status="empty"] #state { background: #450a0a; color: #fca5a5; }
+#dashboard #card[status="empty"] #budgetLeft { color: #fca5a5; }
+#dashboard #card[status="empty"] QProgressBar::chunk { background: #ef4444; }
+#dashboard #toast {
+    background: #334155; color: #f8fafc; font-size: 11px; font-weight: 500; border-radius: 12px;
+}

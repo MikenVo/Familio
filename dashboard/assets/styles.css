@@ -48,6 +48,66 @@
   --safe-right: env(safe-area-inset-right, 0px);
 }
 
+[data-theme="dark"] {
+  --primary: #818CF8;
+  --primary-dark: #6366F1;
+  --primary-soft: #1E1B4B;
+  --bg: #0F172A;
+  --surface: #1E293B;
+  --border: #334155;
+  --text: #F1F5F9;
+  --muted: #94A3B8;
+  --success: #2DD4BF;
+  --success-soft: #042F2E;
+  --danger: #F87171;
+  --danger-soft: #450A0A;
+  --warning: #FBBF24;
+  --warning-soft: #451A03;
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="dark"] .btn-outline,
+[data-theme="dark"] .icon-btn,
+[data-theme="dark"] .slot-btn,
+[data-theme="dark"] .day-tab,
+[data-theme="dark"] .help-btn {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+[data-theme="dark"] .list-item,
+[data-theme="dark"] .reason-box,
+[data-theme="dark"] .seg-control,
+[data-theme="dark"] .help-tip {
+  background: #0F172A;
+  border-color: var(--border);
+}
+
+[data-theme="dark"] .seg-btn.active {
+  background: var(--surface);
+  color: var(--primary);
+}
+
+[data-theme="dark"] .dropdown-menu {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+[data-theme="dark"] .dropdown-item {
+  color: var(--text);
+}
+
+[data-theme="dark"] .dropdown-item:hover {
+  background: var(--primary-soft);
+}
+
+[data-theme="dark"] .pill-muted {
+  background: #334155;
+  color: #CBD5E1;
+}
+
 *, *::before, *::after {
   box-sizing: border-box;
   -webkit-tap-highlight-color: transparent;

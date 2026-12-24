@@ -88,7 +88,11 @@ class AgentClient(QObject):
         frame_id = uuid4().hex
         transport.send(encode({"kind": "request", "id": frame_id, "action": action,
                                "timestamp": timestamp(), "payload": payload}))
-        timeout_sec = 15 if action in ("enroll", "verify_parent_password", "get_audit_logs") else 4
+        timeout_sec = (
+            15
+            if action in ("enroll", "verify_parent_password", "get_audit_logs", "get_reward_tasks", "mark_reward_task_done")
+            else 4
+        )
         pending[frame_id] = (action, monotonic() + timeout_sec)
 
     def _command(self, frame):

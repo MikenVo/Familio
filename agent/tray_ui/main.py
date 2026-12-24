@@ -13,7 +13,8 @@ from .dashboard_window import MainWindow as DashboardWindow
 from .ipc.client import AgentClient
 from .ipc_dashboard import LiveDashboardClient
 from .mock_dashboard import DashboardSample
-from .resources import ROOT, stylesheet
+from .resources import ROOT, apply_app_theme
+from .services.prefs import get_tray_theme
 from .tray_icon import DashboardTray
 
 
@@ -100,7 +101,7 @@ def main(argv=None):
     if icon.pixmap(32, 32).isNull():
         raise RuntimeError("Không thể nạp biểu tượng Familio")
     app.setWindowIcon(icon)
-    app.setStyleSheet(stylesheet("theme.qss"))
+    apply_app_theme(get_tray_theme(), app)
 
     if preview:
         window = DashboardWindow(DashboardSample())
@@ -126,7 +127,7 @@ def main(argv=None):
         return app.exec()
 
     # Live Agent mode — official Figma Child Dashboard wired to IPC V2
-    title = "Familio · Mock Agent (TCP)" if mode == "tcp" else "Familio · Agent Windows (Named Pipe)"
+    title = "Familio"
     live_client = LiveDashboardClient(ipc_client)
     if args.check_startup:
         window = DashboardWindow(live_client)

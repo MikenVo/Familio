@@ -68,6 +68,7 @@ const SECURITY_EVENT_TYPES = new Set([
 const state = {
   user: null,
   csrfToken: "",
+  theme: "light",
   children: [],
   selectedChildId: null,
   activeTab: "overview",
@@ -506,6 +507,35 @@ function scheduleWsReconnect() {
   }, delay);
 }
 
+function applyTheme(mode) {
+  const clean = mode === "dark" ? "dark" : "light";
+  state.theme = clean;
+  document.documentElement.setAttribute("data-theme", clean);
+  try {
+    window.localStorage.setItem("familio_theme", clean);
+  } catch {
+    // ignore storage quota/privacy restrictions
+  }
+}
+
+function loadSavedTheme() {
+  try {
+    const saved = window.localStorage.getItem("familio_theme");
+    return saved === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+
+function sanitizeUiText(raw) {
+  const txt = String(raw || "").trim();
+  if (!txt) return "";
+  if (txt.includes("workstation|") || txt.includes("lock_remaining_sec=") || txt.includes("reason=")) {
+    return txt.replace(/\s*\([^)]*(?:workstation\||reason=|lock_remaining_sec=)[^)]*\)/gi, "").trim();
+  }
+  return txt;
+}
+
 function handleRealtimeEvent(msg) {
   const eventType = String(msg.event || "activity");
   const data = msg.data && typeof msg.data === "object" ? msg.data : {};
@@ -524,8 +554,8 @@ function handleRealtimeEvent(msg) {
   }
 
   const category = String(msg.category || (SECURITY_EVENT_TYPES.has(eventType) ? "security" : "activity"));
-  const title = String(msg.title || "Cập nhật mới");
-  const message = String(msg.message || "");
+  const title = sanitizeUiText(msg.title || "Cập nhật mới");
+  const message = sanitizeUiText(msg.message || "");
   const ts = Number(msg.ts) || Math.floor(Date.now() / 1000);
 
   const item = {
@@ -550,6 +580,8 @@ function handleRealtimeEvent(msg) {
   let targetTab = "notifications";
   if (eventType === "unlock_request" || eventType === "reward_task_child_done") {
     targetTab = "requests";
+  } else if (eventType === "app_launched") {
+    targetTab = "reports";
   } else if (["device_enrolled", "device_updated", "child_created", "child_updated", "child_deleted"].includes(eventType)) {
     targetTab = "settings";
   } else if (["device_paused", "device_resumed", "locked", "unlocked", "reward_task_created", "reward_task_completed"].includes(eventType)) {
@@ -2687,6 +2719,36 @@ function renderSettings(container) {
   // 2. Thiết bị đã ghép đôi
   renderDevices(container);
 
+  // 2.5. Giao diện Sáng / Tối
+  container.appendChild(
+    el("section", { className: "card stack-sm" }, [
+      el("div", { className: "row-between" }, [
+        el("h3", { className: "card-title", style: { margin: "0" }, text: "Giao diện" }),
+        el("span", { className: "item-meta", text: state.theme === "dark" ? "Đang dùng chế độ Tối" : "Đang dùng chế độ Sáng" }),
+      ]),
+      el("div", { className: "seg-control" }, [
+        el("button", {
+          type: "button",
+          className: `seg-btn${state.theme === "light" ? " active" : ""}`,
+          text: "☀ Sáng",
+          onClick: () => {
+            applyTheme("light");
+            renderCurrentTab();
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: `seg-btn${state.theme === "dark" ? " active" : ""}`,
+          text: "🌙 Tối",
+          onClick: () => {
+            applyTheme("dark");
+            renderCurrentTab();
+          },
+        }),
+      ]),
+    ])
+  );
+
   // 3. Xóa lịch sử hoạt động (nếu có bé đang chọn)
   if (!ro && cid) {
     container.appendChild(
@@ -2888,6 +2950,7 @@ function startLoginCountdown(seconds) {
 }
 
 async function bootstrap() {
+  applyTheme(loadSavedTheme());
   document.getElementById("modal-close").addEventListener("click", closeModal);
   document.getElementById("modal-backdrop").addEventListener("click", (ev) => {
     if (ev.target.id === "modal-backdrop") closeModal();

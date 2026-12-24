@@ -1,6 +1,8 @@
-"""Compact 2-way Reward Tasks dialog for Child Tray UI."""
+"""Compact 2-way Reward Tasks dialog for Child Tray UI (Light & Dark theme safe)."""
 
 from __future__ import annotations
+
+import logging
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -14,6 +16,72 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..resources import current_theme
+
+LOG = logging.getLogger(__name__)
+
+_LIGHT_QSS = """
+QDialog { background-color: #F8FAFC; }
+QFrame#taskItem {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+}
+QLabel#dlgTitle { font-size: 16px; font-weight: 700; color: #0F172A; }
+QLabel#dlgSub { font-size: 12.5px; color: #64748B; }
+QLabel#taskTitle { font-size: 13.5px; font-weight: 600; color: #1E293B; }
+QLabel#taskMeta { font-size: 12px; color: #6366F1; font-weight: 600; }
+QLabel#badgeWaiting {
+    background-color: #FEF3C7; color: #B45309;
+    border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+}
+QLabel#badgeDone {
+    background-color: #DCFCE7; color: #15803D;
+    border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+}
+QPushButton#doneBtn {
+    background-color: #6366F1; color: #FFFFFF; border: none;
+    border-radius: 8px; padding: 6px 14px; font-size: 12.5px; font-weight: 600;
+}
+QPushButton#doneBtn:hover { background-color: #4F46E5; }
+QPushButton#ghostBtn {
+    background-color: #FFFFFF; color: #334155; border: 1px solid #CBD5E1;
+    border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600;
+}
+QScrollArea, QWidget#taskListHost { background: transparent; border: none; }
+"""
+
+_DARK_QSS = """
+QDialog { background-color: #0F172A; }
+QFrame#taskItem {
+    background-color: #1E293B;
+    border: 1px solid #334155;
+    border-radius: 12px;
+}
+QLabel#dlgTitle { font-size: 16px; font-weight: 700; color: #F8FAFC; }
+QLabel#dlgSub { font-size: 12.5px; color: #94A3B8; }
+QLabel#taskTitle { font-size: 13.5px; font-weight: 600; color: #F1F5F9; }
+QLabel#taskMeta { font-size: 12px; color: #818CF8; font-weight: 600; }
+QLabel#badgeWaiting {
+    background-color: #451A03; color: #FCD34D;
+    border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+}
+QLabel#badgeDone {
+    background-color: #064E3B; color: #6EE7B7;
+    border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+}
+QPushButton#doneBtn {
+    background-color: #6366F1; color: #FFFFFF; border: none;
+    border-radius: 8px; padding: 6px 14px; font-size: 12.5px; font-weight: 600;
+}
+QPushButton#doneBtn:hover { background-color: #4F46E5; }
+QPushButton#ghostBtn {
+    background-color: #1E293B; color: #E2E8F0; border: 1px solid #334155;
+    border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600;
+}
+QScrollArea, QWidget#taskListHost { background: transparent; border: none; }
+"""
+
 
 class RewardTasksDialog(QDialog):
     """Cửa sổ gọn để bé xem danh sách nhiệm vụ thưởng giờ và bấm 'Đã hoàn thành' báo về ba mẹ."""
@@ -22,39 +90,9 @@ class RewardTasksDialog(QDialog):
         super().__init__(parent)
         self.client = client
         self.setWindowTitle("Familio · Nhiệm vụ thưởng giờ")
-        self.setMinimumWidth(460)
-        self.setMaximumHeight(540)
-        self.setStyleSheet(
-            """
-            QDialog { background-color: #F8FAFC; }
-            QFrame#taskItem {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 12px;
-            }
-            QLabel#dlgTitle { font-size: 16px; font-weight: 700; color: #0F172A; }
-            QLabel#dlgSub { font-size: 12.5px; color: #64748B; }
-            QLabel#taskTitle { font-size: 13.5px; font-weight: 600; color: #1E293B; }
-            QLabel#taskMeta { font-size: 12px; color: #6366F1; font-weight: 600; }
-            QLabel#badgeWaiting {
-                background-color: #FEF3C7; color: #B45309;
-                border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600;
-            }
-            QLabel#badgeDone {
-                background-color: #DCFCE7; color: #15803D;
-                border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600;
-            }
-            QPushButton#doneBtn {
-                background-color: #6366F1; color: #FFFFFF; border: none;
-                border-radius: 8px; padding: 6px 14px; font-size: 12.5px; font-weight: 600;
-            }
-            QPushButton#doneBtn:hover { background-color: #4F46E5; }
-            QPushButton#ghostBtn {
-                background-color: #FFFFFF; color: #334155; border: 1px solid #CBD5E1;
-                border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600;
-            }
-            """
-        )
+        self.setMinimumSize(460, 320)
+        self.resize(500, 440)
+        self.apply_theme(current_theme())
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
@@ -82,6 +120,7 @@ class RewardTasksDialog(QDialog):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.list_host = QWidget()
+        self.list_host.setObjectName("taskListHost")
         self.list_layout = QVBoxLayout(self.list_host)
         self.list_layout.setContentsMargins(0, 0, 0, 0)
         self.list_layout.setSpacing(8)
@@ -101,14 +140,23 @@ class RewardTasksDialog(QDialog):
             self.client.tasks_changed.connect(self.render_tasks)
         self.render_tasks()
 
+    def apply_theme(self, mode: str) -> None:
+        self.setStyleSheet(_DARK_QSS if str(mode).strip().lower() == "dark" else _LIGHT_QSS)
+
     def _on_refresh(self) -> None:
-        if hasattr(self.client, "refresh_reward_tasks"):
-            self.client.refresh_reward_tasks()
+        try:
+            if hasattr(self.client, "refresh_reward_tasks"):
+                self.client.refresh_reward_tasks()
+        except Exception:
+            LOG.exception("Không thể làm mới danh sách nhiệm vụ thưởng giờ")
         self.render_tasks()
 
     def _mark_done(self, task_id: int) -> None:
-        if hasattr(self.client, "mark_task_done"):
-            self.client.mark_task_done(task_id)
+        try:
+            if hasattr(self.client, "mark_task_done"):
+                self.client.mark_task_done(task_id)
+        except Exception:
+            LOG.exception("Không thể gửi trạng thái hoàn thành nhiệm vụ #%s", task_id)
 
     def render_tasks(self) -> None:
         while self.list_layout.count():
@@ -120,7 +168,7 @@ class RewardTasksDialog(QDialog):
 
         tasks = list(getattr(self.client, "reward_tasks", []) or [])
         if not tasks:
-            empty = QLabel("Hiện chưa có nhiệm vụ thưởng giờ nào từ ba mẹ.")
+            empty = QLabel("Hiện chưa có nhiệm vụ nào")
             empty.setObjectName("dlgSub")
             empty.setAlignment(Qt.AlignCenter)
             empty.setContentsMargins(12, 32, 12, 32)
@@ -170,7 +218,9 @@ class RewardTasksDialog(QDialog):
         self.list_layout.addStretch()
 
     def open_and_refresh(self) -> None:
-        self._on_refresh()
+        self.apply_theme(current_theme())
+        self.render_tasks()
         self.show()
         self.raise_()
         self.activateWindow()
+        self._on_refresh()

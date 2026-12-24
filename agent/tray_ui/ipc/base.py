@@ -9,6 +9,8 @@ ACTIONS = frozenset({
     "get_status",
     "get_today_activity",
     "get_audit_logs",
+    "get_reward_tasks",
+    "mark_reward_task_done",
     "request_extra_time",
     "force_sync",
     "ping",

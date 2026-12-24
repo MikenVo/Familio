@@ -13,6 +13,8 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
+from agent.utils.os_info import detect_os_display_name
+
 from .mock_dashboard import Budget, DashboardSample
 from .mock_records import Application, Change, Notice
 from .pages.overview import GROUP_NAMES, LOCK_REASONS, allowed_time
@@ -301,7 +303,7 @@ class LiveDashboardClient(QObject):
         self.sample = DashboardSample(
             name="em",
             device=socket.gethostname() or "Máy tính của em",
-            system=f"{platform.system()} {platform.release()}".strip(),
+            system=detect_os_display_name(include_details=False),
             version="1.0.0",
             policy_version="—",
             quota=0,
@@ -365,6 +367,10 @@ class LiveDashboardClient(QObject):
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
+        self.realtime_timer = QTimer(self)
+        self.realtime_timer.setInterval(3000)
+        self.realtime_timer.timeout.connect(self.refresh_realtime_now)
+        self._window_visible = False
         self.parent_access = LiveParentAccess(self)
         self.timer.start(1000)
 
@@ -376,8 +382,26 @@ class LiveDashboardClient(QObject):
         self.ipc.start()
 
     def close(self):
+        self.realtime_timer.stop()
         self.timer.stop()
         self.ipc.close()
+
+    def set_window_visible(self, visible: bool) -> None:
+        flag = bool(visible)
+        self._window_visible = flag
+        if flag:
+            if not self.realtime_timer.isActive():
+                self.realtime_timer.start()
+            self.refresh_realtime_now()
+        else:
+            self.realtime_timer.stop()
+
+    def refresh_realtime_now(self) -> None:
+        """Làm mới ngay trạng thái thời gian, ngân sách và hoạt động trong ngày (mỗi 3 giây khi cửa sổ mở)."""
+        if not self._ipc_connected:
+            return
+        self.ipc.request("get_status", {})
+        self.ipc.request("get_today_activity", {})
 
     @property
     def connected(self) -> bool:

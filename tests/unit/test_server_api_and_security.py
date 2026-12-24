@@ -1041,3 +1041,33 @@ def test_22_command_ack_friendly_notifications_no_syn_ack_or_ip() -> None:
         assert forbidden not in f"{title} {msg}"
 
 
+def test_23_friendly_lock_unlock_and_app_launch_notifications() -> None:
+    """Lock/unlock/quota notifications use natural Vietnamese with ZERO workstation|, reason=, or lock_remaining_sec=."""
+    cases = [
+        ("locked", "Lap của Mây", "workstation|reason=parent_command|lock_remaining_sec=0.0", 0),
+        ("locked", "Lap của Mây", "workstation|reason=quota_exceeded|lock_remaining_sec=900.0", 0),
+        ("locked", "Lap của Mây", "workstation|reason=outside_schedule|lock_remaining_sec=0.0", 0),
+        ("unlocked", "Lap của Mây", "workstation|reason=add_time", 0),
+        ("unlocked", "Lap của Mây", "workstation|reason=pause_mode", 0),
+        ("quota_warning", "Lap của Mây", "quota_remaining|reason=warning", 600),
+    ]
+    for kind, dev, raw_subj, dur in cases:
+        title, msg = srv_main._format_friendly_device_event(kind, dev, raw_subj, dur)
+        combined = f"{title} {msg}"
+        assert dev in msg
+        for forbidden in ("|", "reason=", "lock_remaining_sec=", "workstation", "parent_command", "quota_exceeded"):
+            assert forbidden not in combined, f"Leaked {forbidden!r} in {combined!r}"
+
+    # Verify duration renders cleanly when lock_remaining_sec > 0
+    _, timed_msg = srv_main._format_friendly_device_event(
+        "locked", "Lap của Mây", "workstation|reason=parent_command|lock_remaining_sec=900.0", 0
+    )
+    assert "15 phút" in timed_msg
+    assert "phụ huynh" in timed_msg.lower()
+
+    # Friendly app subject strips .exe and pipe metadata
+    assert srv_main._friendly_subject_app_name("Roblox.exe") == "Roblox"
+    assert srv_main._friendly_subject_app_name("Notepad|extra=1") == "Notepad"
+
+
+

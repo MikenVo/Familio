@@ -1,16 +1,27 @@
-"""Read-only quota and category views for the child dashboard."""
+"""Read-only responsive quota and category views for the child dashboard."""
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QProgressBar, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
-from ..components.dashboard import Card, Picture, label
+from ..components.dashboard import Card, Picture
 from ..formatting import duration
 
 
-def progress(parent, y):
-    bar = QProgressBar(parent)
-    bar.setGeometry(24, y, 624, 8)
-    bar.setTextVisible(False)
-    return bar
+def _mk_lbl(text: str, role: str, *, center: bool = False) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setTextFormat(Qt.PlainText)
+    lbl.setObjectName(role)
+    if center:
+        lbl.setAlignment(Qt.AlignCenter)
+    return lbl
 
 
 class ReadOnlyPage(QWidget):
@@ -19,59 +30,119 @@ class ReadOnlyPage(QWidget):
     def __init__(self, client, title, subtitle, locked=True):
         super().__init__()
         self.client = client
-        self.setFixedSize(736, 680)
-        label(self, title, "welcome", 32, 27, 564, 34)
-        label(self, subtitle, "subtitle", 32, 61, 600, 22)
-        self.badge(self, 626 if locked else 636, 34, locked)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.body_layout = QVBoxLayout(self)
+        self.body_layout.setContentsMargins(32, 24, 32, 24)
+        self.body_layout.setSpacing(16)
 
-    def badge(self, parent, x, y, locked=True):
-        button = QPushButton("     Chỉ xem" if locked else "Chỉ xem", parent)
-        button.setObjectName("readOnly")
-        button.setGeometry(x, y, 78 if locked else 60, 25)
-        button.clicked.connect(self.denied.emit)
+        head = QHBoxLayout()
+        t_col = QVBoxLayout()
+        t_col.setSpacing(4)
+        t_col.addWidget(_mk_lbl(title, "welcome"))
+        sub_lbl = _mk_lbl(subtitle, "subtitle")
+        sub_lbl.setWordWrap(True)
+        t_col.addWidget(sub_lbl)
+        head.addLayout(t_col, 1)
+        head.addWidget(self.make_badge(locked), 0, Qt.AlignTop)
+        self.body_layout.addLayout(head)
+
+    def make_badge(self, locked=True) -> QPushButton:
+        btn = QPushButton("     Chỉ xem" if locked else "Chỉ xem")
+        btn.setObjectName("readOnly")
+        btn.setFixedSize(84 if locked else 66, 26)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.clicked.connect(self.denied.emit)
         if locked:
-            Picture(button, "lock", 10, 6, 12)
+            Picture(btn, "lock", 10, 7, 12)
+        return btn
 
-    def card(self, x, y, width, height, title=""):
-        card = Card(title, width, height)
-        card.setParent(self)
-        card.move(x, y)
-        card.pressed.connect(self.denied.emit)
-        return card
+    def make_card(self, min_h: int = 110) -> Card:
+        c = Card("", 180, min_h)
+        c.pressed.connect(self.denied.emit)
+        return c
 
 
 class QuotaPage(ReadOnlyPage):
     def __init__(self, client):
         super().__init__(client, "Hạn mức hằng ngày", "Theo dõi thời gian được dùng của em hôm nay.")
         self.values = []
+        top_row = QHBoxLayout()
+        top_row.setSpacing(16)
         for i, (name, hint) in enumerate((
             ("TỔNG HẠN MỨC", "Thời gian được dùng"),
-            ("ĐÃ SỬ DỤNG", ""), ("CÒN LẠI", "Hãy dùng thật cân bằng"),
+            ("ĐÃ SỬ DỤNG", ""),
+            ("CÒN LẠI", "Hãy dùng thật cân bằng"),
         )):
-            card = self.card(32 + i * 232, 112, 208, 122)
-            label(card, name, "smallBold", 20, 14, 175, 20)
-            self.values.append(label(card, "", "quotaLeft" if i == 2 else "total", 20, 40, 184, 34))
-            hint_label = label(card, hint, "summary", 20, 78, 180, 20)
+            c = self.make_card(116)
+            lay = QVBoxLayout(c)
+            lay.setContentsMargins(20, 14, 20, 14)
+            lay.setSpacing(6)
+            lay.addWidget(_mk_lbl(name, "smallBold"))
+            val = _mk_lbl("", "quotaLeft" if i == 2 else "total")
+            lay.addWidget(val)
+            self.values.append(val)
+            hint_lbl = _mk_lbl(hint, "summary")
+            lay.addWidget(hint_lbl)
             if i == 1:
-                self.percent = hint_label
-        today = self.card(32, 250, 672, 148, "Tiến độ hôm nay")
-        self.ratio = label(today, "", "ratio", 392, 18, 224, 22)
-        self.ratio.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.bar = progress(today, 62)
-        self.used = label(today, "", "detail", 24, 79, 276, 20)
-        self.left = label(today, "", "detail", 496, 79, 170, 20)
-        label(today, "Hạn mức được phụ huynh thiết lập và chỉ có thể xem.", "detail", 24, 112, 620, 20)
-        self.week = self.card(32, 414, 672, 190, "Hạn mức trong tuần")
-        self.badge(self.week, 574, 16)
+                self.percent = hint_lbl
+            top_row.addWidget(c, 1)
+        self.body_layout.addLayout(top_row)
+
+        today_card = self.make_card(140)
+        td_lay = QVBoxLayout(today_card)
+        td_lay.setContentsMargins(24, 18, 24, 18)
+        td_lay.setSpacing(10)
+        td_head = QHBoxLayout()
+        td_head.addWidget(_mk_lbl("Tiến độ hôm nay", "heading"), 1)
+        self.ratio = _mk_lbl("", "ratio")
+        td_head.addWidget(self.ratio)
+        td_lay.addLayout(td_head)
+
+        self.bar = QProgressBar()
+        self.bar.setFixedHeight(8)
+        self.bar.setTextVisible(False)
+        td_lay.addWidget(self.bar)
+
+        td_row = QHBoxLayout()
+        self.used = _mk_lbl("", "detail")
+        self.left = _mk_lbl("", "detail")
+        td_row.addWidget(self.used, 1)
+        td_row.addWidget(self.left)
+        td_lay.addLayout(td_row)
+        td_lay.addWidget(_mk_lbl("Hạn mức được phụ huynh thiết lập và chỉ có thể xem.", "detail"))
+        self.body_layout.addWidget(today_card)
+
+        self.week = self.make_card(176)
+        wk_lay = QVBoxLayout(self.week)
+        wk_lay.setContentsMargins(24, 18, 24, 18)
+        wk_lay.setSpacing(12)
+        wk_head = QHBoxLayout()
+        wk_head.addWidget(_mk_lbl("Hạn mức trong tuần", "heading"), 1)
+        wk_head.addWidget(self.make_badge(True))
+        wk_lay.addLayout(wk_head)
+
         self.week_labels = []
-        for y, title, days, seconds in (
-            (55, "Ngày trong tuần", "Thứ Hai – Thứ Sáu", client.sample.quota),
-            (124, "Cuối tuần", "Thứ Bảy – Chủ Nhật", client.sample.weekend),
+        for title_txt, days_txt, seconds in (
+            ("Ngày trong tuần", "Thứ Hai – Thứ Sáu", client.sample.quota),
+            ("Cuối tuần", "Thứ Bảy – Chủ Nhật", client.sample.weekend),
         ):
-            label(self.week, "", "divider", 24, y, 624, 1)
-            label(self.week, title, "rowTitle", 24, y + 14, 270, 22)
-            label(self.week, days, "detail", 24, y + 37, 270, 20)
-            self.week_labels.append(label(self.week, duration(seconds) + " / ngày", "heading", 506, y + 24, 162, 22))
+            div = QFrame()
+            div.setObjectName("divider")
+            div.setFixedHeight(1)
+            wk_lay.addWidget(div)
+            r = QHBoxLayout()
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            col.addWidget(_mk_lbl(title_txt, "rowTitle"))
+            col.addWidget(_mk_lbl(days_txt, "detail"))
+            r.addLayout(col, 1)
+            val = _mk_lbl(duration(seconds) + " / ngày", "heading")
+            self.week_labels.append(val)
+            r.addWidget(val)
+            wk_lay.addLayout(r)
+        self.body_layout.addWidget(self.week)
+        self.body_layout.addStretch(1)
+
         client.changed.connect(self.refresh)
         client.state_changed.connect(self.refresh)
         self.refresh()
@@ -110,62 +181,89 @@ class QuotaPage(ReadOnlyPage):
 
 class BudgetPage(ReadOnlyPage):
     def __init__(self, client):
-        super().__init__(client, "Ngân sách thời gian",
-                         "Hạn mức riêng cho các ứng dụng và danh mục của em.", False)
+        super().__init__(
+            client,
+            "Ngân sách thời gian",
+            "Hạn mức riêng cho các ứng dụng và danh mục của em.",
+            False,
+        )
         self.rows = []
         self._row_keys = None
-        self.empty_hint = label(
-            self,
-            "Chưa có hạn mức danh mục nào được thiết lập.",
-            "subtitle",
-            32,
-            130,
-            672,
-            28,
-        )
+        self.cards_container = QVBoxLayout()
+        self.cards_container.setSpacing(14)
+        self.body_layout.addLayout(self.cards_container)
+
+        self.empty_hint = _mk_lbl("Chưa có hạn mức danh mục nào được thiết lập.", "subtitle")
         self.empty_hint.hide()
-        label(self, "Ngân sách danh mục không làm tăng hạn mức thiết bị hằng ngày.",
-              "summary", 32, 606, 660, 24)
+        self.body_layout.addWidget(self.empty_hint)
+        self.body_layout.addWidget(_mk_lbl("Ngân sách danh mục không làm tăng hạn mức thiết bị hằng ngày.", "summary"))
+        self.body_layout.addStretch(1)
+
         client.changed.connect(self.refresh)
         self.refresh()
 
     def _rebuild_rows(self, budgets):
-        for card, *_ in self.rows:
-            card.hide()
-            card.deleteLater()
+        for card_w, *_ in self.rows:
+            self.cards_container.removeWidget(card_w)
+            card_w.hide()
+            card_w.deleteLater()
         self.rows = []
         self._row_keys = tuple((b.name, b.asset, b.kind) for b in budgets)
         self.empty_hint.setVisible(not budgets)
-        for i, budget in enumerate(budgets[:3]):
-            card = self.card(32, 112 + i * 161, 672, 145)
-            tile = label(card, "", "tile", 20, 20, 40, 40)
+        for budget in budgets:
+            c = self.make_card(136)
+            lay = QVBoxLayout(c)
+            lay.setContentsMargins(20, 16, 20, 16)
+            lay.setSpacing(10)
+
+            top = QHBoxLayout()
+            tile = _mk_lbl("", "tile")
+            tile.setFixedSize(40, 40)
             Picture(tile, budget.asset, 10, 10, 20)
-            label(card, budget.name, "heading", 72, 17, 390, 23)
-            label(card, budget.kind, "summary", 72, 40, 390, 20)
-            badge = label(card, "", "state", 554, 21, 94, 25, True)
+            top.addWidget(tile)
+            txt = QVBoxLayout()
+            txt.setSpacing(2)
+            txt.addWidget(_mk_lbl(budget.name, "heading"))
+            txt.addWidget(_mk_lbl(budget.kind, "summary"))
+            top.addLayout(txt, 1)
+            badge = _mk_lbl("", "state", center=True)
+            badge.setFixedSize(102, 25)
+            top.addWidget(badge)
+            lay.addLayout(top)
+
+            stats = QHBoxLayout()
             fields = []
-            for j, title in enumerate(("Được cấp", "Đã dùng", "Còn lại")):
-                x = 24 + 168 * j
-                label(card, title, "summary", x, 69, 160, 20)
-                fields.append(label(card, "", "rowTitle", x, 88, 166, 22))
-            fields[2].setObjectName("budgetLeft")
-            bar = progress(card, 124)
-            card.show()
-            self.rows.append((card, badge, fields, bar))
+            for j, title_txt in enumerate(("Được cấp", "Đã dùng", "Còn lại")):
+                scol = QVBoxLayout()
+                scol.setSpacing(2)
+                scol.addWidget(_mk_lbl(title_txt, "summary"))
+                val = _mk_lbl("", "budgetLeft" if j == 2 else "rowTitle")
+                scol.addWidget(val)
+                fields.append(val)
+                stats.addLayout(scol, 1)
+            lay.addLayout(stats)
+
+            bar = QProgressBar()
+            bar.setFixedHeight(8)
+            bar.setTextVisible(False)
+            lay.addWidget(bar)
+
+            self.cards_container.addWidget(c)
+            self.rows.append((c, badge, fields, bar))
 
     def refresh(self):
         budgets = self.client.budgets
         keys = tuple((b.name, b.asset, b.kind) for b in budgets)
         if keys != self._row_keys:
             self._rebuild_rows(budgets)
-        for budget, (card, badge, fields, bar) in zip(budgets, self.rows):
+        for budget, (card_w, badge, fields, bar) in zip(budgets, self.rows):
             state = budget.state
             unlimited = budget.total is None
             badge_text = "Không giới hạn" if unlimited else {"normal": "Chỉ xem", "warning": "Sắp hết", "empty": "Đã hết"}[state]
-            if card.property("status") != state or badge.text() != badge_text:
-                card.setProperty("status", state)
+            if card_w.property("status") != state or badge.text() != badge_text:
+                card_w.setProperty("status", state)
                 badge.setText(badge_text)
-                for widget in card.findChildren(QWidget):
+                for widget in card_w.findChildren(QWidget):
                     widget.style().unpolish(widget)
                     widget.style().polish(widget)
             if unlimited:

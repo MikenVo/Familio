@@ -273,11 +273,10 @@ def get_device_fingerprint() -> str:
 
 
 def _default_os_version() -> str:
-    """Lấy chuỗi mô tả phiên bản hệ điều hành Windows hiện tại."""
-    rel = platform.release()
-    ver = platform.version()
-    arch = platform.machine() or "x64"
-    return f"Windows {rel} ({ver}) {arch}"
+    """Lấy chuỗi mô tả phiên bản hệ điều hành Windows hiện tại (phân biệt Windows 11 build >= 22000)."""
+    from agent.utils.os_info import detect_os_display_name
+
+    return detect_os_display_name(include_details=True)
 
 
 def _default_device_name() -> str:

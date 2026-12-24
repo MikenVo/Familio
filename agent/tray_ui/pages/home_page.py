@@ -1,87 +1,246 @@
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QGridLayout, QProgressBar, QPushButton, QWidget
+from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
-from ..mock_dashboard import DAYS
-from ..components.dashboard import Card, Countdown, Picture, icon, label
+from ..components.dashboard import Card, Countdown, Picture, icon
 from ..formatting import duration
+from ..mock_dashboard import DAYS
+from ..services.prefs import get_local_avatar_path, reset_local_avatar, save_local_avatar
+
+
+def _mk_label(text: str, role: str, *, center: bool = False) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setTextFormat(Qt.PlainText)
+    lbl.setObjectName(role)
+    if center:
+        lbl.setAlignment(Qt.AlignCenter)
+    return lbl
 
 
 class HomePage(QWidget):
     def __init__(self, client):
         super().__init__()
         self.client = client
-        self.setFixedSize(736, 680)
-        self.welcome = label(self, self._greeting_text(), "welcome", 32, 27, 440, 34)
-        self.subtitle = label(self, "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé.",
-                              "subtitle", 32, 61, 460, 22)
-        self.tasks_btn = QPushButton("★ Nhiệm vụ thưởng giờ", self)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(32, 24, 32, 28)
+        outer.setSpacing(20)
+
+        # Header row (responsive, zero overlap!)
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(4)
+        self.welcome = _mk_label(self._greeting_text(), "welcome")
+        self.subtitle = _mk_label("Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé.", "subtitle")
+        self.subtitle.setWordWrap(True)
+        title_col.addWidget(self.welcome)
+        title_col.addWidget(self.subtitle)
+        header.addLayout(title_col, 1)
+
+        self.tasks_btn = QPushButton("★ Nhiệm vụ")
         self.tasks_btn.setObjectName("request")
-        self.tasks_btn.setGeometry(480, 33, 168, 36)
+        self.tasks_btn.setMinimumHeight(36)
+        self.tasks_btn.setMinimumWidth(128)
         self.tasks_btn.setCursor(Qt.PointingHandCursor)
         self.tasks_btn.hide()
-        self.avatar = Picture(self, "avatar", 660, 30, 44)
+        header.addWidget(self.tasks_btn, 0, Qt.AlignVCenter)
 
-        grid = QGridLayout(self)
-        grid.setContentsMargins(32, 112, 32, 44)
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(22)
-        time = Card("Thời gian còn lại", 400, 312)
-        grid.addWidget(time, 0, 0)
-        label(time, "HÔM NAY", "today", 294, 20, 68, 23, True)
-        self.clock = Countdown(time, client)
-        self.clock.move(126, 64)
-        self.message = label(time, "", "unit", 12, 218, 376, 22, True)
-        extra = QPushButton(icon("plus"), "  Xin thêm 15 phút", time)
+        self.avatar = Picture(self, "avatar", 0, 0, 44)
+        self.avatar.clicked.connect(self._on_avatar_clicked)
+        self._load_saved_avatar()
+        header.addWidget(self.avatar, 0, Qt.AlignVCenter)
+        outer.addLayout(header)
+
+        # Responsive 2-row grid
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(18)
+        grid.setColumnStretch(0, 3)
+        grid.setColumnStretch(1, 2)
+        grid.setRowStretch(0, 3)
+        grid.setRowStretch(1, 2)
+        outer.addLayout(grid, 1)
+
+        # Card 1: Thời gian còn lại
+        time_card = Card("", 320, 290)
+        t_lay = QVBoxLayout(time_card)
+        t_lay.setContentsMargins(24, 18, 24, 20)
+        t_lay.setSpacing(10)
+        t_head = QHBoxLayout()
+        t_head.addWidget(_mk_label("Thời gian còn lại", "heading"), 1)
+        today_pill = _mk_label("HÔM NAY", "today", center=True)
+        today_pill.setFixedSize(68, 23)
+        t_head.addWidget(today_pill)
+        t_lay.addLayout(t_head)
+        t_lay.addStretch(1)
+
+        self.clock = Countdown(time_card, client)
+        t_lay.addWidget(self.clock, 0, Qt.AlignCenter)
+        self.message = _mk_label("", "unit", center=True)
+        self.message.setWordWrap(True)
+        t_lay.addWidget(self.message)
+        t_lay.addStretch(1)
+
+        extra = QPushButton(icon("plus"), "  Xin thêm 15 phút")
         extra.setIconSize(QSize(11, 11))
         extra.setObjectName("request")
-        extra.setGeometry(105, 252, 190, 40)
+        extra.setFixedHeight(40)
+        extra.setMinimumWidth(190)
         extra.setCursor(Qt.PointingHandCursor)
         self.extra = extra
+        t_lay.addWidget(extra, 0, Qt.AlignCenter)
+        grid.addWidget(time_card, 0, 0)
         client.request_changed.connect(self.refresh)
 
-        budget = Card("Ngân sách hôm nay", 256, 312)
+        # Card 2: Ngân sách hôm nay
+        budget = Card("", 240, 290)
         self.budget = budget
-        grid.addWidget(budget, 0, 1)
-        for y, title in ((54, "Tổng thời gian được dùng"), (134, "Đã sử dụng"), (194, "Còn lại")):
-            label(budget, title, "detail", 20, y, 216, 20)
-        self.total = label(budget, "", "total", 20, 74, 216, 32)
-        label(budget, "", "divider", 20, 119, 216, 1)
-        self.used = label(budget, "", "used", 20, 151, 216, 26)
-        self.left = label(budget, "", "left", 20, 211, 216, 26)
-        self.bar = QProgressBar(budget)
-        self.bar.setGeometry(20, 259, 216, 8)
+        b_lay = QVBoxLayout(budget)
+        b_lay.setContentsMargins(20, 18, 20, 20)
+        b_lay.setSpacing(6)
+        b_lay.addWidget(_mk_label("Ngân sách hôm nay", "heading"))
+        b_lay.addSpacing(8)
+        b_lay.addWidget(_mk_label("Tổng thời gian được dùng", "detail"))
+        self.total = _mk_label("", "total")
+        b_lay.addWidget(self.total)
+
+        div_b = QFrame()
+        div_b.setObjectName("divider")
+        div_b.setFixedHeight(1)
+        b_lay.addSpacing(6)
+        b_lay.addWidget(div_b)
+        b_lay.addSpacing(6)
+
+        b_lay.addWidget(_mk_label("Đã sử dụng", "detail"))
+        self.used = _mk_label("", "used")
+        b_lay.addWidget(self.used)
+        b_lay.addSpacing(4)
+        b_lay.addWidget(_mk_label("Còn lại", "detail"))
+        self.left = _mk_label("", "left")
+        b_lay.addWidget(self.left)
+        b_lay.addStretch(1)
+
+        self.bar = QProgressBar()
+        self.bar.setFixedHeight(8)
         self.bar.setTextVisible(False)
-        self.summary = label(budget, "", "summary", 20, 273, 222, 20)
+        b_lay.addWidget(self.bar)
+        self.summary = _mk_label("", "summary")
+        b_lay.addWidget(self.summary)
+        grid.addWidget(budget, 0, 1)
+
         client.changed.connect(self.refresh)
         client.state_changed.connect(self.refresh)
         if hasattr(client, "tasks_changed"):
             client.tasks_changed.connect(self._refresh_tasks_button)
         self.refresh()
 
-        schedule = Card("Lịch sử dụng hôm nay", 672, 190)
-        grid.addWidget(schedule, 1, 0, 1, 2)
-        self.date = label(schedule, "", "detail", 497, 19, 156, 22)
-        label(schedule, "", "divider", 24, 53, 624, 1)
-        label(schedule, "", "line", 32, 87, 2, 46)
+        # Card 3: Lịch sử dụng hôm nay (spans both columns)
+        schedule = Card("", 560, 180)
+        s_lay = QVBoxLayout(schedule)
+        s_lay.setContentsMargins(24, 18, 24, 20)
+        s_lay.setSpacing(12)
+        s_head = QHBoxLayout()
+        s_head.addWidget(_mk_label("Lịch sử dụng hôm nay", "heading"), 1)
+        self.date = _mk_label("", "detail")
+        s_head.addWidget(self.date)
+        s_lay.addLayout(s_head)
+
+        div_s = QFrame()
+        div_s.setObjectName("divider")
+        div_s.setFixedHeight(1)
+        s_lay.addWidget(div_s)
+
+        s_body = QHBoxLayout()
+        s_body.setSpacing(20)
+        slots_col = QVBoxLayout()
+        slots_col.setSpacing(12)
         self.slots = []
-        for y, asset in (
-            (78, "current"),
-            (134, "next"),
-        ):
-            Picture(schedule, asset, 28, y - 1, 10)
-            self.slots.append((label(schedule, "", "detail", 52, y - 11, 320, 20),
-                               label(schedule, "", "heading", 52, y + 7, 360, 22)))
+        for asset in ("current", "next"):
+            row_h = QHBoxLayout()
+            row_h.setSpacing(12)
+            row_h.addWidget(Picture(schedule, asset, 0, 0, 12), 0, Qt.AlignTop)
+            txt_col = QVBoxLayout()
+            txt_col.setSpacing(2)
+            lbl_cap = _mk_label("", "detail")
+            lbl_val = _mk_label("", "heading")
+            lbl_val.setWordWrap(True)
+            txt_col.addWidget(lbl_cap)
+            txt_col.addWidget(lbl_val)
+            row_h.addLayout(txt_col, 1)
+            slots_col.addLayout(row_h)
+            self.slots.append((lbl_cap, lbl_val))
+        s_body.addLayout(slots_col, 1)
+
+        status_col = QVBoxLayout()
+        status_col.setSpacing(6)
+        status_col.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
+        status_col.addWidget(_mk_label("Dịch vụ Familio", "summary"), 0, Qt.AlignRight)
+        self.badge = _mk_label("", "connected", center=True)
+        self.badge.setFixedSize(160, 32)
+        self.dot = Picture(self.badge, "dot", 45, 13, 6)
+        status_col.addWidget(self.badge, 0, Qt.AlignRight)
+        s_body.addLayout(status_col)
+        s_lay.addLayout(s_body, 1)
+        grid.addWidget(schedule, 1, 0, 1, 2)
+
         client.minute_changed.connect(self.refresh_schedule)
         client.changed.connect(self.refresh_schedule)
         client.restriction_changed.connect(self.refresh_schedule)
         client.state_changed.connect(self.refresh_schedule)
         self.refresh_schedule()
-        label(schedule, "Dịch vụ Familio", "summary", 487, 78, 170, 20)
-        self.badge = label(schedule, "", "connected", 475, 106, 160, 32, True)
-        self.dot = Picture(self.badge, "dot", 45, 13, 6)
         client.state_changed.connect(self.refresh_connection)
         self.refresh_connection()
+
+    def _load_saved_avatar(self) -> None:
+        saved = get_local_avatar_path()
+        if saved is not None:
+            pix = QPixmap(str(saved))
+            if not pix.isNull():
+                self.avatar.set_custom_avatar(pix)
+                return
+        self.avatar.set_custom_avatar(None)
+
+    def _on_avatar_clicked(self) -> None:
+        if self._is_unpaired():
+            return
+        menu = QMenu(self)
+        menu.setObjectName("dashboardMenu")
+        choose_act = menu.addAction("Chọn ảnh đại diện từ máy tính…")
+        has_custom = self.avatar.custom_avatar is not None
+        reset_act = menu.addAction("Khôi phục ảnh mặc định") if has_custom else None
+        chosen = menu.exec(self.avatar.mapToGlobal(self.avatar.rect().bottomLeft()))
+        if chosen is choose_act:
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Chọn ảnh đại diện",
+                "",
+                "Ảnh (*.png *.jpg *.jpeg *.webp)",
+            )
+            if not path:
+                return
+            try:
+                saved = save_local_avatar(path)
+                self.avatar.set_custom_avatar(QPixmap(str(saved)))
+            except ValueError as exc:
+                QMessageBox.warning(self, "Không thể đổi ảnh đại diện", str(exc))
+        elif reset_act is not None and chosen is reset_act:
+            reset_local_avatar()
+            self.avatar.set_custom_avatar(None)
 
     def refresh_connection(self):
         offline = self.client.state in ("offline", "error")
@@ -130,6 +289,7 @@ class HomePage(QWidget):
             else "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé."
         )
         self.avatar.set_neutral(unpaired)
+        self.avatar.set_clickable(not unpaired)
         self._refresh_tasks_button()
 
     def refresh(self):
@@ -148,7 +308,6 @@ class HomePage(QWidget):
             self.message.setText("Thiết bị chưa được ghép đôi")
             return
 
-        # Round the remaining budget up to keep both minute labels complementary.
         quota = self.client.quota
         used = self.client.used
         if quota <= 0 and not getattr(self.client, "has_policy", True):

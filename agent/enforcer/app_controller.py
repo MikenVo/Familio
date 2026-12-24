@@ -14,6 +14,7 @@ và bộ điều phối kết hợp EnforcerCoordinator (ScreenTimeEnforcer + Ap
 import argparse
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
+import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
@@ -818,6 +819,37 @@ def _default_wait_procs(
     return gone_list, alive_list
 
 
+AFK_COMPUTER_THRESHOLD_SEC: float = 60.0
+DEFAULT_COMPUTER_ACTIVITY_LABEL: str = "Máy tính"
+APP_LAUNCH_COOLDOWN_SEC: float = 5.0
+
+
+def _default_foreground_process_info() -> tuple[int | None, str, str | None] | None:
+    """Lấy (pid, exe_name, exe_path) của cửa sổ đang tiêu điểm trên Windows."""
+    if sys.platform != "win32":
+        return None
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid_c = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_c))
+        pid = int(pid_c.value)
+        if pid <= 0:
+            return None
+        proc = psutil.Process(pid)
+        name = proc.name()
+        try:
+            exe_path = proc.exe()
+        except Exception:
+            exe_path = None
+        if not name:
+            return None
+        return (pid, str(name), str(exe_path) if exe_path else None)
+    except Exception:
+        return None
+
+
 class AppController:
     """
     Bộ kiểm soát ứng dụng (Blacklist) và hạn mức thời gian theo nhóm (Group Budgets).
@@ -844,6 +876,9 @@ class AppController:
         on_app_start: Callable[[dict[str, Any]], None] | None = None,
         on_app_stop: Callable[[dict[str, Any]], None] | None = None,
         agent_pid: int | None = None,
+        foreground_proc_fn: Callable[[], tuple[int | None, str, str | None] | None] | None = None,
+        afk_threshold_sec: float = AFK_COMPUTER_THRESHOLD_SEC,
+        launch_cooldown_sec: float = APP_LAUNCH_COOLDOWN_SEC,
     ) -> None:
         self.storage: LocalStorage = storage
         self._fallback_policy: dict[str, Any] = (
@@ -942,6 +977,15 @@ class AppController:
         # Cache ứng dụng người dùng vừa chạy gần đây (exe_name -> {exe_name, display_name, is_running, last_seen_at})
         self._apps_lock = threading.Lock()
         self._recent_user_apps: dict[str, dict[str, Any]] = {}
+        self.foreground_proc_fn = (
+            foreground_proc_fn if foreground_proc_fn is not None else _default_foreground_process_info
+        )
+        self.afk_threshold_sec: float = max(1.0, float(afk_threshold_sec))
+        self.launch_cooldown_sec: float = max(0.0, float(launch_cooldown_sec))
+        self._foreground_usage_sec: dict[str, float] = {}
+        self._foreground_flushed_sec: dict[str, int] = {}
+        self._known_running_user_exes: set[str] | None = None
+        self._launch_cooldown_mono: dict[str, float] = {}
         self.scan_count: int = 0
 
         if saved_date != today_str and not clock_rolled_back:
@@ -1043,10 +1087,142 @@ class AppController:
             for k in list(self._recent_user_apps.keys()):
                 if not self._recent_user_apps[k]["is_running"] and int(self._recent_user_apps[k].get("last_seen_at") or 0) < cutoff:
                     self._recent_user_apps.pop(k, None)
-
             items = [dict(v) for v in self._recent_user_apps.values()]
         items.sort(key=lambda x: (not x["is_running"], -int(x["last_seen_at"]), x["display_name"].lower()))
         return items
+
+    def resolve_active_activity_subject(self, idle_sec: float = 0.0) -> str:
+        """
+        Xác định tên hoạt động đang tiêu điểm:
+        - Nếu thời gian rảnh (AFK) >= 60 giây -> trả về 'Máy tính'.
+        - Nếu cửa sổ tiêu điểm là ứng dụng người dùng hợp lệ -> trả về tên thân thiện (không .exe).
+        - Nếu không có ứng dụng người dùng nào đang tiêu điểm -> trả về 'Máy tính'.
+        """
+        if float(idle_sec or 0.0) >= self.afk_threshold_sec:
+            return DEFAULT_COMPUTER_ACTIVITY_LABEL
+        try:
+            fg = self.foreground_proc_fn()
+        except Exception:
+            fg = None
+        if not fg:
+            return DEFAULT_COMPUTER_ACTIVITY_LABEL
+        fg_pid, fg_name, fg_exe = fg
+        if not is_user_reportable_app(
+            pid=fg_pid, name=fg_name, exe_path=fg_exe, agent_pid=self.agent_pid
+        ):
+            return DEFAULT_COMPUTER_ACTIVITY_LABEL
+        friendly = resolve_friendly_app_name(fg_name, fg_exe)
+        return friendly or DEFAULT_COMPUTER_ACTIVITY_LABEL
+
+    def detect_new_user_app_launches(
+        self,
+        now_mono: float,
+        now_utc_ts: int,
+        scanned_procs: list[ProcessSnapshot] | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Phát hiện ứng dụng người dùng mới khởi chạy (lọc bỏ tiến trình hệ thống Windows/Familio),
+        áp dụng debounce/cooldown (mặc định 5 giây theo từng app) để tránh spam khi app mở nhiều tiến trình con.
+        """
+        current_user_apps: dict[str, str] = {}
+        if scanned_procs is not None:
+            for snap in scanned_procs:
+                if not is_user_reportable_app(
+                    pid=snap.pid, name=snap.name, exe_path=snap.exe_path, agent_pid=self.agent_pid
+                ):
+                    continue
+                exe_low = snap.name_lower
+                if exe_low not in current_user_apps:
+                    current_user_apps[exe_low] = resolve_friendly_app_name(snap.name, snap.exe_path)
+        else:
+            for item in self.collect_user_apps(now_ts=now_utc_ts):
+                if item.get("is_running"):
+                    current_user_apps[str(item["exe_name"]).lower()] = str(item["display_name"])
+
+        current_set = set(current_user_apps.keys())
+        if self._known_running_user_exes is None:
+            self._known_running_user_exes = current_set
+            return []
+
+        newly_opened = sorted(current_set - self._known_running_user_exes)
+        self._known_running_user_exes = current_set
+
+        launched: list[dict[str, Any]] = []
+        for exe_low in newly_opened:
+            last_m = self._launch_cooldown_mono.get(exe_low)
+            if last_m is not None and (now_mono - last_m) < self.launch_cooldown_sec:
+                continue
+            self._launch_cooldown_mono[exe_low] = now_mono
+            friendly = current_user_apps[exe_low]
+            self._enqueue_db_event(
+                now_utc_ts=now_utc_ts,
+                event_type="app_start",
+                subject=friendly,
+                duration_sec=0,
+            )
+            ev = {
+                "type": "app_start",
+                "subject": friendly,
+                "exe_name": exe_low,
+                "ts": now_utc_ts,
+            }
+            launched.append(ev)
+            if self.on_app_start is not None:
+                try:
+                    self.on_app_start(ev)
+                except Exception:
+                    pass
+        return launched
+
+    def _record_foreground_activity(self, delta: float, idle_sec: float, now_utc_ts: int) -> str:
+        subject = self.resolve_active_activity_subject(idle_sec=idle_sec)
+        with self._apps_lock:
+            self._foreground_usage_sec[subject] = self._foreground_usage_sec.get(subject, 0.0) + max(0.0, float(delta))
+            total_int = int(self._foreground_usage_sec[subject])
+            flushed = self._foreground_flushed_sec.get(subject, 0)
+            unflushed = total_int - flushed
+            if unflushed >= 15:
+                self._foreground_flushed_sec[subject] = total_int
+                should_enqueue = unflushed
+            else:
+                should_enqueue = 0
+        if should_enqueue > 0:
+            self._enqueue_db_event(
+                now_utc_ts=now_utc_ts,
+                event_type="app_stop",
+                subject=subject,
+                duration_sec=should_enqueue,
+            )
+        return subject
+
+    def get_live_today_activity_apps(self) -> list[dict[str, Any]]:
+        """Trả về tổng thời gian sử dụng trực tiếp theo từng ứng dụng / 'Máy tính' (bao gồm phần chưa flush)."""
+        with self._apps_lock:
+            live_deltas = {
+                subj: max(0, int(round(val)) - self._foreground_flushed_sec.get(subj, 0))
+                for subj, val in self._foreground_usage_sec.items()
+            }
+        summary = self.storage.get_today_activity_summary(quota_date=self.quota_date)
+        merged: dict[str, dict[str, Any]] = {}
+        for row in summary.get("apps", []):
+            name = str(row.get("name") or "").strip()
+            if not name:
+                continue
+            merged[name] = {
+                "name": name,
+                "duration_sec": int(row.get("duration_sec") or 0),
+                "count": int(row.get("count") or 0),
+            }
+        for subj, extra_sec in live_deltas.items():
+            if extra_sec <= 0 and subj not in merged:
+                continue
+            if subj in merged:
+                merged[subj]["duration_sec"] += extra_sec
+            else:
+                merged[subj] = {"name": subj, "duration_sec": extra_sec, "count": 1}
+        out = list(merged.values())
+        out.sort(key=lambda r: (-int(r["duration_sec"]), r["name"].lower()))
+        return out[:20]
 
     def reload_policy(self, policy_dict: dict[str, Any] | None = None) -> None:
         """
@@ -1187,6 +1363,9 @@ class AppController:
         self._group_exhausted_today.clear()
         self._pending_counting_delta = 0.0
         self._blocked_spam_guard.clear()
+        with self._apps_lock:
+            self._foreground_usage_sec.clear()
+            self._foreground_flushed_sec.clear()
         return self.persist_state(clear_groups=True)
 
     def _inspect_process(self, raw_proc: Any) -> ProcessSnapshot | None:
@@ -1469,6 +1648,7 @@ class AppController:
         fail_open: bool,
         today_str: str,
         lock_active: bool = False,
+        idle_sec: float = 0.0,
     ) -> dict[str, Any]:
         """
         Thực hiện một nhịp kiểm soát ứng dụng và hạn mức nhóm, đồng bộ với ScreenTimeEnforcer:
@@ -2051,6 +2231,20 @@ class AppController:
             self._active_groups_last_scan = active_groups_now
             self._last_monitored_apps_summary = monitored_summary
 
+            # 6b. Phát hiện ứng dụng người dùng mới mở (debounce 5s, bỏ qua tiến trình hệ thống)
+            if not lock_active_b:
+                launched_evs = self.detect_new_user_app_launches(
+                    now_mono=now_mono_f,
+                    now_utc_ts=now_utc_ts,
+                    scanned_procs=inspected_procs,
+                )
+                if launched_evs:
+                    events_this_tick.extend(launched_evs)
+
+        # 6c. Theo dõi thời gian ứng dụng tiêu điểm & AFK >= 60s -> 'Máy tính'
+        if effective_tick_delta > 0.0:
+            self._record_foreground_activity(effective_tick_delta, idle_sec, now_utc_ts)
+
         # 7. Lưu định kỳ vào SQLite mỗi persist_interval_sec hoặc khi có sự kiện chặn/đổi trạng thái
         if state_changed_should_persist or (
             (now_mono_f - self._last_persist_mono) >= self.persist_interval_sec
@@ -2321,6 +2515,7 @@ class EnforcerCoordinator:
             fail_open=fail_open or pause_active,
             today_str=today_str,
             lock_active=lock_active,
+            idle_sec=float(screen_snap.get("idle_sec") or 0.0),
         )
 
         combined_events = list(screen_snap.get("events", [])) + list(

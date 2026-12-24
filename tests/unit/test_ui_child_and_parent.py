@@ -953,3 +953,118 @@ def test_15_parent_ui_unified_navigation_export_dropdown_and_no_ip_in_audit(qapp
     finally:
         dash.shutdown()
         dash.close()
+
+
+def test_16_child_tasks_button_ipc_actions_local_avatar_dark_mode_and_realtime(qapp, tmp_path: Path, monkeypatch) -> None:
+    """Verify real IPC ACTIONS allow reward tasks, ★ Nhiệm vụ opens dialog, local avatar validation, dark mode, & 3s timer."""
+    from PySide6.QtGui import QImage
+
+    from agent.tray_ui.dashboard_window import MainWindow
+    from agent.tray_ui.ipc.base import ACTIONS
+    from agent.tray_ui.ipc_dashboard import LiveDashboardClient
+    from agent.tray_ui.services.prefs import (
+        get_local_avatar_path,
+        get_tray_theme,
+        reset_local_avatar,
+        save_local_avatar,
+        set_tray_theme,
+    )
+
+    monkeypatch.setenv("FAMILIO_RUNTIME_DIR", str(tmp_path))
+
+    # 1. Real IPC contract ACTIONS MUST include reward task actions (regression for Bug 1.2)
+    assert "get_reward_tasks" in ACTIONS
+    assert "mark_reward_task_done" in ACTIONS
+
+    # 2. Local avatar validation: rejects non-image extension and oversized (> 5 MB) files
+    bad_ext = tmp_path / "avatar.exe"
+    bad_ext.write_bytes(b"not-an-image")
+    with pytest.raises(ValueError):
+        save_local_avatar(bad_ext)
+
+    huge_png = tmp_path / "huge.png"
+    huge_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * (5 * 1024 * 1024 + 64))
+    with pytest.raises(ValueError):
+        save_local_avatar(huge_png)
+
+    # Valid PNG -> square-cropped to 256x256 and saved under .runtime/tray/
+    good_png = tmp_path / "kid.png"
+    img = QImage(320, 200, QImage.Format.Format_RGBA8888)
+    img.fill(0xFF6366F1)
+    assert img.save(str(good_png), "PNG")
+    saved = save_local_avatar(good_png)
+    assert saved.is_file()
+    assert get_local_avatar_path() == saved.resolve()
+    out_img = QImage(str(saved))
+    assert out_img.width() == 256 and out_img.height() == 256
+    reset_local_avatar()
+    assert get_local_avatar_path() is None
+
+    # 3. Clicking ★ Nhiệm vụ opens RewardTasksDialog without error; Dark/Light Mode persists; 3s realtime timer pauses when hidden
+    ipc = _FakeIpcClient()
+    client = LiveDashboardClient(ipc)
+    ipc.connection_changed.emit(True)
+    win = MainWindow(client)
+    try:
+        assert win.windowTitle() == "Familio"
+        assert win.root.maximumWidth() > 10000  # NOT fixed-size locked on Maximize!
+
+        ipc.response.emit(
+            "get_status",
+            {
+                "ok": True,
+                "payload": {
+                    "paired": True,
+                    "has_policy": True,
+                    "child_name": "Bé Mây",
+                    "daily_quota_sec": 3600,
+                    "quota_used_sec": 120,
+                    "quota_remaining_sec": 3480,
+                    "is_counting": True,
+                },
+            },
+        )
+        assert win.home.tasks_btn.isHidden() is False
+        assert win.home.avatar._clickable is True
+        win.home.tasks_btn.click()
+        assert win.tasks_dialog.isVisible() is True
+        assert any(act == "get_reward_tasks" for act, _ in ipc.sent)
+        win.tasks_dialog.close()
+
+        # Dark / Light mode toggle & persistence in .runtime/tray/ui_prefs.json
+        win.apply_theme("dark")
+        assert get_tray_theme() == "dark"
+        win.apply_theme("light")
+        assert get_tray_theme() == "light"
+        assert set_tray_theme("dark") == "dark"
+        assert get_tray_theme() == "dark"
+        win.apply_theme("light")
+
+        # 3-second realtime refresh pauses when window hidden, resumes when visible
+        client.set_window_visible(True)
+        assert client.realtime_timer.isActive() is True
+        assert client.realtime_timer.interval() == 3000
+        client.set_window_visible(False)
+        assert client.realtime_timer.isActive() is False
+    finally:
+        win.close()
+        client.timer.stop()
+        client.realtime_timer.stop()
+
+
+def test_17_parent_ui_dark_light_mode_persistence(qapp, tmp_path: Path, monkeypatch) -> None:
+    """Parentio Dark/Light Mode switches cleanly and persists inside `.runtime/parent_ui/ui_prefs.json`."""
+    from parent_ui.resources import apply_theme, current_theme
+    from parent_ui.services.prefs import get_parent_theme
+
+    monkeypatch.setenv("FAMILIO_RUNTIME_DIR", str(tmp_path))
+    assert get_parent_theme() == "light"
+
+    apply_theme("dark", persist=True)
+    assert current_theme() == "dark"
+    assert get_parent_theme() == "dark"
+
+    apply_theme("light", persist=True)
+    assert current_theme() == "light"
+    assert get_parent_theme() == "light"
+

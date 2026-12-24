@@ -377,6 +377,10 @@ class Dashboard(QWidget):
         category = str(ev.get("category") or "activity")
         title = str(ev.get("title") or "Thông báo mới")
         message = str(ev.get("message") or "")
+        for raw_token in ("workstation|", "lock_remaining_sec=", "reason="):
+            if raw_token in message:
+                import re as _re
+                message = _re.sub(r"\s*\([^)]*(?:workstation\||reason=|lock_remaining_sec=)[^)]*\)", "", message, flags=_re.I).strip()
         ts = float(ev.get("ts") or 0) or __import__("time").time()
         device_id = ev.get("device_id")
 
@@ -386,7 +390,7 @@ class Dashboard(QWidget):
         if len(self.remote.notifications) > 200:
             del self.remote.notifications[200:]
 
-        target_index = 3 if ev_type in ("unlock_request", "reward_task_child_done") else 5
+        target_index = 3 if ev_type in ("unlock_request", "reward_task_child_done") else (4 if ev_type == "app_launched" else 5)
         self.toast.show_notification(title, message, category=note_cat, target_index=target_index)
         QApplication.beep()
         self.tray_notify.emit(title, message)

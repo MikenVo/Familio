@@ -704,3 +704,80 @@ def test_13_f2_collect_user_apps_filters_windows_core_and_resolves_friendly_name
     assert all(item["is_running"] is True for item in collected)
     storage.close()
 
+
+def test_14_os_detection_windows_11_vs_windows_10() -> None:
+    """detect_os_display_name returns 'Windows 11' for build >= 22000 and 'Windows 10' for build < 22000."""
+    from agent.utils.os_info import detect_os_display_name
+
+    assert detect_os_display_name(system_name="Windows", release="10", version="10.0.22631", build=22631) == "Windows 11"
+    assert detect_os_display_name(system_name="Windows", release="10", version="10.0.22000") == "Windows 11"
+    assert detect_os_display_name(system_name="Windows", release="10", version="10.0.19045", build=19045) == "Windows 10"
+    assert detect_os_display_name(system_name="Windows", release="10", version="10.0.19045") == "Windows 10"
+    detailed = detect_os_display_name(
+        include_details=True, system_name="Windows", release="10", version="10.0.26100", arch="AMD64"
+    )
+    assert detailed.startswith("Windows 11")
+    assert "26100" in detailed
+
+
+def test_15_afk_60s_computer_activity_and_app_launch_debounce(tmp_path: Path) -> None:
+    """AFK >= 60s records 'Máy tính'; new user app launches emit friendly app_start with 5s debounce and ignore system procs."""
+    storage = _make_storage(tmp_path)
+    procs: list[_FakeProcess] = [
+        _FakeProcess(4, "System", ""),
+        _FakeProcess(100, "explorer.exe", r"C:\Windows\explorer.exe"),
+        _FakeProcess(201, "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+    ]
+    fg_state = {"val": (201, "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe")}
+
+    controller = AppController(
+        storage=storage,
+        policy_dict=_base_policy(),
+        scan_interval_sec=0.0,
+        process_iter_fn=lambda: list(procs),
+        foreground_proc_fn=lambda: fg_state["val"],
+        afk_threshold_sec=60.0,
+        launch_cooldown_sec=5.0,
+    )
+
+    # 1. AFK < 60s with Chrome in foreground -> "Google Chrome"
+    assert controller.resolve_active_activity_subject(idle_sec=10.0) == "Google Chrome"
+    # AFK >= 60s -> "Máy tính"
+    assert controller.resolve_active_activity_subject(idle_sec=60.0) == "Máy tính"
+    assert controller.resolve_active_activity_subject(idle_sec=120.0) == "Máy tính"
+    # System process in foreground -> "Máy tính"
+    fg_state["val"] = (100, "explorer.exe", r"C:\Windows\explorer.exe")
+    assert controller.resolve_active_activity_subject(idle_sec=2.0) == "Máy tính"
+
+    # 2. First scan seeds already-running apps without spamming launches
+    launched_0 = controller.detect_new_user_app_launches(now_mono=100.0, now_utc_ts=1_700_000_000)
+    assert launched_0 == []
+
+    # 3. System process spawns + Roblox spawns -> ONLY Roblox fires app_start with friendly name
+    procs.append(_FakeProcess(102, "svchost.exe", r"C:\Windows\System32\svchost.exe"))
+    procs.append(_FakeProcess(202, "RobloxPlayerBeta.exe", r"C:\Users\Kid\AppData\Local\Roblox\RobloxPlayerBeta.exe"))
+    launched_1 = controller.detect_new_user_app_launches(now_mono=102.0, now_utc_ts=1_700_000_002)
+    assert len(launched_1) == 1
+    assert launched_1[0]["subject"] == "Roblox"
+
+    # 4. Close & reopen Roblox within 5s cooldown -> debounced (no duplicate popup)
+    procs.pop()
+    controller.detect_new_user_app_launches(now_mono=103.0, now_utc_ts=1_700_000_003)
+    procs.append(_FakeProcess(203, "RobloxPlayerBeta.exe", r"C:\Users\Kid\AppData\Local\Roblox\RobloxPlayerBeta.exe"))
+    launched_2 = controller.detect_new_user_app_launches(now_mono=104.0, now_utc_ts=1_700_000_004)
+    assert launched_2 == []
+
+    # 5. After 5s cooldown expires -> reopening fires again
+    procs.pop()
+    controller.detect_new_user_app_launches(now_mono=108.0, now_utc_ts=1_700_000_008)
+    procs.append(_FakeProcess(204, "RobloxPlayerBeta.exe", r"C:\Users\Kid\AppData\Local\Roblox\RobloxPlayerBeta.exe"))
+    launched_3 = controller.detect_new_user_app_launches(now_mono=109.0, now_utc_ts=1_700_000_009)
+    assert len(launched_3) == 1 and launched_3[0]["subject"] == "Roblox"
+
+    # 6. Live foreground activity records "Máy tính" when AFK >= 60s
+    controller._record_foreground_activity(delta=20.0, idle_sec=75.0, now_utc_ts=int(time.time()))
+    live_apps = controller.get_live_today_activity_apps()
+    assert any(a["name"] == "Máy tính" and a["duration_sec"] >= 20 for a in live_apps)
+    storage.close()
+
+
