@@ -61,6 +61,7 @@ class Picture(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.layers = []
         self.avatar = None
+        self.neutral = False
         if name == "avatar":
             self.avatar = QPixmap(str(ASSETS / "figma/avatar.png"))
             return
@@ -88,12 +89,30 @@ class Picture(QWidget):
                 target.moveCenter(QRectF(self.rect()).center())
             self.layers.append((svg, target))
 
+    def set_neutral(self, neutral: bool) -> None:
+        flag = bool(neutral)
+        if self.neutral != flag:
+            self.neutral = flag
+            self.update()
+
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             if self.avatar is not None:
-                painter.setRenderHint(QPainter.SmoothPixmapTransform)
-                painter.drawPixmap(self.rect(), self.avatar)
+                if self.neutral:
+                    # Biểu tượng vòng tròn trung tính tối giản khi chưa ghép đôi
+                    outer = QRectF(1, 1, self.width() - 2, self.height() - 2)
+                    painter.setPen(QPen(QColor("#CBD5E1"), 1.5))
+                    painter.setBrush(QColor("#F1F5F9"))
+                    painter.drawEllipse(outer)
+                    cx = self.width() / 2.0
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QColor("#94A3B8"))
+                    painter.drawEllipse(QRectF(cx - 6, self.height() * 0.25, 12, 12))
+                    painter.drawRoundedRect(QRectF(cx - 10, self.height() * 0.58, 20, 10), 5, 5)
+                else:
+                    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+                    painter.drawPixmap(self.rect(), self.avatar)
             for svg, target in self.layers:
                 svg.render(painter, target)
 
@@ -125,13 +144,27 @@ class Countdown(QWidget):
         self.client = client
         self.setFixedSize(148, 148)
         self.value = label(self, "", "clock", 0, 42, 148, 46, True)
-        label(self, "giờ : phút", "unit", 0, 88, 148, 21, True)
+        self.unit_label = label(self, "giờ : phút", "unit", 0, 88, 148, 21, True)
         client.changed.connect(self.refresh)
+        if hasattr(client, "state_changed"):
+            client.state_changed.connect(self.refresh)
         self.refresh()
 
+    def _is_unconfigured(self) -> bool:
+        if not getattr(self.client, "is_live", False):
+            return False
+        if not getattr(self.client, "paired", True):
+            return True
+        return self.client.quota <= 0 and not getattr(self.client, "has_policy", False)
+
     def refresh(self):
-        value = self.client.remaining_minutes
-        self.value.setText(f"{value // 60}:{value % 60:02d}")
+        if self._is_unconfigured():
+            self.value.setText("--:--")
+            self.unit_label.setText("chưa thiết lập")
+        else:
+            value = self.client.remaining_minutes
+            self.value.setText(f"{value // 60}:{value % 60:02d}")
+            self.unit_label.setText("giờ : phút")
         self.update()
 
     def paintEvent(self, event):
@@ -141,6 +174,6 @@ class Countdown(QWidget):
             painter.setPen(QPen(QColor("#E7EAFE"), 10))
             painter.setBrush(QColor("#F8F9FF"))
             painter.drawEllipse(rect)
-            if self.client.remaining:
+            if not self._is_unconfigured() and self.client.remaining and self.client.quota > 0:
                 painter.setPen(QPen(QColor("#6366F1"), 10, Qt.SolidLine, Qt.RoundCap))
                 painter.drawArc(rect, 90 * 16, -round(5760 * self.client.remaining / self.client.quota))

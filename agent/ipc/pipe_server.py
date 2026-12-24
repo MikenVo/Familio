@@ -1590,6 +1590,10 @@ class IpcPipeServer:
         sync_state: dict[str, Any] = (
             self.storage.get_sync_state() if self.storage is not None else {}
         )
+        dev_cfg: dict[str, Any] | None = (
+            self.storage.get_device_config() if self.storage is not None else None
+        )
+        paired: bool = bool(dev_cfg is not None and not dev_cfg.get("is_revoked"))
         cached_policy_rec: dict[str, Any] | None = (
             self.storage.get_policy() if self.storage is not None else None
         )
@@ -1598,6 +1602,34 @@ class IpcPipeServer:
             if cached_policy_rec and isinstance(cached_policy_rec.get("policy"), dict)
             else {}
         )
+        has_policy: bool = bool(paired and cached_policy)
+
+        # Khi chưa ghép đôi (không có device_config hoạt động): trả về trạng thái rỗng sạch
+        # để Child Tray UI không bao giờ hiện hạn mức mặc định 2:00 / 2 giờ.
+        if self.storage is not None and not paired:
+            return {
+                "paired": False,
+                "has_policy": False,
+                "quota_date": str(sync_state.get("quota_date") or wall_dt.strftime("%Y-%m-%d")),
+                "daily_quota_sec": 0,
+                "quota_used_sec": 0.0,
+                "quota_remaining_sec": 0.0,
+                "is_counting": False,
+                "is_idle": False,
+                "is_locked_screen": False,
+                "fail_open_active": False,
+                "pause_active": False,
+                "pause_until": 0,
+                "pause_remaining_sec": 0,
+                "child_name": "",
+                "device_display_name": "",
+                "lock_active": False,
+                "lock_remaining_sec": 0.0,
+                "lock_reason": "",
+                "next_allowed_time": None,
+                "group_usage": {},
+                "active_monitored_apps": [],
+            }
 
         # 1. Dữ liệu từ ScreenTimeEnforcer (hoặc fallback từ LocalStorage)
         if self.screentime is not None:
@@ -1652,12 +1684,12 @@ class IpcPipeServer:
             quota_date = str(
                 sync_state.get("quota_date") or wall_dt.strftime("%Y-%m-%d")
             )
-            raw_quota_min = cached_policy.get("daily_quota_min", 120)
+            raw_quota_min = cached_policy.get("daily_quota_min", 0)
             if isinstance(raw_quota_min, dict):
                 day_key = "weekend" if wall_dt.weekday() >= 5 else "weekday"
-                base_min = float(raw_quota_min.get(day_key, 120))
+                base_min = float(raw_quota_min.get(day_key, 0))
             else:
-                base_min = float(raw_quota_min)
+                base_min = float(raw_quota_min or 0)
             bonus_sec = max(0, int(sync_state.get("bonus_quota_sec") or 0))
             daily_quota_sec = max(0, int(round(base_min * 60.0))) + bonus_sec
             quota_used_sec = round(max(0.0, float(sync_state.get("quota_used_sec") or 0)), 2)
@@ -1773,6 +1805,8 @@ class IpcPipeServer:
             is_counting = False
 
         return {
+            "paired": paired,
+            "has_policy": has_policy,
             "quota_date": quota_date,
             "daily_quota_sec": daily_quota_sec,
             "quota_used_sec": quota_used_sec,

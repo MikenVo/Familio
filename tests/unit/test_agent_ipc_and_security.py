@@ -376,3 +376,33 @@ def test_07_local_storage_auto_creates_nested_parent_dirs_and_runtime_default(tm
     # Default DATA_DIR (when FAMILIO_DATA_DIR is not overridden) lives inside repo .runtime/agent
     expected_runtime_agent = (Path(__file__).resolve().parents[2] / ".runtime" / "agent").resolve()
     assert agent_config.DATA_DIR.resolve() == expected_runtime_agent
+
+
+def test_08_ipc_get_status_unpaired_returns_zero_quota(tmp_path: Path) -> None:
+    """Before enrollment (no device_config), IPC get_status returns paired=False and 0 quota (never default 7200s)."""
+    from agent.enforcer.screentime import ScreenTimeEnforcer
+
+    storage = LocalStorage(tmp_path / "unpaired_agent.db")
+    storage.init_db()
+    st = ScreenTimeEnforcer(storage=storage, dry_run=True)
+    ipc = IpcPipeServer(storage=storage, screentime=st, tcp_address=("127.0.0.1", 0))
+    ipc.start()
+    try:
+        port = ipc.tcp_bound_port
+        assert port is not None
+        resp = _send_tcp_ndjson(
+            port,
+            {"kind": "request", "id": "st-unpaired", "action": "get_status", "payload": {}},
+        )
+        assert resp["ok"] is True
+        p = resp["payload"]
+        assert p["paired"] is False
+        assert p["has_policy"] is False
+        assert p["daily_quota_sec"] == 0
+        assert p["quota_used_sec"] == 0
+        assert p["quota_remaining_sec"] == 0
+        assert p["child_name"] == ""
+        assert p["is_counting"] is False
+    finally:
+        ipc.stop()
+        storage.close()

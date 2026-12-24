@@ -78,6 +78,20 @@ class QuotaPage(ReadOnlyPage):
 
     def refresh(self):
         c = self.client
+        unpaired = bool(getattr(c, "is_live", False) and not getattr(c, "paired", True))
+        if unpaired or (getattr(c, "is_live", False) and c.quota <= 0 and not getattr(c, "has_policy", False)):
+            for field in self.values:
+                field.setText("--")
+            self.percent.setText("Chưa có hạn mức")
+            self.ratio.setText("-- / --")
+            self.bar.setRange(0, 1)
+            self.bar.setValue(0)
+            self.used.setText("Chưa có dữ liệu")
+            self.left.setText("Chưa thiết lập")
+            if len(self.week_labels) == 2:
+                self.week_labels[0].setText("Chưa thiết lập")
+                self.week_labels[1].setText("Chưa thiết lập")
+            return
         total, used, left = duration(c.quota), duration(c.used), duration(c.remaining_minutes * 60)
         for field, value in zip(self.values, (total, used, left)):
             field.setText(value)
@@ -90,8 +104,8 @@ class QuotaPage(ReadOnlyPage):
         wd_sec = getattr(c, "weekday_quota_sec", 0) or c.sample.quota
         we_sec = getattr(c, "weekend_quota_sec", 0) or c.sample.weekend
         if len(self.week_labels) == 2:
-            self.week_labels[0].setText(duration(wd_sec) + " / ngày")
-            self.week_labels[1].setText(duration(we_sec) + " / ngày")
+            self.week_labels[0].setText(duration(wd_sec) + " / ngày" if wd_sec else "Chưa thiết lập")
+            self.week_labels[1].setText(duration(we_sec) + " / ngày" if we_sec else "Chưa thiết lập")
 
 
 class BudgetPage(ReadOnlyPage):

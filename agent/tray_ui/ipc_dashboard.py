@@ -305,9 +305,12 @@ class LiveDashboardClient(QObject):
             quota=0,
             weekend=0,
             used=0,
+            week=((),) * 7,
             budgets=(),
             apps=(),
         )
+        self.paired: bool = False
+        self.has_policy: bool = False
         self.policy_version = "—"
         self.quota = 0
         self.weekday_quota_sec = 0
@@ -416,7 +419,7 @@ class LiveDashboardClient(QObject):
             self.eye_care_dismiss.emit()
         should_remind = self.eye_care.tick(
             dt,
-            is_active=bool(self._ipc_connected and self.state == "ready" and self.is_counting),
+            is_active=bool(self.paired and self._ipc_connected and self.state == "ready" and self.is_counting),
             is_locked=locked_now,
             is_idle=bool(self.is_idle),
             is_paused=paused_now,
@@ -566,6 +569,7 @@ class LiveDashboardClient(QObject):
             self._enroll_busy = False
             if ok:
                 self.revoked = False
+                self.paired = True
                 dev_id = str(body.get("device_id") or "—")
                 cname = str(body.get("child_name") or "").strip()
                 dname = str(body.get("display_name") or "").strip()
@@ -609,28 +613,54 @@ class LiveDashboardClient(QObject):
             if rem_raw is not None
             else max(0, quota_sec - used_sec)
         )
+        raw_cname_probe = str(data.get("child_name") or "").strip()
+        if "paired" in data:
+            new_paired = bool(data.get("paired"))
+        else:
+            # Tương thích ngược với payload rút gọn không chứa khóa "paired"
+            new_paired = bool(
+                quota_sec > 0
+                or used_sec > 0
+                or bool(raw_cname_probe)
+                or bool(data.get("lock_active"))
+                or bool(data.get("pause_active"))
+                or bool(data.get("has_policy"))
+            )
+        if "has_policy" in data:
+            new_has_policy = bool(data.get("has_policy"))
+        else:
+            new_has_policy = bool(new_paired and (quota_sec > 0 or self.weekly_schedule is not None))
+
+        identity_changed = (new_paired != self.paired) or (new_has_policy != self.has_policy)
+        self.paired = new_paired
+        self.has_policy = new_has_policy
+
+        if not self.paired:
+            quota_sec = 0
+            used_sec = 0
+            rem_sec = 0
+
         self.quota = quota_sec
         self.used = used_sec
         self.remaining = rem_sec
-        self.is_counting = bool(data.get("is_counting", False))
-        self.is_idle = bool(data.get("is_idle", False))
-        self.is_locked_screen = bool(data.get("is_locked_screen", False))
-        self.fail_open_active = bool(data.get("fail_open_active", False))
-        self.pause_active = bool(data.get("pause_active", False))
-        self.pause_until = max(0, int(data.get("pause_until") or 0))
-        self.pause_remaining_sec = max(0, int(data.get("pause_remaining_sec") or 0))
+        self.is_counting = bool(data.get("is_counting", False)) if self.paired else False
+        self.is_idle = bool(data.get("is_idle", False)) if self.paired else False
+        self.is_locked_screen = bool(data.get("is_locked_screen", False)) if self.paired else False
+        self.fail_open_active = bool(data.get("fail_open_active", False)) if self.paired else False
+        self.pause_active = bool(data.get("pause_active", False)) if self.paired else False
+        self.pause_until = max(0, int(data.get("pause_until") or 0)) if self.paired else 0
+        self.pause_remaining_sec = max(0, int(data.get("pause_remaining_sec") or 0)) if self.paired else 0
         if self.pause_active and self.pause_until > 0 and self.pause_remaining_sec <= 0:
             self.pause_remaining_sec = max(0, int(self.pause_until - wall_time()))
 
-        identity_changed = False
-        raw_cname = data.get("child_name")
+        raw_cname = data.get("child_name") if self.paired else ""
         if isinstance(raw_cname, str):
             clean_cname = raw_cname.strip()
             if clean_cname != self.child_name:
                 self.child_name = clean_cname
                 self.sample = replace(self.sample, name=clean_cname or "em")
                 identity_changed = True
-        raw_dname = data.get("device_display_name")
+        raw_dname = data.get("device_display_name") if self.paired else ""
         if isinstance(raw_dname, str) and raw_dname.strip():
             clean_dname = raw_dname.strip()
             if clean_dname != self.device_display_name:
@@ -885,6 +915,18 @@ class LiveDashboardClient(QObject):
 
         if kind == "device_revoked":
             self.revoked = True
+            self.paired = False
+            self.has_policy = False
+            self.quota = 0
+            self.used = 0
+            self.remaining = 0
+            self.child_name = ""
+            self.budgets = ()
+            self.weekly_schedule = None
+            self.weekday_quota_sec = 0
+            self.weekend_quota_sec = 0
+            self.policy_version = "—"
+            self.sample = replace(self.sample, name="em")
             msg = str(
                 data.get("message")
                 or "Thiết bị đã bị phụ huynh thu hồi khỏi tài khoản. Vui lòng ghép đôi lại bằng mã mới."
@@ -987,6 +1029,8 @@ class LiveDashboardClient(QObject):
     def slots(self):
         if not self._ipc_connected:
             return "Đang kết nối dịch vụ bảo vệ...", None, "Chưa có dữ liệu"
+        if not self.paired:
+            return "Chưa ghép đôi", None, "Chưa có lịch từ phụ huynh"
         if self.fail_open_active:
             return "Tạm nới hạn chế (ngoại tuyến > 4 ngày)", None, "Theo lịch phụ huynh"
         if self.lock_active:
@@ -1003,6 +1047,8 @@ class LiveDashboardClient(QObject):
         return "Đang tạm dừng tính giờ", None, "Theo lịch của phụ huynh"
 
     def next_text(self) -> str:
+        if not self.paired:
+            return "Chưa có lịch từ phụ huynh"
         if self.next_allowed_time:
             return allowed_time(self.next_allowed_time)
         return "Theo lịch của phụ huynh"

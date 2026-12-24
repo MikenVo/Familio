@@ -149,6 +149,9 @@ class ChildAlert(QDialog):
         self.present(kind)
 
     def open_form(self):
+        if getattr(self.client, "is_live", False) and not getattr(self.client, "paired", True):
+            self.dashboard.open_enrollment()
+            return
         self.present("pending" if self.client.request_state == "pending" else "form")
 
     def _tick_countdown(self):

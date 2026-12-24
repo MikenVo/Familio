@@ -22,6 +22,8 @@ class WeekGrid(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
 
     def _resolve_cells(self):
+        if getattr(self.client, "is_live", False) and not getattr(self.client, "paired", True):
+            return tuple(tuple(False for _ in range(48)) for _ in range(7))
         live_sched = getattr(self.client, "weekly_schedule", None)
         if (
             isinstance(live_sched, list)

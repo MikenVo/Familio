@@ -1,4 +1,5 @@
 from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QGridLayout, QProgressBar, QPushButton, QWidget
 
 from ..mock_dashboard import DAYS
@@ -12,9 +13,9 @@ class HomePage(QWidget):
         self.client = client
         self.setFixedSize(736, 680)
         self.welcome = label(self, self._greeting_text(), "welcome", 32, 27, 580, 34)
-        label(self, "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé.",
-              "subtitle", 32, 61, 600, 22)
-        Picture(self, "avatar", 660, 30, 44)
+        self.subtitle = label(self, "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé.",
+                              "subtitle", 32, 61, 600, 22)
+        self.avatar = Picture(self, "avatar", 660, 30, 44)
 
         grid = QGridLayout(self)
         grid.setContentsMargins(32, 112, 32, 44)
@@ -48,7 +49,7 @@ class HomePage(QWidget):
         self.bar.setTextVisible(False)
         self.summary = label(budget, "", "summary", 20, 273, 222, 20)
         client.changed.connect(self.refresh)
-        client.state_changed.connect(self._refresh_greeting)
+        client.state_changed.connect(self.refresh)
         self.refresh()
 
         schedule = Card("Lịch sử dụng hôm nay", 672, 190)
@@ -90,7 +91,12 @@ class HomePage(QWidget):
         self.slots[1][0].setText("Khung giờ tiếp theo")
         self.slots[1][1].setText(self.client.next_text() if offset else following)
 
+    def _is_unpaired(self) -> bool:
+        return bool(getattr(self.client, "is_live", False) and not getattr(self.client, "paired", True))
+
     def _greeting_text(self) -> str:
+        if self._is_unpaired():
+            return "Chào em! 👋"
         raw_name = str(getattr(self.client, "child_name", "") or "").strip()
         if not raw_name and not getattr(self.client, "is_live", False):
             raw_name = str(getattr(self.client.sample, "name", "") or "").strip()
@@ -99,21 +105,51 @@ class HomePage(QWidget):
         return "Chào em! 👋"
 
     def _refresh_greeting(self):
+        unpaired = self._is_unpaired()
         self.welcome.setText(self._greeting_text())
+        self.subtitle.setText(
+            "Hãy ghép đôi với phụ huynh để bắt đầu sử dụng."
+            if unpaired
+            else "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé."
+        )
+        self.avatar.set_neutral(unpaired)
 
     def refresh(self):
         self._refresh_greeting()
+        unpaired = self._is_unpaired()
+        if unpaired:
+            self.total.setText("--")
+            self.used.setText("--")
+            self.left.setText("--")
+            self.summary.setText("Chưa có hạn mức")
+            self.bar.setRange(0, 1)
+            self.bar.setValue(0)
+            self.extra.setEnabled(True)
+            self.extra.setIcon(QIcon())
+            self.extra.setText("Ghép đôi thiết bị")
+            self.message.setText("Thiết bị chưa được ghép đôi")
+            return
+
         # Round the remaining budget up to keep both minute labels complementary.
         quota = self.client.quota
         used = self.client.used
-        self.bar.setRange(0, max(1, quota))
-        self.total.setText(duration(quota))
-        self.used.setText(duration(used))
-        self.left.setText(duration(self.client.remaining_minutes * 60))
-        self.summary.setText(f"{duration(used)} đã dùng trong {duration(quota)}")
-        self.bar.setValue(used)
+        if quota <= 0 and not getattr(self.client, "has_policy", True):
+            self.total.setText("--")
+            self.used.setText("--")
+            self.left.setText("--")
+            self.summary.setText("Chưa có hạn mức")
+            self.bar.setRange(0, 1)
+            self.bar.setValue(0)
+        else:
+            self.bar.setRange(0, max(1, quota))
+            self.total.setText(duration(quota))
+            self.used.setText(duration(used))
+            self.left.setText(duration(self.client.remaining_minutes * 60))
+            self.summary.setText(f"{duration(used)} đã dùng trong {duration(quota)}")
+            self.bar.setValue(used)
         pending = self.client.request_state == "pending"
         self.extra.setEnabled(not pending)
+        self.extra.setIcon(icon("plus"))
         self.extra.setText("Yêu cầu đang chờ" if pending else "  Xin thêm 15 phút")
         pause_active = bool(getattr(self.client, "pause_active", False))
         pause_rem = int(getattr(self.client, "pause_remaining_sec", 0) or 0)

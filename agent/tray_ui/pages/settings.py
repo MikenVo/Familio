@@ -101,14 +101,17 @@ class SettingsPage(QWidget):
 
     def refresh(self):
         connected = self.client.connected
+        unpaired = bool(getattr(self.client, "is_live", False) and not getattr(self.client, "paired", True))
         self.device_field.setText(
             str(getattr(self.client, "device_display_name", "") or self.client.sample.device)
         )
         self.connection.setText("●  Đã kết nối" if connected else "●  Mất kết nối")
         self.connection.setStyleSheet("color: #15803d;" if connected else "color: #c2410c;")
-        self.last_sync.setText(self.client.last_sync.strftime("%d/%m/%Y · %H:%M:%S"))
-        self.policy_field.setText(getattr(self.client, "policy_version", self.client.sample.policy_version))
-        self.sync_button.setEnabled(connected)
+        self.last_sync.setText("Chưa ghép đôi" if unpaired else self.client.last_sync.strftime("%d/%m/%Y · %H:%M:%S"))
+        self.policy_field.setText(
+            "—" if unpaired else getattr(self.client, "policy_version", self.client.sample.policy_version)
+        )
+        self.sync_button.setEnabled(connected and not unpaired)
 
     def hideEvent(self, event):
         if self.dialog.isVisible():

@@ -675,3 +675,134 @@ def test_12_parent_ui_first_run_setup_flow(qapp) -> None:
         assert exc.value.code == "ALREADY_INITIALIZED"
     finally:
         win.close()
+
+
+def test_13_child_unpaired_empty_state_and_transition_to_paired(qapp) -> None:
+    """Unpaired Child Tray UI shows clean empty state (no 2:00 / 2 giờ / character avatar / Bé Minh) and updates when paired."""
+    from PySide6.QtWidgets import QLabel
+
+    from agent.tray_ui.dashboard_window import MainWindow
+    from agent.tray_ui.ipc_dashboard import LiveDashboardClient
+
+    ipc = _FakeIpcClient()
+    client = LiveDashboardClient(ipc)
+    ipc.connection_changed.emit(True)
+
+    win = MainWindow(client)
+    try:
+        # 1. Receive unpaired status from Agent IPC
+        ipc.response.emit(
+            "get_status",
+            {
+                "ok": True,
+                "payload": {
+                    "paired": False,
+                    "has_policy": False,
+                    "quota_date": "2026-12-24",
+                    "daily_quota_sec": 0,
+                    "quota_used_sec": 0,
+                    "quota_remaining_sec": 0,
+                    "is_counting": False,
+                    "is_idle": False,
+                    "is_locked_screen": False,
+                    "fail_open_active": False,
+                    "pause_active": False,
+                    "pause_until": 0,
+                    "pause_remaining_sec": 0,
+                    "child_name": "",
+                    "device_display_name": "",
+                    "lock_active": False,
+                    "lock_remaining_sec": 0,
+                    "lock_reason": "",
+                    "next_allowed_time": None,
+                    "group_usage": {},
+                    "active_monitored_apps": [],
+                },
+            },
+        )
+
+        # Header & neutral avatar (NOT illustrated character avatar)
+        assert win.home.welcome.text() == "Chào em! 👋"
+        assert "ghép đôi" in win.home.subtitle.text().lower()
+        assert win.home.avatar.neutral is True
+
+        # Countdown card: --:-- / chưa thiết lập / Thiết bị chưa được ghép đôi / Ghép đôi thiết bị
+        assert win.home.clock.value.text() == "--:--"
+        assert win.home.clock.unit_label.text() == "chưa thiết lập"
+        assert win.home.message.text() == "Thiết bị chưa được ghép đôi"
+        assert win.home.extra.text() == "Ghép đôi thiết bị"
+
+        # Budget card: -- / Chưa có hạn mức / 0%
+        assert win.home.total.text() == "--"
+        assert win.home.used.text() == "--"
+        assert win.home.left.text() == "--"
+        assert win.home.summary.text() == "Chưa có hạn mức"
+        assert win.home.bar.value() == 0
+
+        # Schedule card: Chưa ghép đôi / Chưa có lịch từ phụ huynh
+        assert win.home.slots[0][1].text() == "Chưa ghép đôi"
+        assert win.home.slots[1][1].text() == "Chưa có lịch từ phụ huynh"
+
+        # Other tabs: QuotaPage, WeekPage, SettingsPage
+        quota_page = win.pages["quota"]
+        assert all(v.text() == "--" for v in quota_page.values)
+        assert all(lbl.text() == "Chưa thiết lập" for lbl in quota_page.week_labels)
+        week_page = win.pages["calendar"]
+        assert week_page.following.text() == "Chưa có lịch từ phụ huynh"
+        assert not any(any(row) for row in week_page.grid._resolve_cells())
+        settings_page = win.pages["settings"]
+        assert settings_page.last_sync.text() == "Chưa ghép đôi"
+        assert settings_page.policy_field.text() == "—"
+
+        # Zero "Bé Minh", "2:00", or "2 giờ" across all labels in the entire window
+        all_texts = [lbl.text() for lbl in win.findChildren(QLabel)]
+        for forbidden in ("Bé Minh", "2:00", "2 giờ", "Em đang làm rất tốt"):
+            assert not any(forbidden in t for t in all_texts), f"Found forbidden text {forbidden!r} in unpaired UI"
+
+        # Clicking "Ghép đôi thiết bị" on HomePage navigates to Settings -> EnrollmentDialog
+        win.home.extra.click()
+        assert win.stack.currentWidget() is settings_page
+        assert settings_page.enroll_dialog.isVisible() is True
+        settings_page.enroll_dialog.reject()
+        win.navigate("home")
+
+        # 2. Transition to paired state with real child profile & policy
+        ipc.response.emit(
+            "get_status",
+            {
+                "ok": True,
+                "payload": {
+                    "paired": True,
+                    "has_policy": True,
+                    "quota_date": "2026-12-24",
+                    "daily_quota_sec": 5400,
+                    "quota_used_sec": 600,
+                    "quota_remaining_sec": 4800,
+                    "is_counting": True,
+                    "is_idle": False,
+                    "is_locked_screen": False,
+                    "fail_open_active": False,
+                    "pause_active": False,
+                    "pause_until": 0,
+                    "pause_remaining_sec": 0,
+                    "child_name": "Bé An",
+                    "device_display_name": "Laptop Học Tập",
+                    "lock_active": False,
+                    "lock_remaining_sec": 0,
+                    "lock_reason": "",
+                    "next_allowed_time": None,
+                    "group_usage": {},
+                    "active_monitored_apps": [],
+                },
+            },
+        )
+        assert win.home.welcome.text() == "Chào Bé An! 👋"
+        assert win.home.avatar.neutral is False
+        assert win.home.clock.value.text() == "1:20"
+        assert win.home.clock.unit_label.text() == "giờ : phút"
+        assert win.home.total.text() == "1 giờ 30 phút"
+        assert "Xin thêm 15 phút" in win.home.extra.text()
+        assert win.home.slots[0][1].text() == "Đang tính thời gian sử dụng"
+    finally:
+        win.close()
+        client.timer.stop()
