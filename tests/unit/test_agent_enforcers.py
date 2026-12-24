@@ -781,3 +781,93 @@ def test_15_afk_60s_computer_activity_and_app_launch_debounce(tmp_path: Path) ->
     storage.close()
 
 
+def test_16_lock_failure_returns_failed_and_parent_lock_overrides_pause(tmp_path: Path) -> None:
+    """Real-mode LOCK returns FAILED when LockWorkStation returns False; parent LOCK overrides active PAUSE."""
+    from agent.network.command_dispatcher import CommandDispatcher
+
+    storage = _make_storage(tmp_path)
+    wall_dt = datetime(2026, 3, 2, 14, 0, tzinfo=TZ_UTC7)
+    wall = lambda: wall_dt
+    mono = [100.0]
+
+    # 1. LockWorkStation returning False in real mode -> CommandDispatcher MUST report FAILED
+    st_fail = ScreenTimeEnforcer(
+        storage=storage,
+        policy_dict=_base_policy(),
+        dry_run=False,
+        wall_time_fn=wall,
+        monotonic_fn=lambda: mono[0],
+        idle_sec_fn=lambda: 0.0,
+        is_locked_fn=lambda: False,
+        lock_workstation_fn=lambda: False,
+    )
+    disp_fail = CommandDispatcher(storage=storage, screentime=st_fail, safe_mode=False)
+    res_fail = disp_fail.dispatch({"command_id": 501, "type": "LOCK", "payload": {"reason": "Test lock fail"}})
+    assert res_fail.status == "FAILED"
+    assert "LockWorkStation" in res_fail.detail
+
+    # 2. Parent LOCK during active PAUSE clears pause_until and stays locked across ticks
+    locks: list[str] = []
+    st_ok = ScreenTimeEnforcer(
+        storage=storage,
+        policy_dict=_base_policy(),
+        dry_run=False,
+        wall_time_fn=wall,
+        monotonic_fn=lambda: mono[0],
+        idle_sec_fn=lambda: 0.0,
+        is_locked_fn=lambda: False,
+        lock_workstation_fn=lambda: (locks.append("locked") or True),
+    )
+    disp_ok = CommandDispatcher(storage=storage, screentime=st_ok, safe_mode=False)
+    now_ts = int(wall().timestamp())
+    st_ok.set_pause_until(now_ts + 7200)
+    assert st_ok.is_paused(now_utc_ts=now_ts) is True
+
+    res_lock = disp_ok.dispatch({"command_id": 502, "type": "LOCK", "payload": {"reason": "Khóa khẩn cấp"}})
+    assert res_lock.status == "EXECUTED"
+    assert len(locks) == 1
+    assert st_ok.lock_active is True
+    assert st_ok.pause_until == 0
+
+    # Even if pause_until is set again while manual lock is active, tick() MUST NOT auto-unlock
+    st_ok.pause_until = now_ts + 3600
+    mono[0] += 1.0
+    snap = st_ok.tick()
+    assert snap["lock_active"] is True
+    assert snap["status"] == "LOCKED"
+
+    # UNLOCK records 'unlocked' event in LocalStorage event_queue
+    res_unlock = disp_ok.dispatch({"command_id": 503, "type": "UNLOCK", "payload": {"reason": "parent_unlock"}})
+    assert res_unlock.status == "EXECUTED"
+    batch = storage.get_unsynced_batch(limit=50)
+    assert batch is not None
+    assert any(ev["type"] == "unlocked" for ev in batch[1])
+    storage.close()
+
+
+def test_17_is_user_reportable_app_filters_noisy_helpers_and_keeps_roblox() -> None:
+    """is_user_reportable_app rejects noisy background helpers and still detects Roblox (Win32 & UWP / AccessDenied)."""
+    from agent.enforcer.app_controller import is_user_reportable_app, resolve_friendly_app_name
+
+    for noisy in (
+        "RobloxCrashHandler.exe",
+        "obs-ffmpeg-mux.exe",
+        "HPPrinterHealthMonitor.exe",
+        "Lenovo.Vantage.AddinHost.Amd64.exe",
+        "MoUsoCoreWorker.exe",
+        "GameBarFTServer.exe",
+        "GameBar.exe",
+        "AppUpdater.exe",
+        "Setup.exe",
+        "Installer.exe",
+    ):
+        assert is_user_reportable_app(pid=4000, name=noisy, exe_path=None) is False, f"Should filter {noisy}"
+
+    # Roblox Win32 (even with exe_path=None from AccessDenied) & Roblox Microsoft Store UWP
+    assert is_user_reportable_app(pid=4001, name="RobloxPlayerBeta.exe", exe_path=None) is True
+    assert resolve_friendly_app_name("RobloxPlayerBeta.exe", None) == "Roblox"
+    assert is_user_reportable_app(pid=4002, name="Windows10Universal.exe", exe_path=None) is True
+    assert resolve_friendly_app_name("Windows10Universal.exe", None) == "Roblox"
+
+
+

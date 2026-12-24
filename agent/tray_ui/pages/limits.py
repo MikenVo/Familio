@@ -275,6 +275,11 @@ class BudgetPage(ReadOnlyPage):
             else:
                 fields[0].setText(duration(budget.total))
                 fields[1].setText(duration(budget.used))
-                fields[2].setText(duration(budget.remaining + 59))
+                rem_text = (
+                    "0 phút"
+                    if budget.remaining <= 0
+                    else (duration(budget.remaining) if budget.remaining < 60 else duration(budget.remaining + 59))
+                )
+                fields[2].setText(rem_text)
                 bar.setRange(0, max(1, budget.total))
                 bar.setValue(min(budget.used, budget.total))

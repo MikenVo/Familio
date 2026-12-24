@@ -37,10 +37,12 @@ class ParentToast(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setFixedWidth(368)
         self._target_index = 11
+        self._queue: list[tuple[str, str, str, int, int]] = []
+        self._current_key: tuple[str, str] | None = None
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.hide)
+        self._timer.timeout.connect(self._advance_or_hide)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
@@ -66,7 +68,7 @@ class ParentToast(QWidget):
             "QPushButton { border: none; color: #64748B; font-size: 16px; font-weight: 700; padding: 0; }"
             "QPushButton:hover { color: #0F172A; background: #F1F5F9; border-radius: 6px; }"
         )
-        close_btn.clicked.connect(self.hide)
+        close_btn.clicked.connect(self._advance_or_hide)
         header.addWidget(close_btn)
         body.addLayout(header)
 
@@ -96,8 +98,24 @@ class ParentToast(QWidget):
         body.addLayout(footer)
 
     def _open_target(self):
+        self._queue.clear()
+        self._current_key = None
         self.hide()
         self.activated.emit(self._target_index)
+
+    def _advance_or_hide(self):
+        if self._queue:
+            title, message, category, target_index, duration_ms = self._queue.pop(0)
+            self._present(
+                title,
+                message,
+                category=category,
+                target_index=target_index,
+                duration_ms=duration_ms,
+            )
+            return
+        self._current_key = None
+        self.hide()
 
     def _anchor(self):
         screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
@@ -110,7 +128,7 @@ class ParentToast(QWidget):
         y = max(area.top(), area.bottom() + 1 - self.height() - 18)
         self.move(x, y)
 
-    def show_notification(
+    def _present(
         self,
         title: str,
         message: str,
@@ -121,6 +139,7 @@ class ParentToast(QWidget):
     ) -> None:
         accent, bg, tag = _ACCENT_BY_CATEGORY.get(category, _ACCENT_BY_CATEGORY["activity"])
         self._target_index = target_index
+        self._current_key = (title, message)
         self.card.setStyleSheet(
             f"QFrame#parentToastCard {{ background: white; border: 1px solid #CBD5E1; "
             f"border-left: 5px solid {accent}; border-radius: 12px; }}"
@@ -137,6 +156,34 @@ class ParentToast(QWidget):
         self.raise_()
         self._timer.start(max(2000, int(duration_ms)))
 
+    def show_notification(
+        self,
+        title: str,
+        message: str,
+        *,
+        category: str = "activity",
+        target_index: int = 11,
+        duration_ms: int = 6500,
+    ) -> None:
+        key = (title, message)
+        if self.isVisible():
+            if self._current_key == key:
+                return
+            if self._queue and (self._queue[-1][0], self._queue[-1][1]) == key:
+                return
+            if len(self._queue) >= 10:
+                self._queue.pop(0)
+            self._queue.append((title, message, category, target_index, duration_ms))
+            return
+        self._present(
+            title,
+            message,
+            category=category,
+            target_index=target_index,
+            duration_ms=duration_ms,
+        )
+
     def hideEvent(self, event):
         self._timer.stop()
+        self._current_key = None
         super().hideEvent(event)

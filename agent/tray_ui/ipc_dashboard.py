@@ -843,6 +843,8 @@ class LiveDashboardClient(QObject):
             self.add_notice(Notice("Thiết bị đã được mở khóa", msg, when, "check"))
             self.alert_event.emit("device_unlocked", dict(data))
             self.notify_tray.emit("Thiết bị đã được mở khóa", msg)
+            if self._ipc_connected:
+                self.ipc.request("get_status", {})
             self.refresh_records()
             return
 

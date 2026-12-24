@@ -18,6 +18,52 @@ from .services.prefs import get_tray_theme
 from .tray_icon import DashboardTray
 
 
+def _is_pid_running_windows(pid: int) -> bool:
+    """Kiểm tra xem PID có đang tồn tại trên Windows không (không cần phụ thuộc psutil)."""
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) nghĩa là tiến trình vẫn đang chạy nhưng khác mức quyền
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return int(exit_code.value) == STILL_ACTIVE
+            return True
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return True
+
+
+def _cleanup_stale_tray_lock(lock_path: Path) -> None:
+    """Xóa tệp tray.lock cũ nếu PID ghi bên trong không còn chạy (ví dụ sau khi taskkill /F)."""
+    if not lock_path.exists():
+        return
+    try:
+        first_line = lock_path.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+        pid = int(first_line)
+    except Exception:
+        return
+    if not _is_pid_running_windows(pid):
+        try:
+            lock_path.unlink()
+            logging.getLogger(__name__).info(
+                "Đã tự động xóa tệp khóa cũ %s (PID %d không còn tồn tại).",
+                lock_path,
+                pid,
+            )
+        except OSError:
+            pass
+
+
 def _acquire_windows_lock(background: bool):
     """Ensure a single Tray UI instance per Windows user session (lock stored in .runtime/tray)."""
     if sys.platform != "win32":
@@ -31,15 +77,20 @@ def _acquire_windows_lock(background: bool):
         base = Path(runtime_env) if runtime_env else (Path(__file__).resolve().parents[2] / ".runtime")
         directory = base / "tray"
     directory.mkdir(parents=True, exist_ok=True)
-    lock = QLockFile(str(directory / "tray.lock"))
+    lock_path = directory / "tray.lock"
+    _cleanup_stale_tray_lock(lock_path)
+    lock = QLockFile(str(lock_path))
     if not lock.tryLock(0):
-        if not background:
-            QMessageBox.information(
-                None,
-                "Familio",
-                "Familio đang chạy. Mở ứng dụng từ khay hệ thống.",
-            )
-        return None, False
+        _cleanup_stale_tray_lock(lock_path)
+        lock.removeStaleLockFile()
+        if not lock.tryLock(0):
+            if not background:
+                QMessageBox.information(
+                    None,
+                    "Familio",
+                    "Familio đang chạy. Mở ứng dụng từ khay hệ thống.",
+                )
+            return None, False
     return lock, True
 
 

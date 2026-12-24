@@ -15,6 +15,7 @@ ACTIONS = frozenset({
     "force_sync",
     "ping",
     "report_activity",
+    "tray_heartbeat",
     "enroll",
     "verify_parent_password",
 })

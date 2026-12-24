@@ -160,7 +160,7 @@ class FamilioAgentDaemon:
         dns_port: int | None = None,
         dns_backup_path: Path | str = DEFAULT_DNS_BACKUP_PATH,
         enable_dns_watchdog: bool = True,
-        dns_watchdog_interval_sec: float = 5.0,
+        dns_watchdog_interval_sec: float = 25.0,
         ws_url: str | None = None,
         ws_backoff_base_sec: float = DEFAULT_BACKOFF_BASE_SEC,
         ws_backoff_max_sec: float = DEFAULT_BACKOFF_MAX_SEC,
@@ -235,6 +235,8 @@ class FamilioAgentDaemon:
         self.stop_reason: str | None = None
         self._tray_missing_since_mono: float | None = None
         self._internal_stop_triggered: bool = False
+        self._async_flush_lock = threading.Lock()
+        self._async_flush_inflight: bool = False
 
         # Lưu các dependency được tiêm sẵn (nếu có)
         self._injected_storage = storage
@@ -439,7 +441,36 @@ class FamilioAgentDaemon:
                 delivered,
             )
         except Exception as exc:
-            logger.debug("Không thể đẩy sự kiện policy_updated qua IPC: %s", exc)
+            logger.warning("Không thể đẩy sự kiện policy_updated qua IPC: %s", exc)
+
+    def _trigger_async_event_flush(self, reason: str = "realtime") -> None:
+        """Kích hoạt đẩy lô sự kiện bất đồng bộ ở luồng nền (không chặn vòng lặp Enforcer/IPC)."""
+        if self.sync_client is None or self._stop_event.is_set():
+            return
+        with self._async_flush_lock:
+            if self._async_flush_inflight:
+                return
+            self._async_flush_inflight = True
+
+        def _worker() -> None:
+            try:
+                if self.sync_client is not None and not self._stop_event.is_set():
+                    self.sync_client.flush_events(max_batches=2)
+            except Exception as exc:
+                logger.warning("Lỗi đẩy nhanh sự kiện (%s) lên Server: %s", reason, exc)
+            finally:
+                with self._async_flush_lock:
+                    self._async_flush_inflight = False
+
+        threading.Thread(
+            target=_worker,
+            name=f"FamilioFastFlush-{reason}",
+            daemon=True,
+        ).start()
+
+    def _on_app_start_detected(self, event: dict[str, Any]) -> None:
+        """Đẩy ngay sự kiện `app_start` lên Server để phụ huynh nhận thông báo mở app tức thì."""
+        self._trigger_async_event_flush("app_start")
 
     # -------------------------------------------------------------------------
     # Trình tự khởi động Offline-First (Startup Sequence)
@@ -531,6 +562,16 @@ class FamilioAgentDaemon:
                         dry_run_apps=self.safe_mode,
                     )
 
+                if self.app_controller is not None:
+                    prev_app_start = getattr(self.app_controller, "on_app_start", None)
+                    if prev_app_start is not self._on_app_start_detected:
+                        def _chained_app_start(ev: dict[str, Any], _prev=prev_app_start) -> None:
+                            if callable(_prev):
+                                _prev(ev)
+                            self._on_app_start_detected(ev)
+
+                        self.app_controller.on_app_start = _chained_app_start
+
                 effective_dns_port = self._effective_dns_port()
                 if self._injected_dns_proxy is not None:
                     self.dns_proxy = self._injected_dns_proxy
@@ -543,11 +584,13 @@ class FamilioAgentDaemon:
                     )
 
                 self.dns_bound_host, self.dns_bound_port = self.dns_proxy.start()
+                ipv6_bound = bool(getattr(self.dns_proxy, "ipv6_bound", False))
                 logger.info(
                     "[INIT 2/5] Đã khởi động 3 Enforcer (ScreenTime, AppController, "
-                    "LocalDnsProxy UDP %s:%d | safe_mode=%s).",
+                    "LocalDnsProxy UDP %s:%d | ipv6_bound=%s | safe_mode=%s).",
                     self.dns_bound_host,
                     self.dns_bound_port,
+                    ipv6_bound,
                     self.safe_mode,
                 )
 
@@ -555,10 +598,30 @@ class FamilioAgentDaemon:
                     if self._injected_dns_manager is not None:
                         self.dns_manager = self._injected_dns_manager
                     else:
+                        if not ipv6_bound:
+                            logger.warning(
+                                "[INIT 2/5] LocalDnsProxy chưa bind được IPv6 [::1]:%d — "
+                                "tự động tắt đặt DNS IPv6 ::1 trên Windows để tránh lỗ đen DNS.",
+                                self.dns_bound_port,
+                            )
                         self.dns_manager = WindowsDnsManager(
                             backup_path=self.dns_backup_path,
                             local_dns_ipv4=self.dns_host,
+                            manage_ipv6=ipv6_bound,
                         )
+                        if self.dns_backup_path.exists():
+                            logger.warning(
+                                "[INIT 2/5] Phát hiện tệp sao lưu DNS cũ (%s) còn sót từ phiên trước -> "
+                                "đang tự động khôi phục DNS Windows trước khi áp dụng mới.",
+                                self.dns_backup_path,
+                            )
+                            try:
+                                self.dns_manager.restore_dns()
+                            except Exception as exc:
+                                logger.warning(
+                                    "[INIT 2/5] Không thể khôi phục DNS từ tệp sao lưu cũ: %s",
+                                    exc,
+                                )
                     self._dns_applied = True
                     _call_apply_local_dns(self.dns_manager)
                     if self.enable_dns_watchdog and hasattr(
@@ -568,9 +631,11 @@ class FamilioAgentDaemon:
                             interval_sec=self.dns_watchdog_interval_sec
                         )
                     logger.info(
-                        "[INIT 2/5] Đã áp dụng DNS cục bộ Windows -> %s (watchdog=%s).",
+                        "[INIT 2/5] Đã áp dụng DNS cục bộ Windows -> %s (ipv6=%s, watchdog=%s, interval=%.0fs).",
                         self.dns_host,
+                        ipv6_bound,
                         self.enable_dns_watchdog,
+                        self.dns_watchdog_interval_sec,
                     )
                 else:
                     logger.info(
@@ -820,7 +885,7 @@ class FamilioAgentDaemon:
                     message=ev_data.get("message"),
                 )
             except Exception as exc:
-                logger.debug("Không thể chuyển tiếp extra_time_result sang Tray UI: %s", exc)
+                logger.warning("Không thể chuyển tiếp extra_time_result sang Tray UI: %s", exc)
 
     def _notify_device_revoked(self, detail: str = "") -> None:
         """Thông báo một lần tới Tray UI khi thiết bị bị thu hồi (4003 / 403 DEVICE_REVOKED)."""
@@ -845,7 +910,7 @@ class FamilioAgentDaemon:
                     detail or "revoked",
                 )
             except Exception as exc:
-                logger.debug("Không thể đẩy sự kiện device_revoked qua IPC: %s", exc)
+                logger.warning("Không thể đẩy sự kiện device_revoked qua IPC: %s", exc)
 
     def _start_network_stack(self, *, reuse_auth_manager: bool = False) -> None:
         """
@@ -1156,7 +1221,7 @@ class FamilioAgentDaemon:
                                 reason=reason,
                             )
                         except Exception as exc:
-                            logger.debug("Không thể đẩy lock_countdown qua IPC: %s", exc)
+                            logger.warning("Không thể đẩy lock_countdown qua IPC: %s", exc)
                     prev_in_grace = in_grace
 
                     if snap.get("lock_active", False) and self.screentime is not None:
@@ -1237,7 +1302,7 @@ class FamilioAgentDaemon:
         try:
             loop.run_until_complete(self._ws_async_runner())
         except Exception as exc:
-            logger.debug("Luồng WebSocket kết thúc với ngoại lệ: %s", exc)
+            logger.warning("Luồng WebSocket kết thúc với ngoại lệ: %s", exc)
         finally:
             try:
                 pending = asyncio.all_tasks(loop)

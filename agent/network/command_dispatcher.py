@@ -316,7 +316,7 @@ class CommandDispatcher:
                 ):
                     self.pipe_server.broadcast_event("extra_time_result", event_payload)
             except Exception as exc:
-                logger.debug(
+                logger.warning(
                     "Không thể đẩy sự kiện extra_time_result sang Tray UI (command_id=%s): %s",
                     command_id,
                     exc,
@@ -329,7 +329,7 @@ class CommandDispatcher:
                     **event_payload,
                 })
             except Exception as exc:
-                logger.debug(
+                logger.warning(
                     "Lỗi trong callback on_add_time (command_id=%s): %s",
                     command_id,
                     exc,
@@ -420,15 +420,31 @@ class CommandDispatcher:
                     reason,
                 )
 
+            # Lệnh LOCK chủ động từ phụ huynh ưu tiên hơn PAUSE -> xóa pause_until trên các enforcer
+            for enf in (self.app_controller, self.dns_proxy):
+                if enf is not None and hasattr(enf, "set_pause_until"):
+                    enf.set_pause_until(0)
+
+            workstation_locked = True
             if self.screentime is not None and hasattr(self.screentime, "lock_now"):
-                self.screentime.lock_now(reason=reason, safe_mode=self.safe_mode)
+                lock_res = self.screentime.lock_now(reason=reason, safe_mode=self.safe_mode)
+                if isinstance(lock_res, dict) and "workstation_locked" in lock_res:
+                    workstation_locked = bool(lock_res["workstation_locked"])
             else:
                 self.storage.update_sync_state(
                     lock_active=True,
                     lock_reason=reason,
+                    pause_until=0,
                 )
                 if not self.safe_mode:
-                    lock_workstation()
+                    workstation_locked = bool(lock_workstation())
+
+            if not self.safe_mode and not workstation_locked:
+                logger.error(
+                    "[LOCK] Thực thi lệnh LOCK thất bại (command_id=%s): LockWorkStation() trả về False.",
+                    command_id,
+                )
+                return "FAILED", "Không thể khóa màn hình Windows (LockWorkStation thất bại)"
 
             self.execution_counts["LOCK"] = (
                 self.execution_counts.get("LOCK", 0) + 1
@@ -445,7 +461,7 @@ class CommandDispatcher:
                         message=f"Phụ huynh đã tạm khóa máy: {reason}",
                     )
                 except Exception as exc:
-                    logger.debug(
+                    logger.warning(
                         "Không thể đẩy sự kiện lock_countdown sang Tray UI (command_id=%s): %s",
                         command_id,
                         exc,
@@ -485,7 +501,7 @@ class CommandDispatcher:
                 try:
                     self.pipe_server.push_device_unlocked(reason=reason)
                 except Exception as exc:
-                    logger.debug(
+                    logger.warning(
                         "Không thể đẩy sự kiện device_unlocked sang Tray UI (command_id=%s): %s",
                         command_id,
                         exc,
@@ -519,7 +535,7 @@ class CommandDispatcher:
                         message=f"Phụ huynh đã bật chế độ tạm nghỉ ({dur_min} phút). Mọi giới hạn tạm thời được tạm dừng.",
                     )
                 except Exception as exc:
-                    logger.debug("Không thể đẩy sự kiện pause_updated sang Tray UI: %s", exc)
+                    logger.warning("Không thể đẩy sự kiện pause_updated sang Tray UI: %s", exc)
             return "EXECUTED", f"Paused enforcement until {pause_until} ({dur_min}m)"
 
         if cmd_type == "RESUME":
@@ -536,7 +552,7 @@ class CommandDispatcher:
                         message="Phụ huynh đã kết thúc chế độ tạm nghỉ. Các giới hạn đã được bật lại.",
                     )
                 except Exception as exc:
-                    logger.debug("Không thể đẩy sự kiện pause_updated sang Tray UI: %s", exc)
+                    logger.warning("Không thể đẩy sự kiện pause_updated sang Tray UI: %s", exc)
             return "EXECUTED", "Resumed enforcement immediately"
 
         if cmd_type == "WIPE_LOCAL_DATA":
@@ -582,7 +598,7 @@ class CommandDispatcher:
                 try:
                     self.pipe_server.push_data_wiped(deleted_events=deleted_events)
                 except Exception as exc:
-                    logger.debug(
+                    logger.warning(
                         "Không thể đẩy sự kiện data_wiped sang Tray UI (command_id=%s): %s",
                         command_id,
                         exc,
@@ -612,7 +628,7 @@ class CommandDispatcher:
                         message=msg,
                     )
                 except Exception as exc:
-                    logger.debug("Không thể đẩy reward_task_created sang Tray UI: %s", exc)
+                    logger.warning("Không thể đẩy reward_task_created sang Tray UI: %s", exc)
             return "EXECUTED", f"Notified reward task #{task_id}"
 
         if cmd_type == "REFRESH_APPS":
@@ -623,7 +639,7 @@ class CommandDispatcher:
                 try:
                     self.on_refresh_apps()
                 except Exception as exc:
-                    logger.debug("Lỗi khi chạy callback on_refresh_apps: %s", exc)
+                    logger.warning("Lỗi khi chạy callback on_refresh_apps: %s", exc)
             return "EXECUTED", "Refreshed user app list"
 
         raise ValueError(f"Loại lệnh khẩn không được hỗ trợ: {cmd_type!r}")

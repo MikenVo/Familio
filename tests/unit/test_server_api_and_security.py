@@ -1148,5 +1148,36 @@ def test_24_reward_tasks_full_chain_server_to_sync_client_and_ipc(
         storage.close()
 
 
+def test_24_dashboard_audit_labels_match_server_and_default_group_budgets() -> None:
+    """AUDIT_LABELS_VI in dashboard/assets/app.js covers all 8 core server audit actions; default policy seeds group_budgets apps."""
+    import re
+    from server.database import build_default_policy
+
+    repo_root = Path(__file__).resolve().parents[2]
+    app_js = (repo_root / "dashboard" / "assets" / "app.js").read_text(encoding="utf-8")
+    m = re.search(r"const AUDIT_LABELS_VI\s*=\s*\{(.*?)\};", app_js, re.DOTALL)
+    assert m is not None, "AUDIT_LABELS_VI block not found in dashboard/assets/app.js"
+    labels_block = m.group(1)
+
+    for key in (
+        "UPDATE_POLICY",
+        "UPDATE_CHILD",
+        "UPDATE_DEVICE",
+        "START_PAUSE",
+        "END_PAUSE",
+        "DECIDE_UNLOCK_REQUEST",
+        "DISPATCH_COMMAND",
+        "CREATE_ENROLL_CODE",
+    ):
+        assert re.search(rf"\b{key}\s*:", labels_block), f"Missing {key} in AUDIT_LABELS_VI"
+
+    default_pol = build_default_policy()
+    groups = {g["group_id"]: g for g in default_pol["app_control"]["group_budgets"]}
+    assert "robloxplayerbeta.exe" in groups["games"]["apps"]
+    assert "windows10universal.exe" in groups["games"]["apps"]
+    assert len(groups["study"]["apps"]) >= 3
+
+
+
 
 

@@ -12,7 +12,9 @@ from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
+import logging
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,6 +28,8 @@ from agent.enforcer.session_wts import (
     lock_active_console_session,
 )
 from agent.storage.db import TZ_UTC7, LocalStorage
+
+logger = logging.getLogger(__name__)
 
 # Ngưỡng mất kết nối Server tối đa trước khi kích hoạt chế độ Fail-Open (4 ngày = 345,600 giây)
 FAIL_OPEN_THRESHOLD_SEC: int = 345600
@@ -59,8 +63,8 @@ class _LASTINPUTINFO(ctypes.Structure):
     ]
 
 
-_user32 = ctypes.windll.user32
-_kernel32 = ctypes.windll.kernel32
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 _user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
 _user32.GetLastInputInfo.restype = wintypes.BOOL
@@ -539,13 +543,47 @@ def lock_workstation() -> bool:
     Khóa màn hình Windows:
     - Khi chạy trong **Session 0** (Windows Service): gọi `lock_active_console_session()`
       (`WTSDisconnectSession`) để khóa thẳng phiên người dùng Session 1+.
-    - Khi chạy trong phiên người dùng thường (Session >= 1): gọi `user32.LockWorkStation()`.
+    - Khi chạy trong phiên người dùng thường (Session >= 1): gọi `user32.LockWorkStation()`
+      (kiểm tra mã lỗi `ctypes.get_last_error()`), fallback sang `rundll32.exe user32.dll,LockWorkStation`.
     """
     if is_running_in_session_zero():
-        return lock_active_console_session()
+        ok_wts = bool(lock_active_console_session())
+        if not ok_wts:
+            logger.error("[LOCK] lock_active_console_session() thất bại trong Session 0.")
+        return ok_wts
     try:
-        return bool(_user32.LockWorkStation())
-    except Exception:
+        ctypes.set_last_error(0)
+        ok = bool(_user32.LockWorkStation())
+        if ok:
+            return True
+        err_code = ctypes.get_last_error()
+        logger.warning(
+            "[LOCK] user32.LockWorkStation() trả về False (win32_error=%s) -> thử fallback rundll32.exe.",
+            err_code,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[LOCK] user32.LockWorkStation() phát sinh ngoại lệ (%s) -> thử fallback rundll32.exe.",
+            exc,
+        )
+
+    try:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["rundll32.exe", "user32.dll,LockWorkStation"],
+            capture_output=True,
+            timeout=5.0,
+            creationflags=creation_flags,
+        )
+        if proc.returncode == 0:
+            return True
+        logger.error(
+            "[LOCK] Fallback rundll32.exe user32.dll,LockWorkStation thất bại (exit=%s).",
+            proc.returncode,
+        )
+        return False
+    except Exception as exc:
+        logger.error("[LOCK] Fallback rundll32.exe phát sinh ngoại lệ: %s", exc)
         return False
 
 
@@ -1135,6 +1173,8 @@ class ScreenTimeEnforcer:
           mà KHÔNG gọi Win32 `LockWorkStation()` hay tắt loa thật.
         """
         clean_reason = str(reason or "Parent command").strip() or "Parent command"
+        # Lệnh LOCK chủ động từ phụ huynh luôn ưu tiên hơn chế độ Tạm nghỉ (PAUSE)
+        self.pause_until = 0
         self._grace_start_mono = None
         self._grace_reason = None
         self._is_locked_by_enforcer = True
@@ -1149,9 +1189,15 @@ class ScreenTimeEnforcer:
         self._last_relock_mono = None
 
         is_safe = bool(safe_mode or self.dry_run)
+        workstation_locked = True
         if not is_safe:
             self.was_muted_before_lock = bool(self.audio_controller.on_lock_enter())
-            self.lock_workstation_fn()
+            workstation_locked = bool(self.lock_workstation_fn())
+            if not workstation_locked:
+                logger.error(
+                    "[LOCK] lock_workstation_fn() trả về False cho lệnh LOCK (reason=%s).",
+                    clean_reason,
+                )
 
         self.persist_state()
         if self.on_lock is not None:
@@ -1161,6 +1207,7 @@ class ScreenTimeEnforcer:
             "lock_active": self.lock_active,
             "lock_reason": self.lock_reason,
             "safe_mode": is_safe,
+            "workstation_locked": workstation_locked,
         }
 
     force_lock = lock_now
@@ -1191,6 +1238,14 @@ class ScreenTimeEnforcer:
         self._grace_start_mono = None
         self._grace_reason = None
         self._last_relock_mono = None
+
+        now_utc_ts = int(_to_utc7_datetime(self.wall_time_fn()).timestamp())
+        self._enqueue_enforcer_event(
+            now_utc_ts=now_utc_ts,
+            event_type="unlocked",
+            subject=clean_reason,
+            duration_sec=self.quota_used_sec,
+        )
 
         self.persist_state()
         if self.on_unlock is not None:
@@ -1517,7 +1572,8 @@ class ScreenTimeEnforcer:
                 pause_active = True
 
         # 3. Xử lý khi đang tạm nghỉ hoặc khóa cưỡng chế
-        if pause_active:
+        # Lệnh khóa chủ động từ phụ huynh (_manual_lock_active) luôn ưu tiên hơn PAUSE
+        if pause_active and not getattr(self, "_manual_lock_active", False):
             if self.lock_active:
                 unlocked_this_tick = True
                 self._exit_lock_and_restore_audio(

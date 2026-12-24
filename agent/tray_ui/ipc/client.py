@@ -90,7 +90,15 @@ class AgentClient(QObject):
                                "timestamp": timestamp(), "payload": payload}))
         timeout_sec = (
             15
-            if action in ("enroll", "verify_parent_password", "get_audit_logs", "get_reward_tasks", "mark_reward_task_done")
+            if action in (
+                "enroll",
+                "verify_parent_password",
+                "get_audit_logs",
+                "get_reward_tasks",
+                "mark_reward_task_done",
+                "request_extra_time",
+                "force_sync",
+            )
             else 4
         )
         pending[frame_id] = (action, monotonic() + timeout_sec)

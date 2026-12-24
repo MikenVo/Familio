@@ -140,6 +140,16 @@ VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
     "reward_task_created",
 })
 
+# Các sự kiện quan trọng được đệm tạm khi chưa có Tray UI kết nối và phát lại ngay khi reconnect
+BUFFERED_IPC_EVENT_TYPES: frozenset[str] = frozenset({
+    "device_unlocked",
+    "extra_time_result",
+    "policy_updated",
+    "reward_task_created",
+})
+PENDING_EVENT_BUFFER_MAX: int = 20
+PENDING_EVENT_TTL_SEC: float = 120.0
+
 # Các lệnh ủy quyền Agent -> Tray UI (Mục 4.3 Hợp đồng 2)
 VALID_IPC_COMMAND_ACTIONS: frozenset[str] = frozenset({
     "audio_mute",
@@ -507,6 +517,7 @@ class IpcPipeServer:
         self._tcp_accept_thread: threading.Thread | None = None
         self._sessions: dict[str, _ClientSession] = {}
         self._pending_commands: dict[str, _PendingCommand] = {}
+        self._pending_events: list[tuple[float, bytes]] = []
 
         # Theo dõi hiện diện & báo cáo idle của Tray UI (thread-safe dưới self._state_lock)
         self._last_tray_seen_mono: float | None = None
@@ -1057,6 +1068,7 @@ class IpcPipeServer:
         """Vòng lặp đọc NDJSON cho phiên TCP loopback (tương đương `_handle_client_session`)."""
         sock = session.tcp_sock
         recv_buf = bytearray()
+        self._replay_pending_events(session)
         try:
             while not self._stop_threading_event.is_set() and not session.closed.is_set():
                 try:
@@ -1243,6 +1255,7 @@ class IpcPipeServer:
         read_ev = session.read_event_handle
         read_buf = win32file.AllocateReadBuffer(READ_CHUNK_SIZE)
         recv_buf = bytearray()
+        self._replay_pending_events(session)
 
         try:
             while not self._stop_threading_event.is_set() and not session.closed.is_set():
@@ -1904,7 +1917,7 @@ class IpcPipeServer:
             logs = self.on_get_audit_logs(limit)
             return _build_ok_response(req_id, {"audit_logs": list(logs or [])})
         except Exception as exc:
-            logger.debug("Không thể tải audit_logs từ Server qua IPC: %s", exc)
+            logger.warning("Không thể tải audit_logs từ Server qua IPC: %s", exc)
             return _build_error_response(
                 req_id,
                 ERR_SERVER_UNREACHABLE,
@@ -2110,40 +2123,31 @@ class IpcPipeServer:
                 policy_id=policy_id,
             )
 
-        # Chuyển tiếp lên Server thông qua SyncClient nếu được cấu hình
-        if self.sync_client is not None:
-            try:
-                if hasattr(self.sync_client, "request_extra_time") and callable(
-                    self.sync_client.request_extra_time
-                ):
-                    sync_res = self.sync_client.request_extra_time(
-                        requested_minutes=requested_minutes,
-                        reason=reason_clean,
-                        request_id=request_id,
-                    )
-                else:
-                    sync_res = self.sync_client.flush_events(max_batches=1)
-            except Exception as exc:
-                logger.warning(
-                    "Không thể chuyển tiếp yêu cầu xin thêm giờ tới Server: %s", exc
-                )
-                return _build_error_response(
-                    req_id,
-                    ERR_SERVER_UNREACHABLE,
-                    "Không thể kết nối tới máy chủ để gửi yêu cầu xin thêm giờ.",
-                )
-
-            if isinstance(sync_res, dict) and not sync_res.get("ok", False):
-                return _build_error_response(
-                    req_id,
-                    ERR_SERVER_UNREACHABLE,
-                    "Không thể kết nối tới máy chủ để gửi yêu cầu xin thêm giờ.",
-                )
-
+        # Cập nhật ngay mốc rate-limit & request_id trước khi đẩy bất đồng bộ để chống gửi trùng
         with self._rate_lock:
             self._last_extra_time_mono = now_mono
         with self._state_lock:
             self._last_extra_time_request_id = request_id
+
+        # Kích hoạt đẩy sự kiện bất đồng bộ ở luồng nền — tuyệt đối không chặn luồng đọc IPC
+        if self.sync_client is not None and hasattr(self.sync_client, "flush_events"):
+            sync_ref = self.sync_client
+
+            def _bg_flush_extra_time() -> None:
+                try:
+                    sync_ref.flush_events(max_batches=2)
+                except Exception as exc:
+                    logger.warning(
+                        "Không thể đẩy ngay yêu cầu xin thêm giờ (%s) lên Server (sẽ tự đồng bộ lại): %s",
+                        request_id,
+                        exc,
+                    )
+
+            threading.Thread(
+                target=_bg_flush_extra_time,
+                name=f"FamilioIpcFlush-{request_id}",
+                daemon=True,
+            ).start()
 
         return _build_ok_response(
             req_id,
@@ -2158,8 +2162,8 @@ class IpcPipeServer:
         """
         Xử lý `force_sync` (Mục 4.1.C Hợp đồng 2):
         - Giới hạn tần suất: tối đa 1 lần mỗi 10 giây (`RATE_LIMITED`).
-        - Gọi `SyncClient.sync_policy_if_needed(force=True)` để kéo chính sách mới,
-          xác thực HMAC-SHA256 và nạp nóng thẳng vào 3 Enforcer; ở chế độ ngoại tuyến
+        - Kích hoạt `SyncClient.sync_policy_if_needed(force=True)` bất đồng bộ ở luồng nền
+          để không bao giờ chặn luồng đọc IPC gây rớt Pipe khi mạng chậm; ở chế độ ngoại tuyến
           cục bộ (`sync_client is None`) thì nạp lại từ `LocalStorage`.
         """
         now_mono = float(self.monotonic_fn())
@@ -2174,68 +2178,8 @@ class IpcPipeServer:
                     ERR_RATE_LIMITED,
                     "Vui lòng chờ 10 giây trước khi đồng bộ lại.",
                 )
+            self._last_force_sync_mono = now_mono
 
-        if self.sync_client is not None:
-            try:
-                res = self.sync_client.sync_policy_if_needed(force=True)
-            except Exception as exc:
-                logger.warning("force_sync gặp lỗi khi gọi SyncClient: %s", exc)
-                return _build_error_response(
-                    req_id,
-                    ERR_SERVER_UNREACHABLE,
-                    "Không thể kết nối tới máy chủ để đồng bộ chính sách.",
-                )
-
-            if not isinstance(res, dict) or not res.get("ok", False):
-                if isinstance(res, dict) and res.get("offline"):
-                    return _build_error_response(
-                        req_id,
-                        ERR_SERVER_UNREACHABLE,
-                        "Không thể kết nối tới máy chủ để đồng bộ chính sách.",
-                    )
-                return _build_error_response(
-                    req_id,
-                    ERR_INTERNAL_ERROR,
-                    "Đồng bộ chính sách từ máy chủ thất bại.",
-                )
-
-            policy_obj = res.get("policy")
-            if isinstance(policy_obj, dict):
-                # Đảm bảo cả 3 Enforcer gắn với IpcPipeServer đều được nạp nóng nếu chưa gắn trên SyncClient
-                if (
-                    self.dns_proxy is not None
-                    and self.dns_proxy is not getattr(self.sync_client, "dns_proxy", None)
-                    and hasattr(self.dns_proxy, "reload_policy")
-                ):
-                    self.dns_proxy.reload_policy(policy_obj)
-                if (
-                    self.app_controller is not None
-                    and self.app_controller
-                    is not getattr(self.sync_client, "app_controller", None)
-                    and hasattr(self.app_controller, "reload_policy")
-                ):
-                    self.app_controller.reload_policy(policy_obj)
-                if (
-                    self.screentime is not None
-                    and self.screentime
-                    is not getattr(self.sync_client, "screentime", None)
-                    and hasattr(self.screentime, "reload_policy")
-                ):
-                    self.screentime.reload_policy(policy_obj)
-
-            with self._rate_lock:
-                self._last_force_sync_mono = now_mono
-
-            return _build_ok_response(
-                req_id,
-                {
-                    "synced": bool(res.get("synced", True)),
-                    "policy_version": int(res.get("policy_version", 0)),
-                    "message": "Đã cập nhật chính sách mới nhất.",
-                },
-            )
-
-        # Chế độ cục bộ (chưa đấu nối SyncClient tới Server): nạp lại policy từ LocalStorage
         local_version = 0
         local_policy_obj: dict[str, Any] | None = None
         if self.storage is not None:
@@ -2245,12 +2189,56 @@ class IpcPipeServer:
                 if isinstance(cached.get("policy"), dict):
                     local_policy_obj = dict(cached["policy"])
 
+        if self.sync_client is not None:
+            sync_ref = self.sync_client
+
+            def _bg_force_sync() -> None:
+                try:
+                    res = sync_ref.sync_policy_if_needed(force=True)
+                    policy_obj = res.get("policy") if isinstance(res, dict) else None
+                    if isinstance(policy_obj, dict):
+                        if (
+                            self.dns_proxy is not None
+                            and self.dns_proxy is not getattr(sync_ref, "dns_proxy", None)
+                            and hasattr(self.dns_proxy, "reload_policy")
+                        ):
+                            self.dns_proxy.reload_policy(policy_obj)
+                        if (
+                            self.app_controller is not None
+                            and self.app_controller
+                            is not getattr(sync_ref, "app_controller", None)
+                            and hasattr(self.app_controller, "reload_policy")
+                        ):
+                            self.app_controller.reload_policy(policy_obj)
+                        if (
+                            self.screentime is not None
+                            and self.screentime
+                            is not getattr(sync_ref, "screentime", None)
+                            and hasattr(self.screentime, "reload_policy")
+                        ):
+                            self.screentime.reload_policy(policy_obj)
+                except Exception as exc:
+                    logger.warning("force_sync nền gặp lỗi khi gọi SyncClient: %s", exc)
+
+            threading.Thread(
+                target=_bg_force_sync,
+                name="FamilioIpcForceSync",
+                daemon=True,
+            ).start()
+
+            return _build_ok_response(
+                req_id,
+                {
+                    "synced": True,
+                    "policy_version": local_version,
+                    "message": "Đang đồng bộ chính sách mới nhất từ máy chủ.",
+                },
+            )
+
+        # Chế độ cục bộ (chưa đấu nối SyncClient tới Server): nạp lại policy từ LocalStorage
         for enf in (self.dns_proxy, self.app_controller, self.screentime):
             if enf is not None and hasattr(enf, "reload_policy"):
                 enf.reload_policy(local_policy_obj)
-
-        with self._rate_lock:
-            self._last_force_sync_mono = now_mono
 
         return _build_ok_response(
             req_id,
@@ -2492,6 +2480,35 @@ class IpcPipeServer:
     # Đẩy sự kiện cảnh báo tức thời Agent -> Tray UI (`event`, Mục 4.2)
     # -------------------------------------------------------------------------
 
+    def _replay_pending_events(self, session: _ClientSession) -> int:
+        """Phát lại các sự kiện quan trọng còn hạn (TTL 120s) vừa được đệm khi Tray UI reconnect."""
+        now_mono = float(self.monotonic_fn())
+        with self._state_lock:
+            if not self._pending_events:
+                return 0
+            valid_items = [
+                (ts, data)
+                for ts, data in self._pending_events
+                if (now_mono - ts) <= PENDING_EVENT_TTL_SEC
+            ]
+            self._pending_events.clear()
+
+        if not valid_items:
+            return 0
+
+        replayed = 0
+        for idx, (ts, encoded) in enumerate(valid_items):
+            if self._write_session_bytes(session, encoded):
+                replayed += 1
+            else:
+                # Đưa lại phần chưa gửi được về đầu hàng đợi để phiên sau nhận
+                with self._state_lock:
+                    self._pending_events = valid_items[idx:] + self._pending_events
+                    if len(self._pending_events) > PENDING_EVENT_BUFFER_MAX:
+                        self._pending_events = self._pending_events[-PENDING_EVENT_BUFFER_MAX:]
+                break
+        return replayed
+
     def broadcast_event(
         self,
         event_type: str,
@@ -2499,7 +2516,9 @@ class IpcPipeServer:
     ) -> int:
         """
         Chủ động đẩy một bản tin `event` chuẩn Mục 4.2 Hợp đồng 2 tới tất cả
-        các phiên Tray UI đang kết nối. Trả về số phiên gửi thành công.
+        các phiên Tray UI đang kết nối. Nếu chưa có phiên nào kết nối và sự kiện thuộc
+        nhóm quan trọng (`BUFFERED_IPC_EVENT_TYPES`), tự động đệm tạm (tối đa 20 sự kiện,
+        TTL 120s) để phát lại ngay khi Tray UI reconnect.
         """
         clean_type = str(event_type).strip()
         if clean_type not in VALID_IPC_EVENT_TYPES:
@@ -2523,6 +2542,18 @@ class IpcPipeServer:
         for sess in sessions:
             if self._write_session_bytes(sess, encoded):
                 delivered += 1
+
+        if delivered == 0 and clean_type in BUFFERED_IPC_EVENT_TYPES:
+            now_mono = float(self.monotonic_fn())
+            with self._state_lock:
+                self._pending_events = [
+                    (ts, data)
+                    for ts, data in self._pending_events
+                    if (now_mono - ts) <= PENDING_EVENT_TTL_SEC
+                ]
+                self._pending_events.append((now_mono, encoded))
+                if len(self._pending_events) > PENDING_EVENT_BUFFER_MAX:
+                    self._pending_events = self._pending_events[-PENDING_EVENT_BUFFER_MAX:]
         return delivered
 
     def push_quota_warning(

@@ -406,3 +406,103 @@ def test_08_ipc_get_status_unpaired_returns_zero_quota(tmp_path: Path) -> None:
     finally:
         ipc.stop()
         storage.close()
+
+
+def test_09_ipc_pending_event_buffer_replays_device_unlocked_on_reconnect(tmp_path: Path) -> None:
+    """IpcPipeServer buffers critical events (device_unlocked) while disconnected and replays them on reconnect."""
+    storage = LocalStorage(tmp_path / "ipc_buffer.db")
+    storage.init_db()
+    ipc = IpcPipeServer(storage=storage, tcp_address=("127.0.0.1", 0))
+    ipc.start()
+    try:
+        port = ipc.tcp_bound_port
+        assert port is not None
+        assert ipc.active_client_count == 0
+
+        # Push device_unlocked while 0 clients are connected -> buffered
+        delivered = ipc.push_device_unlocked(reason="parent_unlock")
+        assert delivered == 0
+
+        # Client connects afterwards -> receives buffered device_unlocked frame automatically
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.settimeout(3.0)
+            received = ""
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and '"device_unlocked"' not in received:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                received += chunk.decode("utf-8")
+            assert '"device_unlocked"' in received
+            assert "parent_unlock" in received
+    finally:
+        ipc.stop()
+        storage.close()
+
+
+def test_10_ipc_request_extra_time_nonblocking_rate_limit_prevents_duplicates(tmp_path: Path) -> None:
+    """request_extra_time responds immediately without blocking IPC, enforces rate-limit, and prevents duplicate events."""
+    storage = LocalStorage(tmp_path / "ipc_extra.db")
+    storage.init_db()
+    storage.save_device_config(
+        device_id="dev-extra-1",
+        child_id=1,
+        refresh_token="rt-extra",
+        policy_secret="a" * 64,
+    )
+
+    flush_called = threading.Event()
+
+    class _SlowSyncClient:
+        def flush_events(self, max_batches: int = 1) -> dict[str, Any]:
+            flush_called.set()
+            time.sleep(0.3)
+            return {"ok": True, "batches_sent": 0, "events_sent": 0}
+
+    ipc = IpcPipeServer(
+        storage=storage,
+        sync_client=_SlowSyncClient(),
+        extra_time_cooldown_sec=60.0,
+        tcp_address=("127.0.0.1", 0),
+    )
+    ipc.start()
+    try:
+        port = ipc.tcp_bound_port
+        assert port is not None
+
+        t0 = time.monotonic()
+        resp1 = _send_tcp_ndjson(
+            port,
+            {
+                "kind": "request",
+                "id": "ext-1",
+                "action": "request_extra_time",
+                "payload": {"requested_minutes": 15, "reason": "Con làm bài tập"},
+            },
+        )
+        elapsed = time.monotonic() - t0
+        assert resp1["ok"] is True
+        assert elapsed < 0.25, f"request_extra_time blocked IPC for {elapsed:.2f}s"
+
+        # Immediate second request MUST be rate-limited -> no duplicate unlock_request in SQLite
+        resp2 = _send_tcp_ndjson(
+            port,
+            {
+                "kind": "request",
+                "id": "ext-2",
+                "action": "request_extra_time",
+                "payload": {"requested_minutes": 15, "reason": "Con làm bài tập"},
+            },
+        )
+        assert resp2["ok"] is False
+        assert resp2["error"]["code"] == "RATE_LIMITED"
+        assert flush_called.wait(timeout=2.0)
+
+        batch = storage.get_unsynced_batch(limit=50)
+        assert batch is not None
+        unlock_reqs = [ev for ev in batch[1] if ev["type"] == "unlock_request"]
+        assert len(unlock_reqs) == 1
+    finally:
+        ipc.stop()
+        storage.close()
+

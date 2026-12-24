@@ -111,14 +111,32 @@ function Test-FirewallRuleForPort {
     return $false
 }
 
+function Rotate-RuntimeLog {
+    param([string]$LogPath)
+    if (-not $LogPath -or -not (Test-Path $LogPath)) { return }
+    try {
+        $info = Get-Item -Path $LogPath -ErrorAction SilentlyContinue
+        if ($null -ne $info -and $info.Length -gt 0) {
+            $prevPath = $LogPath -replace '\.log$', '.prev.log'
+            if ($prevPath -eq $LogPath) { $prevPath = "$LogPath.prev" }
+            Move-Item -Path $LogPath -Destination $prevPath -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+
 function Stop-ProcessTree {
     param([System.Diagnostics.Process]$Proc, [string]$Label)
     if ($null -eq $Proc) { return }
     try {
         if (-not $Proc.HasExited) {
-            Write-Host "  - Đang dừng $Label (PID $($Proc.Id))..." -ForegroundColor DarkGray
-            & taskkill /PID $Proc.Id /T /F 2>$null | Out-Null
-            $Proc.WaitForExit(3000) | Out-Null
+            Write-Host "  - Đang dừng nhẹ nhàng $Label (PID $($Proc.Id))..." -ForegroundColor DarkGray
+            try { $Proc.CloseMainWindow() | Out-Null } catch {}
+            & taskkill /PID $Proc.Id /T 2>$null | Out-Null
+            if (-not $Proc.WaitForExit(3500)) {
+                Write-Host "  - $Label chưa thoát sau 3.5s -> dừng cưỡng bức (PID $($Proc.Id))..." -ForegroundColor DarkGray
+                & taskkill /PID $Proc.Id /T /F 2>$null | Out-Null
+                $Proc.WaitForExit(3000) | Out-Null
+            }
         }
     } catch {
         try { Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue } catch {}
@@ -192,6 +210,21 @@ $ServerDb      = Join-Path $ServerDir "ogk_server.db"
 $AgentDb       = Join-Path $AgentDir "ogk_agent.db"
 $DpapiPath     = Join-Path $AgentDir "auth_credentials.dpapi"
 $DnsBackupPath = Join-Path $AgentDir "dns_backup.json"
+
+if ($ServerUrl -and ($ServerUrl -match '[<>]')) {
+    Write-Host ""
+    Write-Host "[LỖI THAM SỐ -ServerUrl]" -ForegroundColor Red
+    Write-Host "Giá trị -ServerUrl đang chứa ký tự giữ chỗ '<' hoặc '>': $ServerUrl" -ForegroundColor Yellow
+    Write-Host "Vui lòng thay bằng địa chỉ IP/tên miền thật của máy chạy OGK-Server, ví dụ:" -ForegroundColor Cyan
+    Write-Host "  .\run_familio.ps1 -Role Child -ServerUrl https://192.168.1.10:8443" -ForegroundColor White
+    Write-Host ""
+    exit 1
+}
+
+if ($CloudflareUrl -and ($CloudflareUrl -match '[<>]')) {
+    Write-Host "[LỖI THAM SỐ -CloudflareUrl] Giá trị đang chứa ký tự giữ chỗ '<' hoặc '>': $CloudflareUrl" -ForegroundColor Red
+    exit 1
+}
 
 $NormalizedCfUrl = Normalize-OriginUrl -RawUrl $CloudflareUrl
 $LocalServerUrl  = "https://127.0.0.1:$ServerPort"
@@ -331,6 +364,10 @@ except Exception:
         Write-Host "[AGENT] Đang khởi động Familio Agent (Server=$TargetServerUrl | IPC=$IpcMode)..." -ForegroundColor Cyan
         $agentOutLog = Join-Path $LogsDir "agent.out.log"
         $agentErrLog = Join-Path $LogsDir "agent.err.log"
+        if (-not $Fresh) {
+            Rotate-RuntimeLog -LogPath $agentOutLog
+            Rotate-RuntimeLog -LogPath $agentErrLog
+        }
         $agentArgs = @(
             "-m", "agent.main",
             "--server", $TargetServerUrl,

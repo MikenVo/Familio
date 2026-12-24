@@ -18,6 +18,7 @@ import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
+import logging
 import os
 from pathlib import Path
 import sys
@@ -38,6 +39,8 @@ from agent.enforcer.screentime import (
     validate_test_lock_min,
 )
 from agent.storage.db import TZ_UTC7, LocalStorage
+
+logger = logging.getLogger(__name__)
 
 # Danh sách tiến trình hệ thống và công cụ cốt lõi tuyệt đối không bao giờ bị đóng
 SYSTEM_WHITELIST_EXES: frozenset[str] = frozenset({
@@ -136,6 +139,7 @@ FRIENDLY_APP_NAMES: dict[str, str] = {
     "robloxplayerbeta.exe": "Roblox",
     "robloxplayerlauncher.exe": "Roblox",
     "roblox.exe": "Roblox",
+    "windows10universal.exe": "Roblox",
     "robloxstudiobeta.exe": "Roblox Studio",
     "minecraft.exe": "Minecraft",
     "minecraftlauncher.exe": "Minecraft",
@@ -245,6 +249,27 @@ def resolve_friendly_app_name(exe_name: str, exe_path: str | None = None) -> str
     return " ".join(w.capitalize() for w in stem.split()) or clean_exe
 
 
+_NOISY_BACKGROUND_SUBSTRINGS: tuple[str, ...] = (
+    "crashhandler",
+    "crashpad",
+    "addinhost",
+    "healthmonitor",
+    "mousocoreworker",
+    "obs-ffmpeg-mux",
+    "obs_ffmpeg_mux",
+    "vantage",
+    "updater",
+)
+
+_NOISY_BACKGROUND_PREFIXES: tuple[str, ...] = (
+    "gamebar",
+    "vantage",
+    "updater",
+    "installer",
+    "setup",
+)
+
+
 def is_user_reportable_app(
     *,
     pid: int | None = None,
@@ -254,7 +279,7 @@ def is_user_reportable_app(
 ) -> bool:
     """
     Chỉ giữ ứng dụng người dùng thực sự để báo cáo lên danh sách gạt công tắc của phụ huynh;
-    loại bỏ hoàn toàn tiến trình hệ thống Windows, dịch vụ nền và chính tiến trình Familio.
+    loại bỏ hoàn toàn tiến trình hệ thống Windows, helper/dịch vụ nền nhiễu và chính tiến trình Familio.
     """
     if is_system_whitelisted(pid=pid, name=name, exe_path=exe_path, agent_pid=agent_pid):
         return False
@@ -262,6 +287,17 @@ def is_user_reportable_app(
     if not clean_name or clean_name in NON_USER_BACKGROUND_EXES:
         return False
     if "familio" in clean_name or "parentio" in clean_name:
+        return False
+    # Ưu tiên tuyệt đối các ứng dụng người dùng phổ biến trong FRIENDLY_APP_NAMES
+    # (kể cả khi exe_path=None do AccessDenied hoặc UWP như Windows10Universal.exe / RobloxPlayerBeta.exe)
+    if clean_name in FRIENDLY_APP_NAMES:
+        return True
+    stem = clean_name[:-4] if clean_name.endswith(".exe") else clean_name
+    if any(sub in clean_name for sub in _NOISY_BACKGROUND_SUBSTRINGS):
+        return False
+    if any(stem.startswith(pref) for pref in _NOISY_BACKGROUND_PREFIXES):
+        return False
+    if stem.endswith("installer"):
         return False
     if exe_path:
         low_path = str(exe_path).replace("/", "\\").lower()
@@ -1051,18 +1087,26 @@ class AppController:
 
         for raw_proc in raw_iter:
             try:
-                info = getattr(raw_proc, "info", None)
+                info = raw_proc if isinstance(raw_proc, dict) else getattr(raw_proc, "info", None)
                 if isinstance(info, dict):
                     pid_val = info.get("pid")
                     p_name = info.get("name")
                     p_exe = info.get("exe")
                 else:
                     pid_val = getattr(raw_proc, "pid", None)
-                    p_name = raw_proc.name() if callable(getattr(raw_proc, "name", None)) else None
+                    try:
+                        p_name = raw_proc.name() if callable(getattr(raw_proc, "name", None)) else None
+                    except Exception:
+                        p_name = None
                     try:
                         p_exe = raw_proc.exe() if callable(getattr(raw_proc, "exe", None)) else None
                     except Exception:
                         p_exe = None
+                if not p_name and p_exe:
+                    try:
+                        p_name = Path(str(p_exe)).name
+                    except Exception:
+                        p_name = None
                 if not p_name:
                     continue
                 if not is_user_reportable_app(pid=pid_val, name=str(p_name), exe_path=p_exe):
@@ -1170,8 +1214,8 @@ class AppController:
             if self.on_app_start is not None:
                 try:
                     self.on_app_start(ev)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Lỗi trong callback on_app_start (%s): %s", exe_low, exc)
         return launched
 
     def _record_foreground_activity(self, delta: float, idle_sec: float, now_utc_ts: int) -> str:

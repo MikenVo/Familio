@@ -1128,3 +1128,40 @@ def test_18_reward_tasks_dialog_shows_ipc_error_and_created_popup(qapp) -> None:
         client.realtime_timer.stop()
 
 
+def test_19_formatting_subminute_and_parent_toast_queue(qapp) -> None:
+    """duration() renders '< 1 phút' for 1..59s; ParentToast queues back-to-back notifications instead of overwriting."""
+    from agent.tray_ui.formatting import duration
+    from parent_ui.components.toast import ParentToast
+
+    assert duration(0) == "0 phút"
+    assert duration(1) == "< 1 phút"
+    assert duration(59) == "< 1 phút"
+    assert duration(60) == "1 phút"
+    assert duration(3600) == "1 giờ"
+    assert duration(5400) == "1 giờ 30 phút"
+
+    toast = ParentToast()
+    try:
+        toast.show_notification("Ứng dụng mới", "Bé vừa mở Roblox", category="activity", target_index=4)
+        assert toast.isVisible() is True
+        assert toast.title_lbl.text() == "Ứng dụng mới"
+
+        # Second notification while visible MUST be queued (not overwrite first)
+        toast.show_notification("Trang web bị chặn", "Đã chặn twitch.tv", category="security", target_index=5)
+        assert toast.title_lbl.text() == "Ứng dụng mới"
+        assert len(toast._queue) == 1
+
+        # Advancing displays the queued second notification
+        toast._advance_or_hide()
+        assert toast.isVisible() is True
+        assert toast.title_lbl.text() == "Trang web bị chặn"
+        assert len(toast._queue) == 0
+
+        # Advancing again hides the toast
+        toast._advance_or_hide()
+        assert toast.isVisible() is False
+    finally:
+        toast.close()
+
+
+

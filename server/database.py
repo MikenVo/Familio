@@ -53,8 +53,21 @@ def build_default_policy() -> dict:
             "blocked_apps": [],
             "allowed_apps": [],
             "group_budgets": [
-                {"group_id": "study", "daily_limit_min": None, "apps": []},
-                {"group_id": "games", "daily_limit_min": 45, "apps": []},
+                {
+                    "group_id": "study",
+                    "daily_limit_min": None,
+                    "apps": ["code.exe", "notepad.exe", "winword.exe", "onenote.exe"],
+                },
+                {
+                    "group_id": "games",
+                    "daily_limit_min": 45,
+                    "apps": [
+                        "robloxplayerbeta.exe",
+                        "windows10universal.exe",
+                        "minecraft.exe",
+                        "league of legends.exe",
+                    ],
+                },
             ],
         },
         "dns_control": {

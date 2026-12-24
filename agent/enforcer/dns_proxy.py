@@ -27,8 +27,10 @@ from collections.abc import Callable, Iterable
 import ctypes
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import socketserver
@@ -45,6 +47,23 @@ from dnslib import A, AAAA, CNAME, QTYPE, RCODE, RR, SOA, DNSHeader, DNSQuestion
 
 from agent.config import DATA_DIR
 from agent.storage.db import LocalStorage
+
+logger = logging.getLogger(__name__)
+
+# Các mẫu tên/mô tả card mạng ảo & loopback cần bỏ qua khi trỏ DNS Windows
+_VIRTUAL_ADAPTER_RE = re.compile(
+    r"(vethernet|hyper-v|wsl|vmware|virtualbox|vbox|tailscale|zerotier|loopback|"
+    r"wireguard|wintun|tap-windows|npcap|isatap|teredo|bluetooth)",
+    re.IGNORECASE,
+)
+
+
+def is_virtual_or_loopback_adapter(alias: str, description: str = "") -> bool:
+    """Trả về True nếu card mạng là adapter ảo/VPN/loopback không nên ghi đè DNS hệ thống."""
+    return bool(
+        _VIRTUAL_ADAPTER_RE.search(str(alias or ""))
+        or _VIRTUAL_ADAPTER_RE.search(str(description or ""))
+    )
 
 # Đường dẫn mặc định tới kho phân loại tên miền sạch
 DEFAULT_CATEGORIES_PATH: Path = (
@@ -478,6 +497,12 @@ class _ThreadingDNSUDPServer(socketserver.ThreadingUDPServer):
         super().__init__(server_address, RequestHandlerClass)
 
 
+class _ThreadingDNSUDPServerV6(_ThreadingDNSUDPServer):
+    """ThreadingUDPServer IPv6 (AF_INET6) lắng nghe [::1]:port song song với IPv4."""
+
+    address_family = socket.AF_INET6
+
+
 class _DNSUDPRequestHandler(socketserver.BaseRequestHandler):
     """Xử lý từng gói tin UDP DNS gửi tới LocalDnsProxy."""
 
@@ -497,8 +522,8 @@ class _DNSUDPRequestHandler(socketserver.BaseRequestHandler):
             )
             if response_wire:
                 sock.sendto(response_wire, self.client_address)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Lỗi xử lý gói tin UDP DNS từ %s: %s", getattr(self, "client_address", "?"), exc)
 
 
 class LocalDnsProxy:
@@ -617,9 +642,14 @@ class LocalDnsProxy:
         self._upstream_queries: int = 0
         self._upstream_failovers: int = 0
 
-        # Máy chủ UDP chạy nền
+        # Máy chủ UDP chạy nền (IPv4 + IPv6 song song)
         self._udp_server: _ThreadingDNSUDPServer | None = None
         self._server_thread: threading.Thread | None = None
+        self._udp_server_v6: _ThreadingDNSUDPServerV6 | None = None
+        self._server_thread_v6: threading.Thread | None = None
+        self.ipv6_bound: bool = False
+        self.ipv6_host: str | None = None
+        self.ipv6_port: int | None = None
 
         # Khởi tạo tập luật từ policy
         self.reload_policy(policy)
@@ -1439,7 +1469,8 @@ class LocalDnsProxy:
 
     def start(self) -> tuple[str, int]:
         """
-        Khởi động máy chủ UDP DNS đa luồng trên `(self.host, self.port)` trong một luồng daemon.
+        Khởi động máy chủ UDP DNS đa luồng trên `(self.host, self.port)` trong một luồng daemon,
+        và đồng thời thử bind IPv6 `[::1]:port` để tránh lỗ đen DNS IPv6 trên Windows.
         Trả về `(bound_host, bound_port)` thực tế (hữu ích khi truyền `port=0` trong unit test).
         """
         with self._lock:
@@ -1447,11 +1478,26 @@ class LocalDnsProxy:
                 addr = self._udp_server.server_address
                 return str(addr[0]), int(addr[1])
 
-            server = _ThreadingDNSUDPServer(
-                (self.host, self.port),
-                _DNSUDPRequestHandler,
-                proxy=self,
-            )
+            try:
+                server = _ThreadingDNSUDPServer(
+                    (self.host, self.port),
+                    _DNSUDPRequestHandler,
+                    proxy=self,
+                )
+            except OSError as exc:
+                if int(self.port) == 53:
+                    logger.error(
+                        "[DNS] Không thể bind UDP %s:53 (%s). "
+                        "Hãy kiểm tra xem VPN, Hyper-V/ICS, dịch vụ DNS khác hoặc tiến trình Familio Agent cũ có đang chiếm cổng 53 hay không.",
+                        self.host,
+                        exc,
+                    )
+                    raise OSError(
+                        f"Không thể bind DNS Proxy tại {self.host}:53 ({exc}). "
+                        "Vui lòng kiểm tra VPN, Hyper-V hoặc tiến trình Agent cũ đang chiếm cổng 53."
+                    ) from exc
+                raise
+
             bound_addr = server.server_address
             self.host = str(bound_addr[0])
             self.port = int(bound_addr[1])
@@ -1464,28 +1510,68 @@ class LocalDnsProxy:
             thread.start()
             self._udp_server = server
             self._server_thread = thread
+
+            # Khởi chạy song song UDP IPv6 [::1]:port khi lắng nghe loopback IPv4
+            self.ipv6_bound = False
+            self.ipv6_host = None
+            self.ipv6_port = None
+            if self.host in ("127.0.0.1", "localhost") and getattr(socket, "has_ipv6", False):
+                try:
+                    v6_server = _ThreadingDNSUDPServerV6(
+                        ("::1", self.port),
+                        _DNSUDPRequestHandler,
+                        proxy=self,
+                    )
+                    v6_addr = v6_server.server_address
+                    v6_thread = threading.Thread(
+                        target=v6_server.serve_forever,
+                        kwargs={"poll_interval": 0.1},
+                        name=f"FamilioDnsProxy-[::1]:{v6_addr[1]}",
+                        daemon=True,
+                    )
+                    v6_thread.start()
+                    self._udp_server_v6 = v6_server
+                    self._server_thread_v6 = v6_thread
+                    self.ipv6_bound = True
+                    self.ipv6_host = "::1"
+                    self.ipv6_port = int(v6_addr[1])
+                except OSError as exc:
+                    logger.warning(
+                        "[DNS] Không thể bind UDP IPv6 [::1]:%d (%s) — sẽ chỉ dùng IPv4 và bỏ qua đặt DNS IPv6 ::1 để tránh lỗ đen DNS.",
+                        self.port,
+                        exc,
+                    )
             return self.host, self.port
 
     def stop(self) -> None:
-        """Dừng máy chủ UDP DNS và giải phóng socket an toàn."""
+        """Dừng máy chủ UDP DNS (IPv4 và IPv6) và giải phóng socket an toàn."""
         with self._lock:
             server = self._udp_server
             thread = self._server_thread
+            server_v6 = self._udp_server_v6
+            thread_v6 = self._server_thread_v6
             self._udp_server = None
             self._server_thread = None
+            self._udp_server_v6 = None
+            self._server_thread_v6 = None
+            self.ipv6_bound = False
+            self.ipv6_host = None
+            self.ipv6_port = None
 
-        if server is not None:
-            try:
-                server.shutdown()
-            except Exception:
-                pass
-            try:
-                server.server_close()
-            except Exception:
-                pass
+        for srv in (server, server_v6):
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                except Exception as exc:
+                    logger.warning("Lỗi khi shutdown socket DNS Proxy: %s", exc)
+                try:
+                    srv.server_close()
+                except Exception as exc:
+                    logger.warning("Lỗi khi đóng socket DNS Proxy: %s", exc)
 
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        for th in (thread, thread_v6):
+            if th is not None and th.is_alive():
+                th.join(timeout=2.0)
 
     def __enter__(self) -> "LocalDnsProxy":
         self.start()
@@ -1596,7 +1682,7 @@ class WindowsDnsManager:
         đọc trạng thái DNS IPv4 và IPv6 hiện tại (DHCP hay tĩnh kèm danh sách IP).
         """
         ps_script = r"""
-$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
+$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and -not ($_.Name -match 'vEthernet|Hyper-V|WSL|VMware|VirtualBox|VBox|Tailscale|ZeroTier|Loopback|WireGuard|Wintun|TAP-Windows|Npcap|ISATAP|Teredo|Bluetooth' -or $_.InterfaceDescription -match 'vEthernet|Hyper-V|WSL|VMware|VirtualBox|VBox|Tailscale|ZeroTier|Loopback|WireGuard|Wintun|TAP-Windows|Npcap|ISATAP|Teredo|Bluetooth') })
 $result = @()
 foreach ($a in $adapters) {
     $idx = [int]$a.ifIndex
@@ -1619,6 +1705,7 @@ foreach ($a in $adapters) {
     }
     $result += [PSCustomObject]@{
         alias = [string]$a.Name
+        interface_description = [string]$a.InterfaceDescription
         interface_index = $idx
         interface_guid = $guid
         ipv4_mode = if ($reg4) { 'static' } else { 'dhcp' }
@@ -1642,8 +1729,13 @@ ConvertTo-Json -InputObject @($result) -Depth 5
         for item in parsed:
             if not isinstance(item, dict):
                 continue
+            alias = str(item.get("alias") or "")
+            desc = str(item.get("interface_description") or "")
+            if is_virtual_or_loopback_adapter(alias, desc):
+                continue
             adapters.append({
-                "alias": str(item.get("alias") or ""),
+                "alias": alias,
+                "interface_description": desc,
                 "interface_index": int(item.get("interface_index") or 0),
                 "interface_guid": str(item.get("interface_guid") or ""),
                 "ipv4_mode": str(item.get("ipv4_mode") or "dhcp").lower(),
@@ -1757,7 +1849,14 @@ ConvertTo-Json -InputObject @($result) -Depth 5
                 except Exception:
                     pass
 
-            adapters = self._adapter_probe_fn()
+            adapters = [
+                ad
+                for ad in self._adapter_probe_fn()
+                if not is_virtual_or_loopback_adapter(
+                    str(ad.get("alias") or ""),
+                    str(ad.get("interface_description") or ""),
+                )
+            ]
             sanitized_adapters: list[dict[str, Any]] = []
             for ad in adapters:
                 ad_copy = dict(ad)
@@ -1864,6 +1963,37 @@ ConvertTo-Json -InputObject @($result) -Depth 5
 
             return backup
 
+    @staticmethod
+    def _registry_dns_matches(adapters: list[dict[str, Any]], expected_ipv4: str) -> bool | None:
+        """
+        Kiểm tra nhanh DNS IPv4 của các card mạng đang quản lý trực tiếp qua Windows Registry
+        để tránh tạo tiến trình powershell.exe định kỳ khi không có thay đổi.
+        Trả về True nếu tất cả khớp, False nếu phát hiện bị đổi, hoặc None nếu không kiểm tra được qua Registry.
+        """
+        if sys.platform != "win32" or not adapters:
+            return None
+        try:
+            import winreg
+        except Exception:
+            return None
+
+        for ad in adapters:
+            guid = str(ad.get("interface_guid") or "").strip()
+            if not guid:
+                return None
+            key_path = rf"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid}"
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+                    val, _ = winreg.QueryValueEx(key, "NameServer")
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return None
+            servers = [s.strip() for s in re.split(r"[,\s]+", str(val or "")) if s.strip()]
+            if servers != [expected_ipv4]:
+                return False
+        return True
+
     def check_and_revert_tamper(self) -> list[dict[str, Any]]:
         """
         Kiểm tra xem có card mạng nào đang được quản lý bị người dùng đổi DNS thủ công
@@ -1874,8 +2004,15 @@ ConvertTo-Json -InputObject @($result) -Depth 5
             if not self._applied or self._backup_data is None:
                 return []
 
+            managed_adapters = list(self._backup_data.get("adapters", []))
+            if (
+                self._adapter_probe_fn == self._default_probe_adapters
+                and self._registry_dns_matches(managed_adapters, self.local_dns_ipv4) is True
+            ):
+                return []
+
             managed_by_key: dict[str, dict[str, Any]] = {}
-            for ad in self._backup_data.get("adapters", []):
+            for ad in managed_adapters:
                 key = str(ad.get("interface_index") or ad.get("alias") or "")
                 if key:
                     managed_by_key[key] = ad
@@ -1910,16 +2047,16 @@ ConvertTo-Json -InputObject @($result) -Depth 5
                     if self.on_tamper_reverted is not None:
                         try:
                             self.on_tamper_reverted(event)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.warning("Lỗi callback on_tamper_reverted: %s", exc)
 
             if reverted_list:
                 self._flush_dns_fn()
 
             return reverted_list
 
-    def start_watchdog(self, interval_sec: float = 5.0) -> None:
-        """Khởi động luồng Watchdog quét mỗi `interval_sec` (mặc định 5.0s) để chống đổi DNS thủ công."""
+    def start_watchdog(self, interval_sec: float = 25.0) -> None:
+        """Khởi động luồng Watchdog quét mỗi `interval_sec` (mặc định 25.0s, kiểm tra nhẹ qua Registry trước)."""
         with self._lock:
             if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
                 return
@@ -1930,8 +2067,8 @@ ConvertTo-Json -InputObject @($result) -Depth 5
                 while not self._watchdog_stop_event.wait(wait_sec):
                     try:
                         self.check_and_revert_tamper()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Lỗi kiểm tra DNS Watchdog: %s", exc)
 
             t = threading.Thread(
                 target=_loop,
