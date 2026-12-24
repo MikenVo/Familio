@@ -2379,14 +2379,53 @@ class IpcPipeServer:
         )
 
     def _handle_get_reward_tasks(self, req_id: str) -> dict[str, Any]:
-        """Lấy danh sách nhiệm vụ thưởng giờ hiện tại của trẻ qua SyncClient."""
-        tasks: list[dict[str, Any]] = []
-        if self.sync_client is not None and hasattr(self.sync_client, "fetch_reward_tasks"):
+        """Lấy danh sách nhiệm vụ thưởng giờ hiện tại của trẻ qua SyncClient (trả lỗi rõ khi thất bại)."""
+        if self.sync_client is None:
+            return _build_error_response(
+                req_id,
+                ERR_SERVER_UNREACHABLE,
+                "Chưa kết nối tới máy chủ gia đình.",
+            )
+        if hasattr(self.sync_client, "fetch_reward_tasks_result"):
             try:
-                tasks = self.sync_client.fetch_reward_tasks()
+                res = self.sync_client.fetch_reward_tasks_result()
             except Exception as exc:
-                logger.debug("Không thể tải danh sách nhiệm vụ thưởng giờ qua IPC: %s", exc)
-        return _build_ok_response(req_id, {"tasks": tasks})
+                logger.warning("Không thể tải danh sách nhiệm vụ thưởng giờ qua IPC: %s", exc)
+                return _build_error_response(
+                    req_id,
+                    ERR_SERVER_UNREACHABLE,
+                    f"Không thể tải danh sách nhiệm vụ từ máy chủ: {exc}",
+                )
+            if not isinstance(res, dict) or not res.get("ok"):
+                err_code = str(res.get("code") or ERR_SERVER_UNREACHABLE) if isinstance(res, dict) else ERR_SERVER_UNREACHABLE
+                err_msg = (
+                    str(res.get("message") or "Không thể tải danh sách nhiệm vụ từ máy chủ.")
+                    if isinstance(res, dict)
+                    else "Không thể tải danh sách nhiệm vụ từ máy chủ."
+                )
+                return _build_error_response(req_id, err_code, err_msg)
+            raw_tasks = res.get("tasks")
+            tasks = [dict(t) for t in raw_tasks if isinstance(t, dict)] if isinstance(raw_tasks, list) else []
+            return _build_ok_response(req_id, {"tasks": tasks})
+
+        if hasattr(self.sync_client, "fetch_reward_tasks"):
+            try:
+                raw_tasks = self.sync_client.fetch_reward_tasks()
+                tasks = [dict(t) for t in raw_tasks if isinstance(t, dict)] if isinstance(raw_tasks, list) else []
+                return _build_ok_response(req_id, {"tasks": tasks})
+            except Exception as exc:
+                logger.warning("Không thể tải danh sách nhiệm vụ thưởng giờ qua IPC: %s", exc)
+                return _build_error_response(
+                    req_id,
+                    ERR_SERVER_UNREACHABLE,
+                    f"Không thể tải danh sách nhiệm vụ từ máy chủ: {exc}",
+                )
+
+        return _build_error_response(
+            req_id,
+            ERR_SERVER_UNREACHABLE,
+            "Chưa hỗ trợ đồng bộ nhiệm vụ thưởng giờ.",
+        )
 
     def _handle_mark_reward_task_done(
         self,

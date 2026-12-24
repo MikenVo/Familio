@@ -1068,3 +1068,63 @@ def test_17_parent_ui_dark_light_mode_persistence(qapp, tmp_path: Path, monkeypa
     assert current_theme() == "light"
     assert get_parent_theme() == "light"
 
+
+def test_18_reward_tasks_dialog_shows_ipc_error_and_created_popup(qapp) -> None:
+    """RewardTasksDialog surfaces IPC error banner instead of silent empty state; reward_task_created triggers ChildAlert and updates tasks."""
+    from agent.tray_ui.dashboard_window import MainWindow
+    from agent.tray_ui.ipc_dashboard import LiveDashboardClient
+
+    ipc = _FakeIpcClient()
+    client = LiveDashboardClient(ipc)
+    ipc.connection_changed.emit(True)
+    win = MainWindow(client)
+    try:
+        ipc.response.emit(
+            "get_status",
+            {
+                "ok": True,
+                "payload": {
+                    "paired": True,
+                    "has_policy": True,
+                    "child_name": "Bé Mây",
+                    "daily_quota_sec": 3600,
+                    "quota_used_sec": 0,
+                    "quota_remaining_sec": 3600,
+                },
+            },
+        )
+
+        # 1. IPC error on get_reward_tasks MUST show visible error banner (not silent empty state)
+        win.tasks_dialog.open_and_refresh()
+        ipc.response.emit(
+            "get_reward_tasks",
+            {"ok": False, "error": {"code": "SERVER_UNREACHABLE", "message": "Không thể kết nối máy chủ."}},
+        )
+        assert win.tasks_dialog.error_banner.isHidden() is False
+        assert "Không thể kết nối máy chủ" in win.tasks_dialog.error_banner.text()
+
+        # 2. REWARD_TASK_CREATED IPC event displays ChildAlert popup and populates reward_tasks
+        ipc.event_received.emit(
+            {
+                "kind": "event",
+                "type": "reward_task_created",
+                "payload": {
+                    "task_id": 42,
+                    "title": "Dọn bàn học",
+                    "reward_min": 15,
+                    "message": 'Ba mẹ vừa giao nhiệm vụ mới: "Dọn bàn học" (+15 phút thưởng).',
+                },
+            }
+        )
+        assert win.alert.mode == "reward_task_created"
+        assert "15 phút" in win.alert.title.text()
+        assert any(t["task_id"] == 42 and t["title"] == "Dọn bàn học" for t in client.reward_tasks)
+        assert win.tasks_dialog.error_banner.isHidden() is True
+    finally:
+        win.alert.close()
+        win.tasks_dialog.close()
+        win.close()
+        client.timer.stop()
+        client.realtime_timer.stop()
+
+

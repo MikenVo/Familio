@@ -1070,4 +1070,83 @@ def test_23_friendly_lock_unlock_and_app_launch_notifications() -> None:
     assert srv_main._friendly_subject_app_name("Notepad|extra=1") == "Notepad"
 
 
+def test_24_reward_tasks_full_chain_server_to_sync_client_and_ipc(
+    server_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Full chain: Parent creates task -> GET /api/v1/device/tasks via real AuthManager.request -> SyncClient -> IPC get_reward_tasks & mark_reward_task_done."""
+    from agent.ipc.pipe_server import IpcPipeServer
+    from agent.network.auth_manager import AuthManager, DpapiSecretStore
+    from agent.network.sync_client import SyncClient
+    from agent.storage.db import LocalStorage
+
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    cid = _create_child(server_client, csrf, "Bé Chuỗi")
+    enrolled = _enroll_sample_device(server_client, csrf, cid, device_name="LAPTOP-CHUOI", fingerprint="9" * 64)
+    dev_id, dev_token = enrolled["device_id"], enrolled["access_token"]
+
+    # 1. Parent creates reward task
+    create_r = server_client.post(
+        f"/api/v1/web/children/{cid}/tasks",
+        json={"title": "Đọc sách 20 phút", "reward_min": 20},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert create_r.status_code in (200, 201), create_r.text
+    tid = int(create_r.json()["task_id"])
+
+    # 2. Wire real AuthManager + SyncClient + IpcPipeServer backed by FastAPI TestClient
+    storage = LocalStorage(tmp_path / "agent_chain.db")
+    secret_store = DpapiSecretStore(tmp_path / "creds.dpapi")
+    secret_store.save(
+        device_id=dev_id,
+        child_id=cid,
+        refresh_token="rt-dummy",
+        policy_secret="ps-dummy",
+        server_url="http://testserver",
+    )
+    auth = AuthManager(server_url="http://testserver", secret_store=secret_store)
+    auth._access_token = dev_token
+    auth._device_id = dev_id
+    auth._child_id = cid
+    auth._policy_secret = "ps-dummy"
+    auth._get_client = lambda: server_client  # type: ignore[method-assign]
+
+    sync_client = SyncClient(auth_manager=auth, storage=storage)
+    ipc_srv = IpcPipeServer(storage=storage, sync_client=sync_client)
+
+    try:
+        # 3. Real SyncClient -> AuthManager.request("GET", "/api/v1/device/tasks") -> IPC get_reward_tasks
+        res = ipc_srv._handle_get_reward_tasks("req-tasks-1")
+        assert res["ok"] is True, res
+        tasks = res["payload"]["tasks"]
+        assert len(tasks) == 1
+        assert tasks[0]["task_id"] == tid
+        assert tasks[0]["title"] == "Đọc sách 20 phút"
+        assert tasks[0]["reward_min"] == 20
+        assert tasks[0]["status"] == "PENDING"
+
+        # 4. IPC mark_reward_task_done -> SyncClient -> AuthManager.request("POST", .../child-done)
+        done_res = ipc_srv._handle_mark_reward_task_done("req-tasks-2", {"task_id": tid})
+        assert done_res["ok"] is True, done_res
+        assert done_res["payload"]["status"] == "CHILD_DONE"
+
+        # Verify updated status returned by get_reward_tasks
+        res2 = ipc_srv._handle_get_reward_tasks("req-tasks-3")
+        assert res2["ok"] is True
+        assert res2["payload"]["tasks"][0]["status"] == "CHILD_DONE"
+
+        # 5. Also verify report_observed_apps uses real AuthManager.request("POST", "/api/v1/device/apps")
+        rep = sync_client.report_observed_apps([{"exe_name": "notepad.exe", "display_name": "Notepad", "is_running": True}])
+        assert rep["ok"] is True and rep["reported"] == 1
+
+        # 6. Error path: disconnected sync_client returns ok=False with explicit error message (never silent empty list)
+        ipc_srv.sync_client = None
+        err_res = ipc_srv._handle_get_reward_tasks("req-tasks-4")
+        assert err_res["ok"] is False
+        assert err_res["error"]["message"]
+    finally:
+        storage.close()
+
+
+
 

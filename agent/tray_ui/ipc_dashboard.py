@@ -316,6 +316,7 @@ class LiveDashboardClient(QObject):
         self.paired: bool = False
         self.has_policy: bool = False
         self.reward_tasks: list[dict[str, Any]] = []
+        self.reward_tasks_error: str = ""
         self.policy_version = "—"
         self.quota = 0
         self.weekday_quota_sec = 0
@@ -475,8 +476,20 @@ class LiveDashboardClient(QObject):
             self.ipc.request("get_reward_tasks", {})
 
     def refresh_reward_tasks(self):
-        if self._ipc_connected and self.paired:
-            self.ipc.request("get_reward_tasks", {})
+        if not self._ipc_connected:
+            self.reward_tasks_error = "Chưa kết nối tới dịch vụ Familio."
+            self.tasks_changed.emit()
+            return
+        if not self.paired:
+            self.reward_tasks = []
+            self.reward_tasks_error = "Thiết bị chưa được ghép đôi."
+            self.tasks_changed.emit()
+            return
+        self.reward_tasks_error = ""
+        sent = self.ipc.request("get_reward_tasks", {})
+        if not sent:
+            self.reward_tasks_error = "Không thể gửi yêu cầu tải danh sách nhiệm vụ tới dịch vụ Familio."
+            self.tasks_changed.emit()
 
     def mark_task_done(self, task_id: int) -> bool:
         if not (self._ipc_connected and self.paired):
@@ -579,11 +592,19 @@ class LiveDashboardClient(QObject):
                 raw_tasks = body.get("tasks")
                 if isinstance(raw_tasks, list):
                     self.reward_tasks = [dict(t) for t in raw_tasks if isinstance(t, dict)]
-                    self.tasks_changed.emit()
+                    self.reward_tasks_error = ""
+                else:
+                    self.reward_tasks_error = "Dữ liệu nhiệm vụ trả về không hợp lệ."
+            else:
+                self.reward_tasks_error = str(
+                    body.get("message") or "Không thể tải danh sách nhiệm vụ từ máy chủ."
+                )
+            self.tasks_changed.emit()
             return
 
         if action == "mark_reward_task_done":
             if ok:
+                self.reward_tasks_error = ""
                 tid = int(body.get("task_id") or 0)
                 for item in self.reward_tasks:
                     if int(item.get("task_id") or 0) == tid:
@@ -591,6 +612,10 @@ class LiveDashboardClient(QObject):
                 self.tasks_changed.emit()
                 self.refresh_reward_tasks()
             else:
+                self.reward_tasks_error = str(
+                    body.get("message") or "Không thể báo hoàn thành nhiệm vụ."
+                )
+                self.tasks_changed.emit()
                 self.refresh_reward_tasks()
             return
 
@@ -693,9 +718,12 @@ class LiveDashboardClient(QObject):
         else:
             new_has_policy = bool(new_paired and (quota_sec > 0 or self.weekly_schedule is not None))
 
+        prev_paired = self.paired
         identity_changed = (new_paired != self.paired) or (new_has_policy != self.has_policy)
         self.paired = new_paired
         self.has_policy = new_has_policy
+        if (not prev_paired) and self.paired and self._ipc_connected:
+            self.refresh_reward_tasks()
 
         if not self.paired:
             quota_sec = 0
@@ -976,6 +1004,7 @@ class LiveDashboardClient(QObject):
             return
 
         if kind == "reward_task_created":
+            tid = int(data.get("task_id") or 0)
             t_title = str(data.get("title") or "").strip()
             r_min = max(1, int(data.get("reward_min") or 5))
             msg = str(
@@ -983,11 +1012,23 @@ class LiveDashboardClient(QObject):
                 or f"Ba mẹ vừa giao nhiệm vụ mới: \"{t_title}\" (+{r_min} phút thưởng)."
             )
             title_txt = f"Nhiệm vụ mới (+{r_min} phút)"
+            if tid > 0 and not any(int(t.get("task_id") or 0) == tid for t in self.reward_tasks):
+                self.reward_tasks.insert(
+                    0,
+                    {
+                        "task_id": tid,
+                        "title": t_title or "Nhiệm vụ mới",
+                        "reward_min": r_min,
+                        "status": "PENDING",
+                    },
+                )
+                self.reward_tasks_error = ""
+                self.tasks_changed.emit()
             self.add_notice(Notice(title_txt, msg, when, "time_active"))
             self.alert_event.emit(
                 "reward_task_created",
                 {
-                    "task_id": int(data.get("task_id") or 0),
+                    "task_id": tid,
                     "title": t_title,
                     "reward_min": r_min,
                     "message": msg,

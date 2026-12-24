@@ -48,6 +48,10 @@ QPushButton#ghostBtn {
     background-color: #FFFFFF; color: #334155; border: 1px solid #CBD5E1;
     border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600;
 }
+QLabel#errorBanner {
+    background-color: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA;
+    border-radius: 10px; padding: 8px 12px; font-size: 12.5px; font-weight: 600;
+}
 QScrollArea, QWidget#taskListHost { background: transparent; border: none; }
 """
 
@@ -78,6 +82,10 @@ QPushButton#doneBtn:hover { background-color: #4F46E5; }
 QPushButton#ghostBtn {
     background-color: #1E293B; color: #E2E8F0; border: 1px solid #334155;
     border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600;
+}
+QLabel#errorBanner {
+    background-color: #450A0A; color: #FCA5A5; border: 1px solid #7F1D1D;
+    border-radius: 10px; padding: 8px 12px; font-size: 12.5px; font-weight: 600;
 }
 QScrollArea, QWidget#taskListHost { background: transparent; border: none; }
 """
@@ -116,6 +124,12 @@ class RewardTasksDialog(QDialog):
         head.addWidget(refresh_btn, 0, Qt.AlignTop)
         root.addLayout(head)
 
+        self.error_banner = QLabel("")
+        self.error_banner.setObjectName("errorBanner")
+        self.error_banner.setWordWrap(True)
+        self.error_banner.setVisible(False)
+        root.addWidget(self.error_banner)
+
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
@@ -144,19 +158,24 @@ class RewardTasksDialog(QDialog):
         self.setStyleSheet(_DARK_QSS if str(mode).strip().lower() == "dark" else _LIGHT_QSS)
 
     def _on_refresh(self) -> None:
+        self._local_error = ""
         try:
             if hasattr(self.client, "refresh_reward_tasks"):
                 self.client.refresh_reward_tasks()
-        except Exception:
+        except Exception as exc:
             LOG.exception("Không thể làm mới danh sách nhiệm vụ thưởng giờ")
+            self._local_error = f"Không thể tải danh sách nhiệm vụ: {exc}"
         self.render_tasks()
 
     def _mark_done(self, task_id: int) -> None:
+        self._local_error = ""
         try:
             if hasattr(self.client, "mark_task_done"):
                 self.client.mark_task_done(task_id)
-        except Exception:
+        except Exception as exc:
             LOG.exception("Không thể gửi trạng thái hoàn thành nhiệm vụ #%s", task_id)
+            self._local_error = f"Không thể gửi trạng thái hoàn thành nhiệm vụ: {exc}"
+            self.render_tasks()
 
     def render_tasks(self) -> None:
         while self.list_layout.count():
@@ -166,10 +185,20 @@ class RewardTasksDialog(QDialog):
                 w.hide()
                 w.deleteLater()
 
+        err_msg = str(getattr(self, "_local_error", "") or getattr(self.client, "reward_tasks_error", "") or "").strip()
+        self.error_banner.setVisible(bool(err_msg))
+        self.error_banner.setText(err_msg)
+
         tasks = list(getattr(self.client, "reward_tasks", []) or [])
         if not tasks:
-            empty = QLabel("Hiện chưa có nhiệm vụ nào")
+            empty_txt = (
+                "Không thể tải danh sách nhiệm vụ. Em hãy bấm Làm mới để thử lại nhé."
+                if err_msg
+                else "Hiện chưa có nhiệm vụ nào"
+            )
+            empty = QLabel(empty_txt)
             empty.setObjectName("dlgSub")
+            empty.setWordWrap(True)
             empty.setAlignment(Qt.AlignCenter)
             empty.setContentsMargins(12, 32, 12, 32)
             self.list_layout.addWidget(empty)

@@ -1032,26 +1032,50 @@ class SyncClient:
     # Nhiệm vụ thưởng giờ 2 chiều & Báo cáo danh sách ứng dụng thân thiện
     # -------------------------------------------------------------------------
 
+    def fetch_reward_tasks_result(self) -> dict[str, Any]:
+        """Lấy danh sách nhiệm vụ thưởng giờ hiện tại của trẻ từ Server (trả rõ trạng thái lỗi)."""
+        try:
+            resp = self.auth_manager.request("GET", "/api/v1/device/tasks")
+        except Exception as exc:
+            logger.warning("Không thể tải danh sách nhiệm vụ thưởng giờ: %s", exc)
+            return {
+                "ok": False,
+                "code": "SERVER_UNREACHABLE",
+                "message": "Không thể kết nối máy chủ để tải danh sách nhiệm vụ.",
+                "tasks": [],
+            }
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+        if resp.status_code == 200 and isinstance(body, dict):
+            tasks = body.get("tasks")
+            if isinstance(tasks, list):
+                return {"ok": True, "tasks": [t for t in tasks if isinstance(t, dict)]}
+            logger.warning("Phản hồi /api/v1/device/tasks không chứa mảng 'tasks' hợp lệ.")
+            return {
+                "ok": False,
+                "code": "INVALID_RESPONSE",
+                "message": "Dữ liệu nhiệm vụ từ máy chủ không hợp lệ.",
+                "tasks": [],
+            }
+        err_msg = (
+            str(body.get("message"))
+            if isinstance(body, dict) and body.get("message")
+            else f"Không thể tải danh sách nhiệm vụ (HTTP {resp.status_code})."
+        )
+        err_code = str(body.get("error_code") or "HTTP_ERROR") if isinstance(body, dict) else "HTTP_ERROR"
+        logger.warning("GET /api/v1/device/tasks thất bại (HTTP %s, code=%s): %s", resp.status_code, err_code, err_msg)
+        return {"ok": False, "code": err_code, "message": err_msg, "tasks": []}
+
     def fetch_reward_tasks(self) -> list[dict[str, Any]]:
         """Lấy danh sách nhiệm vụ thưởng giờ hiện tại của trẻ từ Server."""
-        try:
-            resp = self.auth_manager.request_with_auth("GET", "/api/v1/device/tasks")
-        except Exception as exc:
-            logger.debug("Không thể tải danh sách nhiệm vụ thưởng giờ: %s", exc)
-            return []
-        if resp.status_code == 200:
-            try:
-                body = resp.json()
-                tasks = body.get("tasks") if isinstance(body, dict) else None
-                if isinstance(tasks, list):
-                    return [t for t in tasks if isinstance(t, dict)]
-            except Exception:
-                return []
-        return []
+        res = self.fetch_reward_tasks_result()
+        return list(res.get("tasks") or []) if res.get("ok") else []
 
     def mark_reward_task_done(self, task_id: int) -> dict[str, Any]:
         """Báo lên Server rằng bé đã hoàn thành nhiệm vụ (`PENDING -> CHILD_DONE`)."""
-        resp = self.auth_manager.request_with_auth(
+        resp = self.auth_manager.request(
             "POST",
             f"/api/v1/device/tasks/{int(task_id)}/child-done",
         )
@@ -1067,6 +1091,7 @@ class SyncClient:
             else f"Không thể báo hoàn thành nhiệm vụ (HTTP {resp.status_code})."
         )
         err_code = str(body.get("error_code") or "HTTP_ERROR") if isinstance(body, dict) else "HTTP_ERROR"
+        logger.warning("POST /api/v1/device/tasks/%s/child-done thất bại (HTTP %s): %s", task_id, resp.status_code, err_msg)
         return {"ok": False, "code": err_code, "message": err_msg}
 
     def report_observed_apps(self, apps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -1077,16 +1102,17 @@ class SyncClient:
             else:
                 apps = []
         try:
-            resp = self.auth_manager.request_with_auth(
+            resp = self.auth_manager.request(
                 "POST",
                 "/api/v1/device/apps",
                 json={"apps": apps[:200]},
             )
             if resp.status_code == 200:
                 return {"ok": True, "reported": len(apps[:200])}
+            logger.warning("POST /api/v1/device/apps thất bại (HTTP %s).", resp.status_code)
             return {"ok": False, "status_code": resp.status_code}
         except Exception as exc:
-            logger.debug("Không thể gửi danh sách ứng dụng lên Server: %s", exc)
+            logger.warning("Không thể gửi danh sách ứng dụng lên Server: %s", exc)
             return {"ok": False, "error": str(exc)}
 
     # -------------------------------------------------------------------------
