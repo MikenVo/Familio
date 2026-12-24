@@ -2473,9 +2473,28 @@ function renderCurrentTab() {
   else if (state.activeTab === "security") renderSecurity(wrap);
 }
 
+function showSetupScreen(errorMessage) {
+  disconnectWs();
+  document.getElementById("shell-view").classList.add("hidden");
+  document.getElementById("login-view").classList.add("hidden");
+  const setupEl = document.getElementById("setup-view");
+  if (setupEl) setupEl.classList.remove("hidden");
+  const errEl = document.getElementById("setup-error");
+  if (errEl) {
+    if (errorMessage) {
+      errEl.textContent = errorMessage;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+  }
+}
+
 function showLoginScreen(errorMessage) {
   disconnectWs();
   document.getElementById("shell-view").classList.add("hidden");
+  const setupEl = document.getElementById("setup-view");
+  if (setupEl) setupEl.classList.add("hidden");
   document.getElementById("login-view").classList.remove("hidden");
   const errEl = document.getElementById("login-error");
   if (errorMessage) {
@@ -2487,6 +2506,8 @@ function showLoginScreen(errorMessage) {
 }
 
 function showShellScreen() {
+  const setupEl = document.getElementById("setup-view");
+  if (setupEl) setupEl.classList.add("hidden");
   document.getElementById("login-view").classList.add("hidden");
   document.getElementById("shell-view").classList.remove("hidden");
   document.getElementById("sidebar-user").textContent = state.user ? `${state.user.full_name} (${state.user.role})` : "Phụ huynh";
@@ -2558,6 +2579,61 @@ async function bootstrap() {
     }
   });
 
+  const setupForm = document.getElementById("setup-form");
+  if (setupForm) {
+    setupForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const displayName = document.getElementById("setup-name").value.trim();
+      const email = document.getElementById("setup-email").value.trim();
+      const password = document.getElementById("setup-password").value;
+      const confirm = document.getElementById("setup-confirm").value;
+      const errEl = document.getElementById("setup-error");
+      const btn = document.getElementById("setup-submit");
+      errEl.classList.add("hidden");
+
+      if (!displayName || !email || !password) {
+        errEl.textContent = "Vui lòng nhập đầy đủ thông tin.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      if (password.length < 10) {
+        errEl.textContent = "Mật khẩu cần ít nhất 10 ký tự.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      if (password !== confirm) {
+        errEl.textContent = "Mật khẩu xác nhận chưa khớp.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+
+      btn.disabled = true;
+      try {
+        const res = await apiRequest("/api/v1/web/setup-initial-parent", {
+          method: "POST",
+          body: { display_name: displayName, email, password },
+          skipAuthRedirect: true,
+        });
+        state.user = res;
+        state.csrfToken = res.csrf_token || "";
+        document.getElementById("setup-password").value = "";
+        document.getElementById("setup-confirm").value = "";
+        showShellScreen();
+        renderNavigation();
+        await loadChildrenAndData();
+        connectWs();
+      } catch (err) {
+        btn.disabled = false;
+        if (err.status === 409 || err.status === 403 || err.code === "ALREADY_INITIALIZED") {
+          showLoginScreen("Hệ thống đã có tài khoản phụ huynh. Vui lòng đăng nhập.");
+          return;
+        }
+        errEl.textContent = err.message || "Không thể tạo tài khoản phụ huynh.";
+        errEl.classList.remove("hidden");
+      }
+    });
+  }
+
   document.getElementById("login-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const email = document.getElementById("login-email").value.trim();
@@ -2604,6 +2680,17 @@ async function bootstrap() {
       refreshSelectedChildData(true);
     }
   });
+
+  // Check first-run setup status before session restore / login
+  try {
+    const setupRes = await apiRequest("/api/v1/web/setup-status", { skipAuthRedirect: true });
+    if (setupRes && setupRes.initialized === false) {
+      showSetupScreen("");
+      return;
+    }
+  } catch {
+    // Fallback to normal session restore / login flow if status check fails
+  }
 
   // Attempt session restore via existing HttpOnly cookie
   try {

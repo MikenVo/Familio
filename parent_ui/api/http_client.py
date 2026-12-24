@@ -47,6 +47,7 @@ def _default_ca_cert() -> str | bool:
         return env_ca
     repo_root = Path(__file__).resolve().parents[2]
     for candidate in (
+        repo_root / ".runtime" / "certs" / "root_ca.crt",
         repo_root / "server" / "certs" / "root_ca.crt",
         repo_root / "agent" / "certs" / "root_ca.crt",
     ):
@@ -320,8 +321,40 @@ class HttpClient:
         raise ApiError("NETWORK")
 
     # ------------------------------------------------------------------
-    # Authentication & Session (/api/v1/web/auth/*)
+    # First-Run Setup & Authentication (/api/v1/web/setup-*, /auth/*)
     # ------------------------------------------------------------------
+
+    def setup_status(self) -> bool:
+        """Trả về True nếu máy chủ đã có tài khoản phụ huynh, False nếu đang trống lần đầu."""
+        resp = self._request("GET", "/api/v1/web/setup-status", send_csrf=False)
+        data = resp.json()
+        return bool(data.get("initialized", True))
+
+    def setup_initial_parent(self, display_name: str, email: str, password: str) -> ParentSession:
+        """Tạo tài khoản phụ huynh duy nhất khi DB trống (0 tài khoản) và đăng nhập ngay."""
+        resp = self._request(
+            "POST",
+            "/api/v1/web/setup-initial-parent",
+            json_body={
+                "display_name": display_name.strip(),
+                "email": email.strip().lower(),
+                "password": password,
+            },
+            is_login=True,
+        )
+        data = resp.json()
+        self.csrf_token = str(data.get("csrf_token") or "")
+        self.active_email = str(data.get("email") or email.strip().lower())
+        self.session = ParentSession(
+            parent_id=int(data["parent_id"]),
+            email=self.active_email,
+            full_name=str(data.get("full_name") or display_name.strip()),
+            role=str(data.get("role") or "parent"),
+            expires_at=float(data.get("expires_at") or (time.time() + 12 * 3600)),
+            csrf_token=self.csrf_token,
+        )
+        self._remote = LiveRemoteBridge(self)
+        return self.session
 
     def login(self, email: str, password: str) -> ParentSession:
         resp = self._request(

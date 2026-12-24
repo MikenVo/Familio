@@ -18,6 +18,10 @@ MESSAGES = {
     "ACCOUNT_LOCKED": "Tài khoản tạm khóa sau 5 lần đăng nhập sai.",
     "RATE_LIMIT": "Bạn đã gửi quá nhiều yêu cầu.",
     "SESSION_EXPIRED": "Phiên đã hết hạn. Vui lòng đăng nhập lại.",
+    "ALREADY_INITIALIZED": "Hệ thống đã có tài khoản phụ huynh. Vui lòng đăng nhập.",
+    "INVALID_EMAIL": "Địa chỉ email chưa hợp lệ.",
+    "INVALID_DISPLAY_NAME": "Vui lòng nhập tên hiển thị của phụ huynh.",
+    "PASSWORD_TOO_SHORT": "Mật khẩu cần ít nhất 10 ký tự.",
 }
 
 
@@ -115,8 +119,15 @@ class AuthPage(QWidget):
 
     def set_setup(self, setup):
         self.setup = setup
-        self.title.setText("Thiết lập tài khoản phụ huynh" if setup else "Chào mừng trở lại")
-        self.subtitle.setText("Tạo tài khoản thử trong phiên Demo." if setup else "Đăng nhập để theo dõi và đồng hành cùng con.")
+        if self.live and setup:
+            self.title.setText("Thiết lập tài khoản phụ huynh lần đầu")
+            self.subtitle.setText("Hệ thống đang trống hoàn toàn. Tạo tài khoản phụ huynh duy nhất để bắt đầu.")
+        elif setup:
+            self.title.setText("Thiết lập tài khoản phụ huynh")
+            self.subtitle.setText("Tạo tài khoản thử trong phiên Demo.")
+        else:
+            self.title.setText("Chào mừng trở lại")
+            self.subtitle.setText("Đăng nhập để theo dõi và đồng hành cùng con.")
         self.switch.setText("Đã có tài khoản? Đăng nhập" if setup else "Chưa có tài khoản? Thiết lập ngay")
         for key in ("name", "confirm"):
             for widget in self.fields[key]:
@@ -141,7 +152,14 @@ class AuthPage(QWidget):
             field.toggle.setChecked(False)
 
     def busy(self, active):
-        self.submit.setText("Đang xử lý…" if active else ("Tạo tài khoản" if self.setup else "Đăng nhập"))
+        if active:
+            self.submit.setText("Đang xử lý…")
+        elif self.setup and self.live:
+            self.submit.setText("Tạo tài khoản & Bắt đầu")
+        elif self.setup:
+            self.submit.setText("Tạo tài khoản")
+        else:
+            self.submit.setText("Đăng nhập")
         for widget in (self.submit, self.switch, self.demo, *(f for _, f in self.fields.values())):
             widget.setEnabled(not active)
 

@@ -1,14 +1,14 @@
 ﻿<#
 .SYNOPSIS
-    Chạy bộ kiểm thử chuẩn hóa Familio trên đúng 3 môi trường Python tách biệt.
+    Chạy bộ kiểm thử chuẩn hóa Familio bằng duy nhất môi trường Python 3.11 (.venv).
 
 .DESCRIPTION
     Hỗ trợ chạy toàn bộ hoặc từng nhóm kiểm thử:
-      - all         : Chạy đầy đủ Agent Unit + Server Unit + UI Unit + Integration (5 kịch bản)
-      - agent       : Unit test phân hệ Agent (Miniconda base)
-      - server      : Unit test phân hệ Server (.server-venv)
-      - ui          : Unit test Child Tray UI & Parentio (.venv Python 3.11, QT_QPA_PLATFORM=offscreen)
-      - integration : 5 kịch bản tích hợp live HTTPS/WSS + Agent --safe-mode
+      - all         : Chạy đầy đủ Agent Unit + Server Unit + UI Unit + Integration live
+      - agent       : Unit test phân hệ Agent (F1-F5)
+      - server      : Unit test phân hệ Server (Auth/RBAC/WS/First-Run Setup)
+      - ui          : Unit test Child Tray UI & Parentio (QT_QPA_PLATFORM=offscreen)
+      - integration : Kịch bản tích hợp live HTTPS/WSS + Agent --safe-mode
 
 .EXAMPLE
     .\tests\run_tests.ps1
@@ -23,21 +23,12 @@ param(
 
 $ErrorActionPreference = "Continue"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+Set-Location $RepoRoot
 
-function Resolve-AgentPython {
-    $condaBase = Join-Path $env:USERPROFILE "miniconda3\python.exe"
-    if (Test-Path $condaBase) { return $condaBase }
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    throw "Không tìm thấy Python cho Agent (Miniconda base hoặc python trên PATH)."
+$VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $VenvPython)) {
+    throw "Thiếu môi trường .venv tại: $VenvPython. Hãy chạy trước: .\setup.ps1 -WithTests"
 }
-
-$AgentPython  = if ($Suite -in @("all", "agent", "integration")) { Resolve-AgentPython } else { $null }
-$ServerPython = Join-Path $RepoRoot ".server-venv\Scripts\python.exe"
-$UiPython     = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-
-if ($Suite -in @("all", "server", "integration") -and -not (Test-Path $ServerPython)) { throw "Thiếu môi trường Server tại: $ServerPython" }
-if ($Suite -in @("all", "ui") -and -not (Test-Path $UiPython)) { throw "Thiếu môi trường UI tại: $UiPython" }
 
 $TmpTestDir = Join-Path $RepoRoot ".tmp_test\pytest_run"
 New-Item -ItemType Directory -Force -Path $TmpTestDir | Out-Null
@@ -46,7 +37,7 @@ $SuitesToRun = @()
 if ($Suite -eq "all" -or $Suite -eq "agent") {
     $SuitesToRun += [pscustomobject]@{
         Name   = "Unit: Agent (F1-F5)"
-        Python = $AgentPython
+        Python = $VenvPython
         Env    = @{}
         Args   = @("-m", "pytest", "tests/unit/test_agent_enforcers.py", "tests/unit/test_agent_ipc_and_security.py", "-v", "--basetemp", (Join-Path $TmpTestDir "agent"))
     }
@@ -54,7 +45,7 @@ if ($Suite -eq "all" -or $Suite -eq "agent") {
 if ($Suite -eq "all" -or $Suite -eq "server") {
     $SuitesToRun += [pscustomobject]@{
         Name   = "Unit: Server (Auth/RBAC/WS)"
-        Python = $ServerPython
+        Python = $VenvPython
         Env    = @{}
         Args   = @("-m", "pytest", "tests/unit/test_server_api_and_security.py", "-v", "--basetemp", (Join-Path $TmpTestDir "server"))
     }
@@ -62,15 +53,15 @@ if ($Suite -eq "all" -or $Suite -eq "server") {
 if ($Suite -eq "all" -or $Suite -eq "ui") {
     $SuitesToRun += [pscustomobject]@{
         Name   = "Unit: UI (Child Tray & Parentio)"
-        Python = $UiPython
+        Python = $VenvPython
         Env    = @{ QT_QPA_PLATFORM = "offscreen" }
         Args   = @("-m", "pytest", "tests/unit/test_ui_child_and_parent.py", "-v", "--basetemp", (Join-Path $TmpTestDir "ui"))
     }
 }
 if ($Suite -eq "all" -or $Suite -eq "integration") {
     $SuitesToRun += [pscustomobject]@{
-        Name   = "Integration: E2E Live (5 scenarios)"
-        Python = $AgentPython
+        Name   = "Integration: E2E Live"
+        Python = $VenvPython
         Env    = @{}
         Args   = @("-m", "pytest", "tests/integration/test_e2e_integration.py", "-v", "--basetemp", (Join-Path $TmpTestDir "integration"))
     }

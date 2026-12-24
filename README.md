@@ -24,123 +24,111 @@ Familio được tổ chức theo kiến trúc **4 phân hệ độc lập** gia
 +-------------------------+                                       +-------------------------+
 ```
 
-- **OGK-Server (`server/`):** Máy chủ trung tâm FastAPI + Uvicorn chạy HTTPS/WSS cổng `8443`, lưu trữ SQLite chế độ WAL (`13` bảng), xác thực phụ huynh `scrypt` + khóa tạm 15 phút sau 5 lần sai + cookie `HttpOnly/Secure/SameSite=Lax` + chống CSRF + phân quyền 3 vai trò (`parent`, `child-view`, `admin`) + chống IDOR, tự động xóa dữ liệu hoạt động quá 90 ngày và đẩy thông báo real-time qua `/api/v1/ws/parent`.
-- **OGK-Agent (`agent/`):** Dịch vụ thực thi Offline-First trên máy trẻ gồm:
-  - **F1:** Đếm thời gian bằng Monotonic Clock (chống chỉnh lùi giờ/ngày và Sleep jump), hạn mức ngày thường/cuối tuần, lịch tuần `7×48` (khóa trong `<= 5s` khi ngoài lịch), Hybrid Idle 5 phút, cảnh báo 10/5/1 phút + ân hạn 60 giây, ngân sách nhóm ứng dụng độc lập, chính sách ngoại tuyến `fail-open` sau `4` ngày (`345.600s`, cấu hình qua policy).
-  - **F2:** Lọc ứng dụng bằng mã băm **SHA-256** (chống đổi tên file `.exe`, hỗ trợ `BLOCKLIST`/`ALLOWLIST`); Local DNS Proxy (`127.0.0.1:53`) chặn tên miền & toàn bộ subdomain (`NXDOMAIN`), kho **250 tên miền** (6 nhóm sạch chuẩn RFC 2606), cưỡng chế SafeSearch/YouTube Restricted, chặn 15 DoH endpoints + 4 DoH canary, tự động sao lưu và khôi phục DNS Windows khi dừng.
-  - **F3–F5:** Lược đồ sự kiện 7 trường / 9 loại (chỉ lưu SLD/tên app), ký HMAC-SHA256 chính sách, lưu bí mật bằng Windows DPAPI + Protected NTFS ACL, và cơ chế chống chạy ẩn **Tray Watchdog** (tự dừng sạch khi vắng biểu tượng khay).
-- **Child Tray UI (`agent/tray_ui/`):** Ứng dụng khay hệ thống & bảng điều khiển minh bạch (PySide6) hiển thị thời gian còn lại, lịch tuần, ngân sách, hoạt động thực tế hôm nay, nhật ký thay đổi thật, xin thêm giờ, cảnh báo chặn app/web, ghép đôi qua IPC và xác thực phụ huynh thật.
-- **Web Dashboard Phụ huynh (`/dashboard`):** Giao diện web mobile-first thuần HTML5/CSS3/Vanilla ES6 JS phục vụ trực tiếp từ `OGK-Server` (0 CDN ngoài, 0 `innerHTML`, CSP chặt, tối ưu cảm ứng cho Chrome Android & Safari iOS, hỗ trợ kết nối LAN Wi-Fi HTTPS và WebSocket real-time `/api/v1/ws/parent`).
-- **Parentio Desktop (`parent_ui/`):** Ứng dụng desktop PySide6 chạy song song cho phụ huynh trên Windows, dùng chung 100% API `/api/v1/web/*` và WebSocket `/api/v1/ws/parent` với Web Dashboard.
-
-> **Ghi chú minh bạch kiến trúc so với đặc tả gốc:**
-> 1. **Giao diện phụ huynh:** Đã hoàn thiện cả **Web Dashboard responsive (`/dashboard`)** phục vụ điện thoại/trình duyệt lẫn **ứng dụng desktop PySide6 (`parent_ui/`)** chạy song song trên Windows.
-> 2. **Tầng lưu trữ Server (`server/database.py`):** Sử dụng thư viện chuẩn **`sqlite3` thuần** (bật chế độ `WAL`, `busy_timeout=5000`, `foreign_keys=ON`) thay vì ORM SQLAlchemy để tối ưu tốc độ cài đặt trên máy Windows sạch.
-> 3. **Ngưỡng `fail-open` ngoại tuyến:** Toàn bộ mã nguồn (`agent/`, `server/`) và hợp đồng `docs/api_contract_v1.md` hiện đồng nhất giá trị mặc định `offline_fail_open_days = 4` ngày (`345.600` giây, nằm gọn trong hạn 7 ngày của `refresh_token`) và hỗ trợ thay đổi động qua trường `offline_fail_open_days` trong chính sách.
+- **OGK-Server (`server/`):** Máy chủ trung tâm FastAPI + Uvicorn chạy HTTPS/WSS cổng `8443`, lưu trữ SQLite WAL, xác thực phụ huynh `scrypt` (khóa tạm 15 phút sau 5 lần sai), cookie `HttpOnly/Secure/SameSite=Lax`, chống CSRF, phân quyền 3 vai trò (`parent`, `child-view`, `admin`), chống IDOR, tự động xóa log quá 90 ngày, quản lý hồ sơ trẻ linh hoạt, nhiệm vụ thưởng giờ (F1 bonus), tạm nghỉ 2 giờ (F4 bonus) và đẩy thông báo real-time qua `/api/v1/ws/parent`.
+- **OGK-Agent (`agent/`):** Dịch vụ thực thi Offline-First trên máy trẻ: Monotonic Clock chống chỉnh giờ/ngày, lịch tuần `7×48`, Hybrid Idle 5 phút, cảnh báo 10/5/1 phút + ân hạn 60s, ngân sách nhóm app độc lập, `fail-open` ngoại tuyến sau 4 ngày, lọc app bằng SHA-256, Local DNS Proxy (`127.0.0.1:53`, 250 tên miền sạch, SafeSearch, chặn DoH, tự sao lưu & khôi phục DNS Windows), DPAPI và chống chạy ẩn Tray Watchdog.
+- **Child Tray UI (`agent/tray_ui/`):** Ứng dụng khay hệ thống PySide6 hiển thị lời chào cá nhân hóa (`Chào [Tên bé]!`), nhắc nghỉ mắt **20-20-20** nhẹ nhàng, đồng hồ còn lại, trạng thái tạm nghỉ, hoạt động hôm nay, nhật ký thay đổi thật, xin thêm giờ và popup thưởng giờ tức thì.
+- **Web Dashboard (`/dashboard`) & Parentio Desktop (`parent_ui/`):** Hai giao diện phụ huynh đồng bộ 100% tính năng (Web mobile-first 0 CDN / 0 `innerHTML` / CSP chặt cho điện thoại và ứng dụng desktop PySide6 cho Windows).
 
 ---
 
-## 2. Yêu cầu hệ thống & Cài đặt trong 15 phút trên Windows 10/11 sạch
+## 2. Cài đặt nhanh trong 1 lệnh (`setup.ps1`)
 
 ### Yêu cầu hệ thống
 - **Hệ điều hành:** Windows 10 hoặc Windows 11 (64-bit), PowerShell 5.1+.
-- **Python:** Python `3.11+` (khuyến nghị giữ tách biệt **3 môi trường Python** để không xung đột phụ thuộc giữa Agent, Server và PySide6 UI).
-- **Quyền Administrator:** Chỉ bắt buộc khi chạy **chế độ cưỡng chế thật** (`.\run_familio.ps1` dùng UDP cổng `53`, khóa màn hình thật và Named Pipe chuẩn); chế độ demo an toàn (`.\run_familio.ps1 -SafeMode`) chạy được ngay bằng quyền User thường.
+- **Python:** **Python 3.11** (tương thích đồng bộ PySide6, FastAPI, Uvicorn, WebSockets, Pydantic v2 và Cryptography trong **1 môi trường `.venv` duy nhất**).
 
-### Các bước cài đặt từng môi trường (tại thư mục gốc dự án)
+### Cài đặt từ đầu
+Mở PowerShell tại thư mục gốc dự án và chạy:
 
-1. **Môi trường Agent (Miniconda `base` hoặc Python hệ thống `3.11+`):**
-   ```powershell
-   pip install -r agent\requirements.txt
-   ```
-   *(Lưu ý: Không cài gói của Server hay PySide6 vào môi trường `base` này.)*
+```powershell
+# Cài đặt môi trường .venv duy nhất (kèm smoke-import kiểm chứng tự động)
+.\setup.ps1
 
-2. **Môi trường Server (`.server-venv`, Python `3.11+`):**
-   ```powershell
-   python -m venv .server-venv
-   .\.server-venv\Scripts\python.exe -m pip install -r server\requirements.txt
-   ```
+# Hoặc cài lại sạch hoàn toàn kèm bộ công cụ kiểm thử pytest
+.\setup.ps1 -Force -WithTests
+```
 
-3. **Môi trường Child Tray UI & Parentio (`.venv`, Python `3.11`):**
-   ```powershell
-   conda create -n familio-ui python=3.11 -y
-   & "$env:USERPROFILE\miniconda3\envs\familio-ui\python.exe" -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install -r agent\tray_ui\requirements.txt -r parent_ui\requirements.txt
-   ```
-
-4. *(Tùy chọn — chỉ khi cần chạy bộ kiểm thử `/tests`)* Cài `pytest` vào các môi trường chưa có:
-   ```powershell
-   .\.server-venv\Scripts\python.exe -m pip install -r tests\requirements-test.txt
-   .\.venv\Scripts\python.exe -m pip install -r tests\requirements-test.txt
-   ```
+Toàn bộ dữ liệu phiên chạy (SQLite DB, chứng chỉ TLS, DPAPI, bản sao lưu DNS, log) đều được gom gọn trong thư mục `.runtime/` của dự án (đã có trong `.gitignore`).
 
 ---
 
-## 3. Khởi chạy hệ thống bằng 2 lệnh duy nhất (`run_familio.ps1`)
+## 3. Phân biệt Chế độ Thật (mặc định) vs Chế độ Safe Mode (Demo)
 
-Script `run_familio.ps1` tự động tạo thư mục tạm `.runtime/` (đã nằm trong `.gitignore`), sinh chứng chỉ TLS `127.0.0.1` chuẩn RFC 5280 nếu chưa có, seed cơ sở dữ liệu mẫu, khởi động tuần tự đủ 4 thành phần và bắt `Ctrl+C` để **tắt sạch toàn bộ 4 tiến trình con** (kèm khôi phục DNS Windows).
+| Tiêu chí | Chế độ Thật (mặc định: `.\run_familio.ps1`) | Chế độ Safe Mode (Demo: `.\run_familio.ps1 -SafeMode`) |
+| :--- | :--- | :--- |
+| **Cơ sở dữ liệu ban đầu** | **Trống 100%** (0 tài khoản, 0 trẻ, 0 thiết bị, 0 lịch sử). Khi mở Web Dashboard hoặc Parentio lần đầu, phụ huynh tự tạo tài khoản quản trị duy nhất. | Nạp sẵn tài khoản mẫu (`parent@familio.local` / `Familio@2026!`) và hồ sơ **Bé Minh** (`seed.py --demo`). |
+| **Cưỡng chế trên máy trẻ** | Khóa màn hình thật (`LockWorkStation`), chặn app thật, DNS Proxy thật cổng `53` (tự khôi phục DNS khi `Ctrl+C`). | Không khóa màn hình thật, không kill app, DNS cổng an toàn `15353` (đồng hồ, chính sách, thông báo 2 chiều chạy thật). |
+| **Quyền Administrator** | Bắt buộc khi chạy máy trẻ (`-Role All` hoặc `-Role Child`); **`-Role Server` không cần Admin**. | Không cần quyền Admin (tự dùng TCP loopback `127.0.0.1:47890`). |
 
-### Lệnh 1 — Chế độ cưỡng chế thật (Yêu cầu PowerShell Run as Administrator)
+---
+
+## 4. Khởi chạy hệ thống theo vai trò (`run_familio.ps1`)
+
+Script tự động chuyển thư mục về gốc repo (`Set-Location $PSScriptRoot`), bắt `Ctrl+C` để diệt sạch cây tiến trình con và tự khôi phục DNS Windows.
+
+### Chạy trọn bộ trên 1 máy (`-Role All`, mặc định)
 ```powershell
+# Chế độ thật (mở PowerShell Run as Administrator) — DB trống 100%, tự thiết lập phụ huynh lần đầu
 .\run_familio.ps1
+
+# Chế độ Demo an toàn cho điện thoại qua Wi-Fi LAN (không cần Admin, có sẵn Bé Minh)
+.\run_familio.ps1 -SafeMode -Lan -Fresh
+
+# Kèm Cloudflare Quick Tunnel (tự gắn OGK_CORS_ORIGINS, tự cắt dấu / cuối & ?fbclid)
+.\run_familio.ps1 -SafeMode -Lan -CloudflareUrl "https://ten-tunnel.trycloudflare.com"
 ```
-- Lắng nghe DNS thật tại `127.0.0.1:53`, áp DNS hệ thống + Watchdog, giao tiếp qua Named Pipe `\\.\pipe\FamilioAgent`, khóa màn hình thật (`LockWorkStation`) và đóng ứng dụng vi phạm thật.
-- Nhấn `Ctrl+C` để dừng toàn bộ hệ thống và **tự động khôi phục nguyên trạng DNS gốc của Windows**.
 
-### Lệnh 2 — Chế độ an toàn để demo (Không cần quyền Admin)
-```powershell
-.\run_familio.ps1 -SafeMode
-```
-- Chạy đầy đủ 4 phân hệ thật (đồng hồ thật, đồng bộ HTTPS/WSS thật, thông báo 2 chiều & popup nổi thật), nhưng chạy DNS trên cổng an toàn `15353` (không sửa DNS Windows), không khóa màn hình và không đóng tiến trình thật.
-- Tự động dùng Named Pipe nếu có quyền Admin, hoặc chuyển sang TCP loopback (`127.0.0.1:47890`) nếu chạy bằng User thường.
-- **Khởi tạo lại dữ liệu sạch từ đầu (tùy chọn `-Fresh`):**
-  ```powershell
-  .\run_familio.ps1 -SafeMode -Fresh
-  ```
-
-### Chế độ LAN Wi-Fi — Kiểm thử trên điện thoại (Android & iOS)
-Để mở Web Dashboard `/dashboard` trực tiếp trên **OPPO Reno 12**, **OPPO Reno 14 Pro** (Chrome Android) và **iPhone 14** (Safari iOS) trong cùng mạng Wi-Fi:
-
-1. **Khởi chạy Server LAN trên máy Windows:**
+### Chạy tách máy: Máy Phụ huynh/Server (`-Role Server`) & Máy Trẻ (`-Role Child`)
+1. **Trên máy Server / Phụ huynh** (không cần quyền Admin):
    ```powershell
-   .\run_familio.ps1 -SafeMode -Lan
+   # Chế độ thật (DB trống 100%) phát qua LAN Wi-Fi
+   .\run_familio.ps1 -Role Server -Lan
+
+   # Hoặc chế độ demo có sẵn Bé Minh
+   .\run_familio.ps1 -Role Server -SafeMode -Lan -Fresh
    ```
-   *(Hoặc truyền IP cụ thể bằng `-LanIp 192.168.1.50`. Script tự giữ nguyên Root CA sẵn có, ký lại `server.crt` có SAN chứa cả `127.0.0.1` lẫn IP LAN với hạn 395 ngày chuẩn iOS/Android, và bật tạm `GET /ca.crt`.)*
-2. **Mở cổng Windows Firewall (chỉ cần 1 lần nếu điện thoại không truy cập được):** Mở PowerShell *Run as Administrator* và chạy:
+   *(Nếu thiết bị khác trong mạng Wi-Fi không truy cập được cổng `8443`, mở PowerShell Run as Administrator và chạy 1 lần:)*
    ```powershell
    New-NetFirewallRule -DisplayName "Familio Server 8443" -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow
    ```
-3. **Cài & tin cậy chứng chỉ công khai `root_ca.crt` trên từng điện thoại (chỉ làm 1 lần nhờ chế độ giữ Root CA):**
-   - **Trên OPPO Reno 12 / OPPO Reno 14 Pro (Android / ColorOS):**
-     1. Mở Chrome, truy cập `https://<LAN_IP>:8443/ca.crt` (chấp nhận cảnh báo lần đầu để tải tệp `familio-root-ca.crt`).
-     2. Vào **Cài đặt → Mật khẩu & Bảo mật → Bảo mật hệ thống → Thông tin xác thực và mã hóa → Cài đặt từ bộ nhớ thiết bị → Chứng chỉ CA** → chọn `familio-root-ca.crt` và xác nhận cài đặt.
-     3. Đóng hẳn Chrome rồi mở lại `https://<LAN_IP>:8443/dashboard`.
-   - **Trên iPhone 14 (Safari iOS):**
-     1. Mở **Safari** (bắt buộc Safari, không dùng Chrome trên bước này), truy cập `https://<LAN_IP>:8443/ca.crt` → bấm **Cho phép (Allow)** tải hồ sơ cấu hình.
-     2. Vào **Cài đặt → Đã tải về hồ sơ (Profile Downloaded)** → bấm **Cài đặt (Install)** cho *OpenGuard Kids Root CA*.
-     3. Vào **Cài đặt → Cài đặt chung → Giới thiệu → Cài đặt tin cậy chứng nhận (Certificate Trust Settings)** → bật công tắc **OpenGuard Kids Root CA**.
-     4. Mở `https://<LAN_IP>:8443/dashboard` trên Safari — kết nối HTTPS & WebSocket `wss://` hoạt động xanh mượt mà.
+
+2. **Trên máy Trẻ** (sao chép 2 tệp công khai `.runtime\certs\root_ca.crt` và `.runtime\certs\root_ca_sha256.txt` từ máy Server sang):
+   ```powershell
+   # Chế độ thật (mở PowerShell Run as Administrator)
+   .\run_familio.ps1 -Role Child -ServerUrl "https://<LAN_IP_SERVER>:8443" -CertPath ".\root_ca.crt" -PinPath ".\root_ca_sha256.txt"
+
+   # Hoặc chế độ Safe Mode để demo an toàn trên máy trẻ
+   .\run_familio.ps1 -Role Child -SafeMode -ServerUrl "https://<LAN_IP_SERVER>:8443" -CertPath ".\root_ca.crt" -PinPath ".\root_ca_sha256.txt"
+   ```
+
+> **Lưu ý cờ `-Fresh` và `-RegenCa`:**
+> - `-Fresh` xóa sạch DB & trạng thái phiên chạy cũ trong `.runtime\` nhưng **giữ nguyên Root CA** để điện thoại không phải cài lại chứng chỉ.
+> - Truyền kèm `-Fresh -RegenCa` khi cần tạo lại Root CA mới hoàn toàn.
+
+### Cài chứng chỉ Root CA cho điện thoại (khi dùng `-Lan`)
+- **Android (Chrome):** Truy cập `https://<LAN_IP>:8443/ca.crt` → Cài đặt → Bảo mật → Cài đặt chứng chỉ CA → chọn `familio-root-ca.crt` → mở lại `https://<LAN_IP>:8443/dashboard`.
+- **iOS (Safari):** Mở **Safari**, truy cập `https://<LAN_IP>:8443/ca.crt` → Cho phép → Cài đặt hồ sơ trong *Cài đặt* → bật tin cậy trong *Cài đặt chung → Giới thiệu → Cài đặt tin cậy chứng nhận* → mở `https://<LAN_IP>:8443/dashboard`.
 
 ---
 
-## 4. Tài khoản đăng nhập mẫu (Parentio)
+## 5. Tài khoản mẫu (chỉ có trong `-SafeMode` / `seed.py --demo`)
 
 | Vai trò | Email | Mật khẩu | Quyền hạn |
 | :--- | :--- | :--- | :--- |
-| **Phụ huynh (`parent`)** | `parent@familio.local` | `Familio@2026!` | Quản lý toàn bộ hồ sơ trẻ thuộc gia đình mình, chính sách, thiết bị, lệnh từ xa, báo cáo & xóa dữ liệu F3. |
-| **Trẻ — chỉ xem (`child-view`)** | `child@familio.local` | `FamilioChild@2026!` | Chỉ xem hồ sơ, báo cáo và nhật ký thay đổi của chính mình (`child_id=3`); mọi thao tác ghi/sửa/xóa bị chặn `403`. |
+| **Phụ huynh (`parent`)** | `parent@familio.local` | `Familio@2026!` | Toàn quyền quản lý gia đình, tạo/đổi tên/xóa hồ sơ trẻ, nhiệm vụ thưởng giờ, tạm nghỉ 2 giờ, báo cáo & xóa dữ liệu F3. |
+| **Trẻ — chỉ xem (`child-view`)** | `child@familio.local` | `FamilioChild@2026!` | Chỉ xem báo cáo và nhật ký thay đổi của Bé Minh; mọi thao tác ghi bị chặn `403`. |
 | **Quản trị (`admin`)** | `admin@familio.local` | `FamilioAdmin@2026!` | Toàn quyền quản trị trên hệ thống kiểm thử. |
 
-**Thao tác nhanh sau khi khởi chạy:** Đăng nhập **Parentio** bằng `parent@familio.local` → mở mục **Quản lý thiết bị** → nhấn **Thêm thiết bị** để tạo mã ghép đôi `XXXX-XXXX` cho **Bé Minh** → trên **Child Tray UI** mở **Cài đặt → Ghép đôi thiết bị** và nhập mã để kích hoạt đồng bộ 4 chiều tức thì.
+*(Ở chế độ thật mặc định không truyền `-SafeMode`, hệ thống không tạo bất kỳ tài khoản mẫu nào.)*
 
 ---
 
-## 5. Cách chạy bộ kiểm thử tự động (`/tests`)
+## 6. Cách chạy bộ kiểm thử tự động (`/tests`)
 
-Bộ kiểm thử chuẩn hóa chạy hoàn toàn an toàn trong thư mục tạm `.tmp_test/` (không khóa máy thật, không sửa DNS Windows thật, tự dọn sạch sau khi chạy):
+Toàn bộ bộ kiểm thử chạy qua duy nhất `.\.venv\Scripts\python.exe`, an toàn tuyệt đối trong `.tmp_test/` và tự dọn sạch sau khi chạy:
 
 ```powershell
-# Chạy toàn bộ Unit Test (Agent, Server, UI) và 5 kịch bản Integration live
+# Chạy đầy đủ tất cả các suite (Agent + Server + UI + Integration live)
 .\tests\run_tests.ps1
 
 # Hoặc chạy riêng từng phân hệ
@@ -152,37 +140,21 @@ Bộ kiểm thử chuẩn hóa chạy hoàn toàn an toàn trong thư mục tạ
 
 ---
 
-## 6. Cấu trúc thư mục dự án
+## 7. Cấu trúc thư mục dự án & Tài liệu nộp
 
 ```text
 Familio/
-├── agent/                  # OGK-Agent (enforcer/, network/, ipc/, storage/, security/, service/, data/)
-│   └── tray_ui/            # Child Tray UI (PySide6 Figma Dashboard & System Tray)
-├── server/                 # OGK-Server (FastAPI HTTPS/WSS, SQLite WAL, Auth/CSRF/IDOR, gen_certs.py)
-├── dashboard/              # Web Dashboard Phụ huynh responsive (HTML5/CSS3/Vanilla ES6 JS, mobile-first)
-├── parent_ui/              # Parentio — Ứng dụng desktop phụ huynh (PySide6 song song trên Windows)
-├── tests/                  # Bộ kiểm thử chuẩn hóa (fixtures/, unit/, integration/, run_tests.ps1)
-├── report/                 # Báo cáo tổng hợp nhật ký phát triển (log_agent, log_server, log_ui, FEATURES_SUMMARY)
-├── docs/                   # Tài liệu kỹ thuật & tài liệu nộp bài bắt buộc
-│   ├── PRIVACY.md          # Chính sách quyền riêng tư & phiên bản dễ hiểu cho trẻ
-│   ├── THREATMODEL.md      # Phân tích STRIDE, OWASP ASVS & lập luận fail-open
-│   ├── AI_USAGE.md         # Tuyên bố minh bạch AI & bảng phân công Đ, V, N
-│   ├── api_contract_v1.md  # Hợp đồng giao tiếp Agent <-> Server
-│   ├── api_contract_v2.md  # Hợp đồng giao tiếp Local IPC Agent <-> Child Tray UI
-│   └── Technical-report/   # Chứng cứ kỹ thuật (Wireshark, nslookup, benchmark DNS M4)
-├── run_familio.ps1         # Script khởi chạy đồng bộ 4 thành phần (Chế độ thật & -SafeMode)
-├── .env.example            # Mẫu biến môi trường cho Server
-└── README.md               # Tài liệu hướng dẫn chính
+├── requirements.txt        # Phụ thuộc hợp nhất duy nhất (Python 3.11, khóa cứng phiên bản)
+├── setup.ps1               # Cài đặt .venv 1 lệnh + smoke-import kiểm chứng
+├── run_familio.ps1         # Khởi chạy theo vai trò (-Role All | Server | Child, -SafeMode, -Lan, -Fresh)
+├── agent/                  # OGK-Agent + Child Tray UI (agent/tray_ui/)
+├── server/                 # OGK-Server (FastAPI HTTPS/WSS, SQLite WAL, First-Run Setup, gen_certs.py)
+├── dashboard/              # Web Dashboard Phụ huynh mobile-first (0 CDN, 0 innerHTML, CSP chặt)
+├── parent_ui/              # Parentio — Ứng dụng desktop phụ huynh (PySide6)
+├── tests/                  # Bộ kiểm thử chuẩn hóa (requirements-test.txt, run_tests.ps1, unit/, integration/)
+├── report/                 # Báo cáo tổng hợp (FEATURES_SUMMARY.md, log_agent/server/ui)
+└── docs/                   # PRIVACY.md, THREATMODEL.md, AI_USAGE.md, api_contract_v1/v2.md
 ```
 
----
-
-## 7. Danh sách tài liệu nộp & tham chiếu
-
-- Chính sách quyền riêng tư (F3 & Nghị định 13/2023/NĐ-CP): [`docs/PRIVACY.md`](docs/PRIVACY.md)
-- Mô hình mối đe dọa STRIDE & OWASP ASVS (F5): [`docs/THREATMODEL.md`](docs/THREATMODEL.md)
-- Tuyên bố minh bạch sử dụng AI & phân công nhóm: [`docs/AI_USAGE.md`](docs/AI_USAGE.md)
-- Hợp đồng giao tiếp mạng v1 & Local IPC v2: [`docs/api_contract_v1.md`](docs/api_contract_v1.md) · [`docs/api_contract_v2.md`](docs/api_contract_v2.md)
-- Bảng tổng hợp tính năng & lệnh chạy thử: [`report/FEATURES_SUMMARY.md`](report/FEATURES_SUMMARY.md)
-- Nhật ký phát triển tổng hợp theo phân hệ: [`report/log_agent.txt`](report/log_agent.txt) · [`report/log_server.txt`](report/log_server.txt) · [`report/log_ui.txt`](report/log_ui.txt)
-- Hướng dẫn chuyên sâu từng phân hệ: [`agent/README.md`](agent/README.md) · [`server/README.md`](server/README.md)
+- Chính sách quyền riêng tư: [`docs/PRIVACY.md`](docs/PRIVACY.md) · Mô hình mối đe dọa: [`docs/THREATMODEL.md`](docs/THREATMODEL.md) · Tuyên bố AI: [`docs/AI_USAGE.md`](docs/AI_USAGE.md)
+- Hợp đồng API: [`docs/api_contract_v1.md`](docs/api_contract_v1.md) · [`docs/api_contract_v2.md`](docs/api_contract_v2.md) · Tổng hợp tính năng: [`report/FEATURES_SUMMARY.md`](report/FEATURES_SUMMARY.md)

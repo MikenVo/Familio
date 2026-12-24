@@ -15,6 +15,41 @@
 </head>
 <body>
   <div id="app" class="app-root">
+    <!-- Màn hình thiết lập tài khoản phụ huynh lần đầu (khi DB trống 0 tài khoản) -->
+    <main id="setup-view" class="login-shell hidden" aria-label="Thiết lập tài khoản phụ huynh lần đầu">
+      <section class="login-card">
+        <div class="brand-row">
+          <img src="/dashboard/assets/icon.svg" alt="Familio" class="brand-logo" width="44" height="44">
+          <div>
+            <h1 class="brand-title">Familio</h1>
+            <p class="brand-sub">Thiết lập tài khoản phụ huynh lần đầu</p>
+          </div>
+        </div>
+        <p class="login-note">Hệ thống đang ở trạng thái mới hoàn toàn. Tạo tài khoản phụ huynh duy nhất để bắt đầu quản lý gia đình.</p>
+        <form id="setup-form" class="stack-md" autocomplete="off">
+          <div class="field">
+            <label for="setup-name">Tên hiển thị của phụ huynh</label>
+            <input id="setup-name" name="display_name" type="text" required maxlength="100" placeholder="Ví dụ: Nguyễn Thị Lan">
+          </div>
+          <div class="field">
+            <label for="setup-email">Email quản trị</label>
+            <input id="setup-email" name="email" type="email" inputmode="email" required placeholder="ten@example.com">
+          </div>
+          <div class="field">
+            <label for="setup-password">Mật khẩu (tối thiểu 10 ký tự)</label>
+            <input id="setup-password" name="password" type="password" autocomplete="new-password" required minlength="10" placeholder="Ít nhất 10 ký tự">
+          </div>
+          <div class="field">
+            <label for="setup-confirm">Xác nhận mật khẩu</label>
+            <input id="setup-confirm" name="confirm" type="password" autocomplete="new-password" required minlength="10" placeholder="Nhập lại mật khẩu">
+          </div>
+          <div id="setup-error" class="alert alert-danger hidden" role="alert"></div>
+          <button id="setup-submit" type="submit" class="btn btn-primary btn-block">Tạo tài khoản &amp; Bắt đầu</button>
+        </form>
+        <p class="login-note">Thiết lập này chỉ thực hiện 1 lần duy nhất. Không có tài khoản mẫu mặc định.</p>
+      </section>
+    </main>
+
     <!-- Màn hình đăng nhập -->
     <main id="login-view" class="login-shell hidden" aria-label="Đăng nhập phụ huynh">
       <section class="login-card">
@@ -28,7 +63,7 @@
         <form id="login-form" class="stack-md" autocomplete="on">
           <div class="field">
             <label for="login-email">Email tài khoản</label>
-            <input id="login-email" name="email" type="email" inputmode="email" autocomplete="username" required placeholder="parent@familio.local">
+            <input id="login-email" name="email" type="email" inputmode="email" autocomplete="username" required placeholder="ten@example.com">
           </div>
           <div class="field">
             <label for="login-password">Mật khẩu</label>

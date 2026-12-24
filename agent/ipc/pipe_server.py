@@ -722,10 +722,11 @@ class IpcPipeServer:
                 raise
 
             self._running = True
+            pipe_leaf = self.pipe_name.rsplit("\\", 1)[-1]
             self._accept_thread = threading.Thread(
                 target=self._accept_loop,
                 args=(initial_handle,),
-                name=f"FamilioIpcAccept-{self.pipe_name.rsplit('\\', 1)[-1]}",
+                name=f"FamilioIpcAccept-{pipe_leaf}",
                 daemon=True,
             )
             self._accept_thread.start()

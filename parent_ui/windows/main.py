@@ -30,6 +30,13 @@ class ParentWindow(QMainWindow):
         self.add_page(self.login)
         if not self.is_live:
             self.login.demo.selected.connect(self.scenario)
+        else:
+            # Kiểm tra trạng thái thiết lập lần đầu (0 tài khoản -> hiện màn Thiết lập phụ huynh)
+            try:
+                if hasattr(self.client, "setup_status") and not self.client.setup_status():
+                    self.login.set_setup(True)
+            except ApiError:
+                pass
         self.login.submitted.connect(lambda: QTimer.singleShot(50 if self.is_live else 350, self.submit))
         self.clock = QTimer(self, interval=500)
         self.clock.timeout.connect(self.check_session)
@@ -76,13 +83,17 @@ class ParentWindow(QMainWindow):
         try:
             self.auth.submit(**fields, setup=form.setup)
         except ApiError as err:
+            if self.is_live and form.setup and err.code == "ALREADY_INITIALIZED":
+                form.set_setup(False)
             form.error(err)
             return
-        if form.setup:
+        if form.setup and not self.is_live:
             form.demo.choose(0)
             form.set_setup(False)
             form.message("Đã tạo tài khoản Demo. Hãy đăng nhập.", True)
             return
+        if form.setup and self.is_live:
+            form.set_setup(False)
         form.clear_secrets()
         self.dashboard = Dashboard(self.auth.state.current, FamilyState(self.client))
         self.dashboard.logout.connect(self.logout)

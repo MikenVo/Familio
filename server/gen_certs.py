@@ -232,10 +232,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--out-dir",
         default=None,
-        help="Thư mục đầu ra cho chứng chỉ (mặc định server/certs)",
+        help="Thư mục đầu ra cho chứng chỉ (mặc định .runtime/certs)",
     )
     args = parser.parse_args()
 
     target_ip = args.ip or get_lan_ip()
-    target_dir = Path(args.out_dir) if args.out_dir else (Path(__file__).parent / "certs")
+    target_dir = Path(args.out_dir) if args.out_dir else (Path(__file__).resolve().parent.parent / ".runtime" / "certs")
     generate_certs(target_ip, target_dir, keep_existing_ca=args.keep_ca)

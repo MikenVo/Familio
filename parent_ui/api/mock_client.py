@@ -98,6 +98,9 @@ class MockClient:
         self.security_event(email, "Đăng nhập thành công")
         return ParentSession(1, email, name, "parent", time.time() + lifetime, secrets.token_urlsafe())
 
+    def setup_status(self):
+        return True
+
     def logout(self):
         if self.active_email:
             self.families[self.active_email][2].clear()

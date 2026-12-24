@@ -582,10 +582,10 @@ def test_15_seed_empty_children_inline_enroll_rename_delete_and_idor(server_clie
     """Seed leaves children empty; inline enroll creates child + friendly device name; CRUD & IDOR enforced."""
     _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
 
-    # 1. Seeded DB must start with 0 hardcoded children (no hardcoded "Bé Minh")
+    # 1. Demo seed includes "Bé Minh"
     initial = server_client.get("/api/v1/web/children")
     assert initial.status_code == 200
-    assert initial.json()["children"] == []
+    assert any(c["name"] == "Bé Minh" for c in initial.json()["children"])
 
     # 2. Inline child creation + device display_name during enroll-code generation
     enrolled = _enroll_sample_device(
@@ -686,7 +686,8 @@ def test_15_seed_empty_children_inline_enroll_rename_delete_and_idor(server_clie
         headers={"X-CSRF-Token": csrf},
     )
     assert force_del.status_code == 200
-    assert server_client.get("/api/v1/web/children").json()["children"] == []
+    remaining_ids = [c["child_id"] for c in server_client.get("/api/v1/web/children").json()["children"]]
+    assert cid not in remaining_ids
 
 
 def test_16_reward_tasks_lifecycle_add_time_and_audit(server_client: TestClient) -> None:
@@ -812,4 +813,82 @@ def test_17_pause_mode_2_hours_lifecycle_expiry_and_audit(server_client: TestCli
     actions = {a["action"] for a in auds}
     assert "START_PAUSE" in actions
     assert "END_PAUSE" in actions
+
+
+def test_18_first_run_setup_empty_db_blocks_second_call_and_auto_creates_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real mode (empty DB) auto-creates nested DB parent dirs, setup-status=False -> setup-initial-parent works once then 409."""
+    nested_db = tmp_path / "deep" / "nested" / "server" / "real_mode.db"
+    assert not nested_db.parent.exists()
+    monkeypatch.setenv("OGK_DB_PATH", str(nested_db))
+    monkeypatch.setenv("OGK_JWT_SECRET", "unit_test_jwt_secret_key_32bytes_min_len")
+    monkeypatch.setenv("OGK_COOKIE_SECURE", "false")
+    srv_db.DB_PATH = nested_db
+    srv_seed.init_empty_db()
+    assert nested_db.is_file()
+
+    with TestClient(srv_main.app, base_url="https://testserver") as client:
+        # 1. Empty DB -> setup-status initialized == False
+        st = client.get("/api/v1/web/setup-status")
+        assert st.status_code == 200
+        assert st.json() == {"initialized": False}
+
+        # Verify 0 accounts, 0 children, 0 devices, 0 events, 0 tasks, 0 audit logs
+        with srv_db.get_connection() as conn:
+            for tbl in ("parents", "children", "devices", "events", "reward_tasks", "audit_logs"):
+                assert conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0
+
+        # 2. Short password (< 10 chars) rejected with 422
+        short = client.post(
+            "/api/v1/web/setup-initial-parent",
+            json={"display_name": "Mẹ Lan", "email": "lan@familio.local", "password": "short"},
+        )
+        assert short.status_code == 422
+
+        # 3. First valid setup succeeds, sets ogk_session cookie & returns csrf_token
+        ok = client.post(
+            "/api/v1/web/setup-initial-parent",
+            json={
+                "display_name": "Mẹ Lan",
+                "email": "lan@familio.local",
+                "password": "StrongPassword@2026!",
+            },
+        )
+        assert ok.status_code == 200, ok.text
+        data = ok.json()
+        assert data["initialized"] is True
+        assert data["email"] == "lan@familio.local"
+        assert data["full_name"] == "Mẹ Lan"
+        assert data["role"] == "parent"
+        assert data["csrf_token"]
+        assert "ogk_session=" in ok.headers.get("set-cookie", "").lower()
+
+        # setup-status is now True, and children list is completely empty
+        assert client.get("/api/v1/web/setup-status").json() == {"initialized": True}
+        assert client.get("/api/v1/web/children").json()["children"] == []
+
+        # 4. Second setup attempt MUST be blocked (409 ALREADY_INITIALIZED)
+        second = client.post(
+            "/api/v1/web/setup-initial-parent",
+            json={
+                "display_name": "Intruder",
+                "email": "hacker@familio.local",
+                "password": "AnotherPassword@2026!",
+            },
+        )
+        assert second.status_code in (403, 409)
+        assert second.json()["error_code"] == "ALREADY_INITIALIZED"
+
+
+def test_19_seed_demo_mode_has_be_minh_and_demo_accounts(server_client: TestClient) -> None:
+    """Demo mode (--demo) seeds parent@familio.local, child@familio.local, and Bé Minh profile."""
+    assert server_client.get("/api/v1/web/setup-status").json() == {"initialized": True}
+    login_data, _ = _login(server_client, "parent@familio.local", "Familio@2026!")
+    assert login_data["email"] == "parent@familio.local"
+    children = server_client.get("/api/v1/web/children").json()["children"]
+    be_minh = [c for c in children if c["name"] == "Bé Minh"]
+    assert len(be_minh) == 1
+    pol = server_client.get(f"/api/v1/web/children/{be_minh[0]['child_id']}/policy")
+    assert pol.status_code == 200
 

@@ -1,0 +1,38 @@
+# ============================================================================
+# Familio (OpenGuard Kids) — Unified Runtime Dependencies (Python 3.11, Windows)
+# Gộp toàn bộ phụ thuộc của OGK-Agent, OGK-Server, Child Tray UI và Parentio
+# vào 1 môi trường .venv duy nhất. Cài đặt bằng: .\setup.ps1
+# ============================================================================
+
+# --- OGK-Server (FastAPI + Uvicorn + WebSockets + Pydantic v2) ---
+fastapi==0.168.0
+starlette==1.10.0
+uvicorn[standard]==0.56.0
+websockets==17.4
+wsproto==1.2.0
+pydantic==2.14.4
+pydantic-core==2.50.5
+typing_extensions==4.16.0
+anyio==4.16.0
+python-dotenv==1.2.4
+PyYAML==6.0.4
+
+# --- Bảo mật, TLS/X.509 Pinning, JWT & HTTP Client ---
+cryptography==51.0.1
+PyJWT==2.15.1
+httpx==0.29.0
+httpcore==1.0.9
+h11==0.16.0
+
+# --- OGK-Agent (DNS Proxy, Process/Idle/Audio Monitor, Windows APIs) ---
+dnslib==0.9.26
+psutil==7.2.2
+pywin32==311; sys_platform == "win32"
+pycaw==20240210; sys_platform == "win32"
+comtypes==1.4.12; sys_platform == "win32"
+
+# --- Child Tray UI & Parentio Desktop (PySide6) ---
+PySide6==6.12.1
+PySide6-Addons==6.12.1
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1

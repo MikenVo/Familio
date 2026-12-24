@@ -358,3 +358,21 @@ def test_06_pause_resume_reward_add_time_and_child_name_ipc(tmp_path: Path) -> N
     finally:
         ipc.stop()
         storage.close()
+
+
+def test_07_local_storage_auto_creates_nested_parent_dirs_and_runtime_default(tmp_path: Path) -> None:
+    """LocalStorage auto-creates deeply nested parent directories and agent.config defaults into .runtime/agent."""
+    from agent import config as agent_config
+
+    nested_db = tmp_path / "deep" / "nested" / "agent_data" / "ogk_agent.db"
+    assert not nested_db.parent.exists()
+    storage = LocalStorage(db_path=nested_db)
+    try:
+        assert nested_db.is_file()
+        assert storage.get_sync_state() is not None
+    finally:
+        storage.close()
+
+    # Default DATA_DIR (when FAMILIO_DATA_DIR is not overridden) lives inside repo .runtime/agent
+    expected_runtime_agent = (Path(__file__).resolve().parents[2] / ".runtime" / "agent").resolve()
+    assert agent_config.DATA_DIR.resolve() == expected_runtime_agent

@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import inspect
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -144,16 +145,17 @@ class CommandDispatcher:
     @staticmethod
     def _is_production_data_path(target_path: Path | str | None) -> bool:
         """
-        Kiểm tra xem `target_path` có nằm trong thư mục dữ liệu thật của hệ thống
-        (`C:\\ProgramData\\Familio`) hay không.
-        Khi `safe_mode=True`, không xóa dữ liệu trong `C:\\ProgramData\\Familio`,
-        nhưng cho phép xóa bình thường trong thư mục test (`tmp_path`).
+        Kiểm tra xem `target_path` có nằm trong thư mục hệ thống `C:\\ProgramData\\Familio`
+        hay không. Khi `safe_mode=True`, không xóa dữ liệu trong `C:\\ProgramData\\Familio`,
+        nhưng cho phép xóa bình thường trong `.runtime/agent` và thư mục test (`tmp_path`).
         """
         if target_path is None:
             return False
         try:
             resolved_target = Path(target_path).resolve()
-            resolved_prod = Path(DATA_DIR).resolve()
+            resolved_prod = (
+                Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Familio"
+            ).resolve()
             return (
                 resolved_target == resolved_prod
                 or resolved_prod in resolved_target.parents

@@ -18,12 +18,17 @@ from .tray_icon import DashboardTray
 
 
 def _acquire_windows_lock(background: bool):
-    """Ensure a single Tray UI instance per Windows user session."""
+    """Ensure a single Tray UI instance per Windows user session (lock stored in .runtime/tray)."""
     if sys.platform != "win32":
         return None, True
-    directory = Path(
-        QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
-    )
+    if getattr(sys, "frozen", False):
+        directory = Path(
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+        )
+    else:
+        runtime_env = os.environ.get("FAMILIO_RUNTIME_DIR", "").strip()
+        base = Path(runtime_env) if runtime_env else (Path(__file__).resolve().parents[2] / ".runtime")
+        directory = base / "tray"
     directory.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(directory / "tray.lock"))
     if not lock.tryLock(0):

@@ -1192,6 +1192,107 @@ class WebUnlockDecisionRequest(BaseModel):
     note: str = Field(default="", max_length=200)
 
 
+class WebInitialParentSetupRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    display_name: str | None = Field(default=None, max_length=100)
+    full_name: str | None = Field(default=None, max_length=100)
+    password: str = Field(..., min_length=10, max_length=128)
+
+
+@app.get("/api/v1/web/setup-status")
+async def web_setup_status() -> dict[str, Any]:
+    """Kiểm tra hệ thống đã có tài khoản phụ huynh nào chưa (First-Run Setup)."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM parents").fetchone()
+        cnt = int(row["cnt"]) if row is not None else 0
+    return {"initialized": cnt > 0}
+
+
+@app.post("/api/v1/web/setup-initial-parent")
+async def web_setup_initial_parent(
+    body: WebInitialParentSetupRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    """
+    Thiết lập tài khoản phụ huynh duy nhất cho lần chạy đầu tiên (chế độ thật).
+    Chỉ hoạt động khi DB có đúng 0 tài khoản; mọi lần gọi sau lập tức trả HTTP 409.
+    """
+    import re as _re
+
+    email_norm = body.email.strip().lower()
+    if not _re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email_norm):
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "INVALID_EMAIL", "message": "Địa chỉ email chưa hợp lệ"},
+        )
+    display_name = (body.display_name or body.full_name or "").strip()
+    if not display_name:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "INVALID_DISPLAY_NAME", "message": "Vui lòng nhập tên hiển thị của phụ huynh"},
+        )
+    if len(body.password) < 10:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "PASSWORD_TOO_SHORT", "message": "Mật khẩu cần ít nhất 10 ký tự"},
+        )
+
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM parents").fetchone()
+        if cnt_row is not None and int(cnt_row["cnt"]) > 0:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error_code": "ALREADY_INITIALIZED",
+                    "message": "Hệ thống đã được thiết lập tài khoản phụ huynh.",
+                },
+            )
+        cur = conn.execute(
+            """
+            INSERT INTO parents (email, password_hash, full_name, role, created_at)
+            VALUES (?, ?, ?, 'parent', ?)
+            """,
+            (email_norm, hash_password_scrypt(body.password), display_name, now),
+        )
+        parent_id = int(cur.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, 'parent', NULL, 'INITIAL_PARENT_SETUP', ?, NULL, ?, ?)
+            """,
+            (
+                parent_id,
+                client_ip,
+                json.dumps({"email": email_norm, "full_name": display_name}, ensure_ascii=False),
+                now,
+            ),
+        )
+
+    session_id, csrf_token, expires_at = create_web_session(parent_id)
+    response.set_cookie(
+        key="ogk_session",
+        value=session_id,
+        httponly=True,
+        secure=_COOKIE_SECURE,
+        samesite="lax",
+        max_age=12 * 3600,
+    )
+    return {
+        "initialized": True,
+        "parent_id": parent_id,
+        "email": email_norm,
+        "full_name": display_name,
+        "display_name": display_name,
+        "role": "parent",
+        "csrf_token": csrf_token,
+        "expires_at": expires_at,
+    }
+
+
 @app.post("/api/v1/web/auth/login")
 async def web_login(body: WebLoginRequest, request: Request, response: Response) -> dict[str, Any]:
     client_ip = request.client.host if request.client else "unknown"

@@ -11,17 +11,20 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = (
     Path(os.environ["OGK_DB_PATH"])
     if os.environ.get("OGK_DB_PATH")
-    else Path(__file__).parent / "ogk_server.db"
+    else (REPO_ROOT / ".runtime" / "server" / "ogk_server.db")
 )
 
 
 @contextmanager
 def get_connection() -> Iterator[sqlite3.Connection]:
-    """Mở kết nối SQLite với chế độ WAL, tự động commit/rollback và đóng kết nối khi thoát."""
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    """Mở kết nối SQLite với chế độ WAL, tự động tạo thư mục cha, commit/rollback và đóng kết nối."""
+    db_file = Path(DB_PATH)
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_file, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")

@@ -43,7 +43,7 @@ from typing import Any
 
 from dnslib import A, AAAA, CNAME, QTYPE, RCODE, RR, SOA, DNSHeader, DNSQuestion, DNSRecord
 
-from agent.enforcer.screentime import DEFAULT_TMP_TEST_DIR
+from agent.config import DATA_DIR
 from agent.storage.db import LocalStorage
 
 # Đường dẫn mặc định tới kho phân loại tên miền sạch
@@ -51,8 +51,8 @@ DEFAULT_CATEGORIES_PATH: Path = (
     Path(__file__).resolve().parent.parent / "data" / "domain_categories.json"
 )
 
-# Đường dẫn mặc định lưu bản sao lưu DNS Windows khi chạy thật
-DEFAULT_DNS_BACKUP_PATH: Path = DEFAULT_TMP_TEST_DIR / "dns_backup.json"
+# Đường dẫn mặc định lưu bản sao lưu DNS Windows khi chạy thật (nằm trong .runtime/agent/)
+DEFAULT_DNS_BACKUP_PATH: Path = DATA_DIR / "dns_backup.json"
 
 # 6 nhóm tên miền chuẩn theo Hợp đồng 1
 VALID_CATEGORIES: tuple[str, ...] = (

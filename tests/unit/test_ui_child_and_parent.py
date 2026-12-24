@@ -622,3 +622,56 @@ def test_11_parent_ui_empty_state_inline_enroll_and_new_http_endpoints(qapp) -> 
         http.delete_task(11)
     finally:
         http.close()
+
+
+def test_12_parent_ui_first_run_setup_flow(qapp) -> None:
+    """ParentWindow opens in First-Run Setup when setup-status=False; HttpClient.setup_initial_parent works once then 409."""
+    from parent_ui.api.http_client import HttpClient
+    from parent_ui.models import ApiError
+    from parent_ui.windows.main import ParentWindow
+
+    initialized = {"done": False}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/api/v1/web/setup-status":
+            return httpx.Response(200, json={"initialized": initialized["done"]})
+        if p == "/api/v1/web/setup-initial-parent":
+            if initialized["done"]:
+                return httpx.Response(
+                    409,
+                    json={"error_code": "ALREADY_INITIALIZED", "message": "Already initialized"},
+                )
+            initialized["done"] = True
+            return httpx.Response(
+                200,
+                json={
+                    "initialized": True,
+                    "parent_id": 1,
+                    "email": "lan@familio.local",
+                    "full_name": "Mẹ Lan",
+                    "role": "parent",
+                    "csrf_token": "csrf-init-1",
+                    "expires_at": 9999999999,
+                },
+                headers={"Set-Cookie": "ogk_session=init-sess; Path=/"},
+            )
+        return httpx.Response(404, json={"error_code": "NOT_FOUND"})
+
+    http = HttpClient("https://127.0.0.1:8443", transport=httpx.MockTransport(_handler))
+    win = ParentWindow(client=http)
+    try:
+        assert http.setup_status() is False
+        assert win.login.setup is True
+        assert "lần đầu" in win.login.title.text().lower()
+
+        sess = http.setup_initial_parent("Mẹ Lan", "lan@familio.local", "StrongPassword@2026!")
+        assert sess.email == "lan@familio.local"
+        assert sess.full_name == "Mẹ Lan"
+        assert http.setup_status() is True
+
+        with pytest.raises(ApiError) as exc:
+            http.setup_initial_parent("Other", "other@familio.local", "StrongPassword@2026!")
+        assert exc.value.code == "ALREADY_INITIALIZED"
+    finally:
+        win.close()

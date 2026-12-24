@@ -25,7 +25,7 @@ import websockets
 from agent.main import FamilioAgentDaemon
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SERVER_VENV_PYTHON = REPO_ROOT / ".server-venv" / "Scripts" / "python.exe"
+VENV_PYTHON = REPO_ROOT / ".venv" / "Scripts" / "python.exe"
 
 
 def _find_free_port() -> int:
@@ -77,7 +77,7 @@ def live_stack(tmp_path_factory: pytest.TempPathFactory):
     certs_dir.mkdir(parents=True, exist_ok=True)
     agent_dir.mkdir(parents=True, exist_ok=True)
 
-    server_py = str(SERVER_VENV_PYTHON if SERVER_VENV_PYTHON.exists() else Path(sys.executable))
+    server_py = str(VENV_PYTHON if VENV_PYTHON.exists() else Path(sys.executable))
     db_path = base_dir / "server.db"
     port = _find_free_port()
     base_url = f"https://127.0.0.1:{port}"
@@ -99,9 +99,9 @@ def live_stack(tmp_path_factory: pytest.TempPathFactory):
     ]
     subprocess.run(gen_cmd, cwd=str(REPO_ROOT), env=env, check=True, capture_output=True, text=True)
 
-    # 2. Seed SQLite DB
+    # 2. Seed demo SQLite DB (--demo)
     subprocess.run(
-        [server_py, "server/seed.py"],
+        [server_py, "server/seed.py", "--demo"],
         cwd=str(REPO_ROOT),
         env=env,
         check=True,
@@ -223,9 +223,9 @@ def test_01_scenario_enrollment_and_identity(live_stack: dict[str, Any]) -> None
     csrf: str = live_stack["csrf"]
     ipc_port: int = live_stack["ipc_port"]
 
-    # Seeded DB starts with 0 hardcoded children
+    # Demo seed (--demo) includes "Bé Minh"
     init_children = http.get("/api/v1/web/children").json()["children"]
-    assert init_children == []
+    assert any(c["name"] == "Bé Minh" for c in init_children)
 
     # Create child inline during enroll-code generation with friendly device display_name
     code_resp = http.post(

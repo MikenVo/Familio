@@ -1,43 +1,45 @@
 ﻿<#
 .SYNOPSIS
-    Khởi chạy đồng bộ toàn bộ 4 phân hệ Familio (Server HTTPS, Agent, Child Tray UI, Parentio) chỉ bằng 1 lệnh.
+    Khởi chạy hệ thống Familio theo vai trò (-Role All | Server | Child) bằng duy nhất môi trường .venv (Python 3.11).
 
 .DESCRIPTION
-    - Chế độ thật (yêu cầu Run as Administrator):
-        .\run_familio.ps1
-      Chạy khóa máy thật (LockWorkStation), chặn ứng dụng thật, DNS Proxy thật tại 127.0.0.1:53
-      (tự động khôi phục DNS gốc của Windows khi nhấn Ctrl+C hoặc thoát).
+    - Chế độ thật (mặc định, DB trống 100% — tự thiết lập tài khoản phụ huynh lần đầu):
+        .\run_familio.ps1                     # Chạy cả 4 phân hệ (cần Run as Administrator)
+        .\run_familio.ps1 -Role Server -Lan   # Chỉ chạy máy chủ + Web Dashboard (không cần Admin)
+        .\run_familio.ps1 -Role Child -ServerUrl https://192.168.1.50:8443 -CertPath .\root_ca.crt -PinPath .\root_ca_sha256.txt
 
-    - Chế độ an toàn (Demo, không cần quyền Admin):
+    - Chế độ Safe Mode (Demo an toàn, có sẵn tài khoản mẫu & hồ sơ Bé Minh, không cần Admin):
         .\run_familio.ps1 -SafeMode
-      Chạy đồng hồ thật, đồng bộ thật, thông báo 2 chiều thật; không khóa máy thật, không sửa DNS Windows,
-      không đóng tiến trình thật (DNS cổng an toàn 15353).
+        .\run_familio.ps1 -SafeMode -Lan -Fresh
+        .\run_familio.ps1 -SafeMode -Lan -CloudflareUrl "https://abc.trycloudflare.com"
 
-    - Chế độ LAN Wi-Fi cho điện thoại (OPPO Reno 12, iPhone 14, OPPO Reno 14 Pro):
-        .\run_familio.ps1 -SafeMode -Lan
-        .\run_familio.ps1 -SafeMode -Lan -LanIp 192.168.1.50
-      Giữ nguyên Root CA sẵn có, ký lại server.crt có SAN chứa cả 127.0.0.1 và IP LAN,
-      mở Web Dashboard tại https://<LAN_IP>:8443/dashboard và tải chứng chỉ công khai tại /ca.crt.
-
-    - Làm sạch dữ liệu runtime (tạo lại DB & trạng thái Agent sạch):
-        .\run_familio.ps1 -SafeMode -Fresh
+    - Làm sạch dữ liệu phiên chạy (-Fresh):
+        Xóa dữ liệu runtime của vai trò đang chạy trong .runtime\ nhưng giữ nguyên Root CA
+        (truyền thêm -RegenCa nếu muốn tạo lại Root CA mới hoàn toàn).
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet("All", "Server", "Child")]
+    [string]$Role = "All",
     [switch]$SafeMode,
     [switch]$Fresh,
+    [switch]$RegenCa,
     [switch]$Lan,
     [string]$LanIp = "",
+    [string]$CloudflareUrl = "",
+    [string]$ServerUrl = "",
+    [string]$CertPath = "",
+    [string]$PinPath = "",
     [int]$ServerPort = 8443,
     [int]$IpcPort = 47890,
     [int]$SafeDnsPort = 15353
 )
 
+Set-Location $PSScriptRoot
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $RootDir
+$RootDir = $PSScriptRoot
 
 function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -45,25 +47,26 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Resolve-AgentPython {
-    if ($env:FAMILIO_AGENT_PYTHON -and (Test-Path $env:FAMILIO_AGENT_PYTHON)) {
-        return $env:FAMILIO_AGENT_PYTHON
-    }
-    $candidates = @(
-        (Join-Path $env:USERPROFILE "miniconda3\python.exe"),
-        (Join-Path $env:USERPROFILE "anaconda3\python.exe"),
-        "C:\ProgramData\miniconda3\python.exe"
-    )
-    foreach ($cand in $candidates) {
-        if ($cand -and (Test-Path $cand)) {
-            return $cand
+function Normalize-OriginUrl {
+    param([string]$RawUrl)
+    if (-not $RawUrl -or -not $RawUrl.Trim()) { return "" }
+    $clean = $RawUrl.Trim()
+    # Cắt bỏ query string (?fbclid=...) và fragment (#...) trước khi parse URI
+    $qIdx = $clean.IndexOf("?")
+    if ($qIdx -ge 0) { $clean = $clean.Substring(0, $qIdx) }
+    $hIdx = $clean.IndexOf("#")
+    if ($hIdx -ge 0) { $clean = $clean.Substring(0, $hIdx) }
+    $clean = $clean.TrimEnd("/")
+    try {
+        $uri = [System.Uri]$clean
+        if ($uri.Scheme -in @("http", "https") -and $uri.Host) {
+            if ($uri.IsDefaultPort) {
+                return "$($uri.Scheme)://$($uri.Host)"
+            }
+            return "$($uri.Scheme)://$($uri.Host):$($uri.Port)"
         }
-    }
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) {
-        return $cmd.Source
-    }
-    throw "Không tìm thấy Python cho Agent (Miniconda base). Hãy cài đặt Miniconda hoặc đặt biến môi trường FAMILIO_AGENT_PYTHON."
+    } catch {}
+    return $clean
 }
 
 function Resolve-LanIpv4 {
@@ -122,134 +125,175 @@ function Stop-ProcessTree {
     }
 }
 
+$RunServer = $Role -in @("All", "Server")
+$RunChild  = $Role -in @("All", "Child")
+$RunParentUi = $Role -eq "All"
 $IsAdmin = Test-IsAdministrator
 
-if (-not $SafeMode -and -not $IsAdmin) {
+if ($RunChild -and -not $SafeMode -and -not $IsAdmin) {
     Write-Host ""
     Write-Host "[YÊU CẦU QUYỀN ADMINISTRATOR]" -ForegroundColor Red
-    Write-Host "Chế độ chạy thật (.\run_familio.ps1) cần quyền Administrator để:" -ForegroundColor Yellow
+    Write-Host "Chế độ chạy thật cho máy trẻ (-Role $Role) cần quyền Administrator để:" -ForegroundColor Yellow
     Write-Host "  1. Tạo Windows Named Pipe chuẩn bảo mật (\\.\pipe\FamilioAgent)."
     Write-Host "  2. Lắng nghe DNS Proxy thật tại 127.0.0.1:53 và khôi phục DNS Windows khi thoát."
     Write-Host "  3. Khóa màn hình và kiểm soát tiến trình thật trên hệ thống."
     Write-Host ""
-    Write-Host "Hướng dẫn: Mở PowerShell bằng 'Run as Administrator', sau đó chạy lại .\run_familio.ps1" -ForegroundColor Cyan
-    Write-Host "Hoặc chạy chế độ an toàn không cần Admin: .\run_familio.ps1 -SafeMode" -ForegroundColor Green
+    Write-Host "Hướng dẫn: Mở PowerShell bằng 'Run as Administrator', sau đó chạy lại lệnh." -ForegroundColor Cyan
+    Write-Host "Hoặc chạy chế độ demo an toàn không cần Admin: .\run_familio.ps1 -Role $Role -SafeMode" -ForegroundColor Green
     Write-Host ""
     exit 1
 }
 
-$ServerPython = Join-Path $RootDir ".server-venv\Scripts\python.exe"
-$UiPython = Join-Path $RootDir ".venv\Scripts\python.exe"
-$AgentPython = Resolve-AgentPython
-
-if (-not (Test-Path $ServerPython)) {
-    throw "Thiếu môi trường Server (.server-venv). Hãy tạo .server-venv và cài server\requirements.txt."
-}
-if (-not (Test-Path $UiPython)) {
-    throw "Thiếu môi trường UI (.venv Python 3.11). Hãy tạo .venv và cài agent\tray_ui\requirements.txt + parent_ui\requirements.txt."
+$VenvPython = Join-Path $RootDir ".venv\Scripts\python.exe"
+if (-not (Test-Path $VenvPython)) {
+    Write-Host "[LỖI] Chưa tìm thấy môi trường .venv tại: $VenvPython" -ForegroundColor Red
+    Write-Host "Hãy chạy 1 lệnh cài đặt trước: .\setup.ps1" -ForegroundColor Cyan
+    exit 1
 }
 
 $RuntimeDir = Join-Path $RootDir ".runtime"
-$CertsDir = Join-Path $RuntimeDir "certs"
-$AgentDir = Join-Path $RuntimeDir "agent"
-$LogsDir = Join-Path $RuntimeDir "logs"
+$CertsDir   = Join-Path $RuntimeDir "certs"
+$ServerDir  = Join-Path $RuntimeDir "server"
+$AgentDir   = Join-Path $RuntimeDir "agent"
+$TrayDir    = Join-Path $RuntimeDir "tray"
+$LogsDir    = Join-Path $RuntimeDir "logs"
 
 if ($Fresh -and (Test-Path $RuntimeDir)) {
-    Write-Host "[FRESH] Đang dọn dữ liệu runtime cũ tại .runtime\..." -ForegroundColor Yellow
-    Remove-Item -Recurse -Force $RuntimeDir
+    Write-Host "[FRESH] Đang dọn dữ liệu runtime cũ cho vai trò '$Role'..." -ForegroundColor Yellow
+    if ($RunServer) {
+        if (Test-Path $ServerDir) { Remove-Item -Recurse -Force $ServerDir }
+        Get-ChildItem -Path $RuntimeDir -Filter "server.db*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+    if ($RunChild) {
+        if (Test-Path $AgentDir) { Remove-Item -Recurse -Force $AgentDir }
+        if (Test-Path $TrayDir)  { Remove-Item -Recurse -Force $TrayDir }
+    }
+    if (Test-Path $LogsDir) { Remove-Item -Recurse -Force $LogsDir }
+    if ($RegenCa -and (Test-Path $CertsDir)) {
+        Write-Host "[FRESH + REGEN-CA] Đang xóa Root CA & chứng chỉ cũ để tạo mới..." -ForegroundColor Yellow
+        Remove-Item -Recurse -Force $CertsDir
+    }
 }
 
-New-Item -ItemType Directory -Force -Path $RuntimeDir, $CertsDir, $AgentDir, $LogsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $RuntimeDir, $CertsDir, $ServerDir, $AgentDir, $TrayDir, $LogsDir | Out-Null
 
-$ServerCert = Join-Path $CertsDir "server.crt"
-$ServerKey = Join-Path $CertsDir "server.key"
-$RootCaCert = Join-Path $CertsDir "root_ca.crt"
-$RootCaPin = Join-Path $CertsDir "root_ca_sha256.txt"
-$ServerDb = Join-Path $RuntimeDir "server.db"
-$AgentDb = Join-Path $AgentDir "agent.db"
-$DpapiPath = Join-Path $AgentDir "creds.dpapi"
+$ServerCert    = Join-Path $CertsDir "server.crt"
+$ServerKey     = Join-Path $CertsDir "server.key"
+$RootCaCert    = Join-Path $CertsDir "root_ca.crt"
+$RootCaPin     = Join-Path $CertsDir "root_ca_sha256.txt"
+$ServerDb      = Join-Path $ServerDir "ogk_server.db"
+$AgentDb       = Join-Path $AgentDir "ogk_agent.db"
+$DpapiPath     = Join-Path $AgentDir "auth_credentials.dpapi"
 $DnsBackupPath = Join-Path $AgentDir "dns_backup.json"
-$ServerUrl = "https://127.0.0.1:$ServerPort"
+
+$NormalizedCfUrl = Normalize-OriginUrl -RawUrl $CloudflareUrl
+$LocalServerUrl  = "https://127.0.0.1:$ServerPort"
+$TargetServerUrl = if ($ServerUrl -and $ServerUrl.Trim()) { Normalize-OriginUrl -RawUrl $ServerUrl } else { $LocalServerUrl }
+$TargetCertPath  = if ($CertPath -and $CertPath.Trim()) { (Resolve-Path $CertPath).Path } else { $RootCaCert }
+$TargetPinPath   = if ($PinPath -and $PinPath.Trim()) { (Resolve-Path $PinPath).Path } else { $RootCaPin }
 
 $ResolvedLanIp = ""
 $BindHost = "127.0.0.1"
 $CertTargetIp = "127.0.0.1"
 
-if ($Lan) {
-    $ResolvedLanIp = Resolve-LanIpv4 -RequestedIp $LanIp -PythonExe $ServerPython
-    $BindHost = "0.0.0.0"
-    $CertTargetIp = $ResolvedLanIp
-}
+if ($RunServer) {
+    if ($Lan) {
+        $ResolvedLanIp = Resolve-LanIpv4 -RequestedIp $LanIp -PythonExe $VenvPython
+        $BindHost = "0.0.0.0"
+        $CertTargetIp = $ResolvedLanIp
+    }
 
-$needCertGen = -not ((Test-Path $ServerCert) -and (Test-Path $ServerKey) -and (Test-Path $RootCaCert) -and (Test-Path $RootCaPin))
-if (-not $needCertGen -and $Lan) {
-    & $ServerPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import cert_has_ip; sys.exit(0 if (cert_has_ip(Path(r'$ServerCert'), '127.0.0.1') and cert_has_ip(Path(r'$ServerCert'), '$CertTargetIp')) else 1)"
-    if ($LASTEXITCODE -ne 0) {
-        $needCertGen = $true
+    $needCertGen = -not ((Test-Path $ServerCert) -and (Test-Path $ServerKey) -and (Test-Path $RootCaCert) -and (Test-Path $RootCaPin))
+    if (-not $needCertGen -and $Lan) {
+        & $VenvPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import cert_has_ip; sys.exit(0 if (cert_has_ip(Path(r'$ServerCert'), '127.0.0.1') and cert_has_ip(Path(r'$ServerCert'), '$CertTargetIp')) else 1)"
+        if ($LASTEXITCODE -ne 0) {
+            $needCertGen = $true
+        }
+    }
+
+    if ($needCertGen) {
+        $keepFlag = if ((-not $RegenCa) -and (Test-Path $RootCaCert) -and (Test-Path (Join-Path $CertsDir "root_ca.key"))) { "True" } else { "False" }
+        Write-Host "[CERT] Đang sinh/cập nhật chứng chỉ TLS 1.2+ (SAN: 127.0.0.1$(if ($Lan -and $CertTargetIp -ne '127.0.0.1') { ", $CertTargetIp" }))..." -ForegroundColor Cyan
+        & $VenvPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import generate_certs; generate_certs('$CertTargetIp', Path(r'$CertsDir'), keep_existing_ca=$keepFlag)"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Không thể sinh chứng chỉ TLS tại $CertsDir."
+        }
+    }
+
+    $env:OGK_DB_PATH = $ServerDb
+    if (-not $env:OGK_JWT_SECRET) {
+        $env:OGK_JWT_SECRET = "familio_runtime_jwt_secret_key_min_32_bytes_2026"
+    }
+    $env:OGK_COOKIE_SECURE = "true"
+
+    $corsList = @(
+        "https://127.0.0.1:$ServerPort",
+        "https://localhost:$ServerPort"
+    )
+    if ($Lan -and $ResolvedLanIp) {
+        $corsList += "https://${ResolvedLanIp}:$ServerPort"
+    }
+    if ($NormalizedCfUrl) {
+        $corsList += $NormalizedCfUrl
+    }
+    $env:OGK_CORS_ORIGINS = ($corsList | Select-Object -Unique) -join ","
+
+    if ($Lan -or $NormalizedCfUrl) {
+        $env:OGK_ALLOW_CA_DOWNLOAD = "1"
+        $env:OGK_ROOT_CA_PATH = $RootCaCert
+    } else {
+        $env:OGK_ALLOW_CA_DOWNLOAD = "0"
+        $env:OGK_ROOT_CA_PATH = ""
+    }
+
+    if (-not (Test-Path $ServerDb)) {
+        if ($SafeMode) {
+            Write-Host "[DB] Đang khởi tạo cơ sở dữ liệu DEMO (--demo, có hồ sơ Bé Minh) tại .runtime\server\ogk_server.db..." -ForegroundColor Cyan
+            & $VenvPython (Join-Path $RootDir "server\seed.py") "--demo"
+        } else {
+            Write-Host "[DB] Đang khởi tạo cơ sở dữ liệu TRỐNG (chế độ thật — 0 tài khoản, 0 hồ sơ) tại .runtime\server\ogk_server.db..." -ForegroundColor Cyan
+            & $VenvPython (Join-Path $RootDir "server\seed.py")
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "Khởi tạo cơ sở dữ liệu (server\seed.py) thất bại."
+        }
     }
 }
 
-if ($needCertGen) {
-    $keepFlag = if ((Test-Path $RootCaCert) -and (Test-Path (Join-Path $CertsDir "root_ca.key"))) { "True" } else { "False" }
-    Write-Host "[1/5] Đang sinh/cập nhật chứng chỉ TLS 1.2+ (SAN: 127.0.0.1$(if ($Lan -and $CertTargetIp -ne '127.0.0.1') { ", $CertTargetIp" }))..." -ForegroundColor Cyan
-    & $ServerPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import generate_certs; generate_certs('$CertTargetIp', Path(r'$CertsDir'), keep_existing_ca=$keepFlag)"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Không thể sinh chứng chỉ TLS tại $CertsDir."
-    }
-}
-
-$env:OGK_DB_PATH = $ServerDb
-if (-not $env:OGK_JWT_SECRET) {
-    $env:OGK_JWT_SECRET = "familio_runtime_jwt_secret_key_min_32_bytes_2026"
-}
-$env:OGK_COOKIE_SECURE = "true"
-if ($Lan) {
-    $env:OGK_CORS_ORIGINS = "https://127.0.0.1:$ServerPort,https://localhost:$ServerPort,https://${ResolvedLanIp}:$ServerPort"
-    $env:OGK_ALLOW_CA_DOWNLOAD = "1"
-    $env:OGK_ROOT_CA_PATH = $RootCaCert
-} else {
-    $env:OGK_ALLOW_CA_DOWNLOAD = "0"
-    $env:OGK_ROOT_CA_PATH = ""
-}
-
-if (-not (Test-Path $ServerDb)) {
-    Write-Host "[2/5] Đang khởi tạo cơ sở dữ liệu mẫu tại .runtime\server.db..." -ForegroundColor Cyan
-    & $ServerPython (Join-Path $RootDir "server\seed.py")
-    if ($LASTEXITCODE -ne 0) {
-        throw "Khởi tạo dữ liệu mẫu (server\seed.py) thất bại."
-    }
-}
+$env:FAMILIO_RUNTIME_DIR = $RuntimeDir
+$env:FAMILIO_DATA_DIR    = $AgentDir
 
 $IpcMode = if ($SafeMode -and -not $IsAdmin) { "tcp" } else { "pipe" }
-$ModeLabel = if ($SafeMode) { "SAFE MODE (Demo an toàn)" } else { "REAL MODE (Thực thi thật)" }
-if ($Lan) { $ModeLabel = "$ModeLabel + LAN ($ResolvedLanIp)" }
+$ModeLabel = if ($SafeMode) { "SAFE MODE (Demo an toàn — có Bé Minh)" } else { "REAL MODE (Chế độ thật — DB trống)" }
+if ($Lan -and $ResolvedLanIp) { $ModeLabel = "$ModeLabel + LAN ($ResolvedLanIp)" }
+if ($NormalizedCfUrl) { $ModeLabel = "$ModeLabel + Cloudflare" }
 
-$ServerProc = $null
-$AgentProc = $null
-$ChildUiProc = $null
+$ServerProc   = $null
+$AgentProc    = $null
+$ChildUiProc  = $null
 $ParentUiProc = $null
 
 try {
-    Write-Host "[3/5] Đang khởi động OGK-Server HTTPS tại https://${BindHost}:$ServerPort..." -ForegroundColor Cyan
-    $serverOutLog = Join-Path $LogsDir "server.out.log"
-    $serverErrLog = Join-Path $LogsDir "server.err.log"
-    $serverArgs = @(
-        "-m", "uvicorn", "main:app",
-        "--app-dir", "server",
-        "--host", $BindHost,
-        "--port", "$ServerPort",
-        "--ssl-certfile", $ServerCert,
-        "--ssl-keyfile", $ServerKey,
-        "--ws-ping-interval", "30",
-        "--ws-ping-timeout", "10"
-    )
-    $ServerProc = Start-Process -FilePath $ServerPython -ArgumentList $serverArgs `
-        -WorkingDirectory $RootDir -NoNewWindow -PassThru `
-        -RedirectStandardOutput $serverOutLog -RedirectStandardError $serverErrLog
+    if ($RunServer) {
+        Write-Host "[SERVER] Đang khởi động OGK-Server HTTPS tại https://${BindHost}:$ServerPort..." -ForegroundColor Cyan
+        $serverOutLog = Join-Path $LogsDir "server.out.log"
+        $serverErrLog = Join-Path $LogsDir "server.err.log"
+        $serverArgs = @(
+            "-m", "uvicorn", "main:app",
+            "--app-dir", "server",
+            "--host", $BindHost,
+            "--port", "$ServerPort",
+            "--ssl-certfile", $ServerCert,
+            "--ssl-keyfile", $ServerKey,
+            "--ws-ping-interval", "30",
+            "--ws-ping-timeout", "10"
+        )
+        $ServerProc = Start-Process -FilePath $VenvPython -ArgumentList $serverArgs `
+            -WorkingDirectory $RootDir -NoNewWindow -PassThru `
+            -RedirectStandardOutput $serverOutLog -RedirectStandardError $serverErrLog
 
-    # Chờ GET /health trả HTTP 200 trước khi bật Agent
-    $healthy = $false
-    $healthProbe = @'
+        $healthy = $false
+        $healthProbe = @'
 import ssl, sys, urllib.request
 try:
     ctx = ssl.create_default_context(cafile=sys.argv[2])
@@ -258,115 +302,138 @@ try:
 except Exception:
     sys.exit(1)
 '@
-    for ($i = 0; $i -lt 40; $i++) {
-        if ($ServerProc.HasExited) {
-            $errText = if (Test-Path $serverErrLog) { Get-Content $serverErrLog -Raw } else { "" }
-            throw "OGK-Server dừng sớm (exit $($ServerProc.ExitCode)). Chi tiết:`n$errText"
+        for ($i = 0; $i -lt 40; $i++) {
+            if ($ServerProc.HasExited) {
+                $errText = if (Test-Path $serverErrLog) { Get-Content $serverErrLog -Raw } else { "" }
+                throw "OGK-Server dừng sớm (exit $($ServerProc.ExitCode)). Chi tiết:`n$errText"
+            }
+            $healthProbe | & $VenvPython - "$LocalServerUrl/health" "$RootCaCert"
+            if ($LASTEXITCODE -eq 0) {
+                $healthy = $true
+                break
+            }
+            Start-Sleep -Milliseconds 300
         }
-        $healthProbe | & $ServerPython - "$ServerUrl/health" "$RootCaCert"
-        if ($LASTEXITCODE -eq 0) {
-            $healthy = $true
-            break
+        if (-not $healthy) {
+            throw "OGK-Server không phản hồi /health sau 12 giây. Kiểm tra log tại $serverErrLog."
         }
-        Start-Sleep -Milliseconds 300
-    }
-    if (-not $healthy) {
-        throw "OGK-Server không phản hồi /health sau 12 giây. Kiểm tra log tại $serverErrLog."
-    }
-    Write-Host "      -> OGK-Server sẵn sàng (/health = 200 OK, PID $($ServerProc.Id))." -ForegroundColor Green
-
-    Write-Host "[4/5] Đang khởi động Familio Agent ($ModeLabel | IPC=$IpcMode)..." -ForegroundColor Cyan
-    $agentOutLog = Join-Path $LogsDir "agent.out.log"
-    $agentErrLog = Join-Path $LogsDir "agent.err.log"
-    $agentArgs = @(
-        "-m", "agent.main",
-        "--server", $ServerUrl,
-        "--ipc-mode", $IpcMode,
-        "--ipc-port", "$IpcPort",
-        "--interval", "15",
-        "--db-path", $AgentDb,
-        "--dpapi-path", $DpapiPath,
-        "--cert-path", $RootCaCert,
-        "--pin-path", $RootCaPin,
-        "--dns-backup-path", $DnsBackupPath
-    )
-    if ($SafeMode) {
-        $agentArgs += @("--safe-mode", "--dns-port", "$SafeDnsPort")
-    } else {
-        $agentArgs += @("--dns-port", "53")
+        Write-Host "         -> OGK-Server sẵn sàng (/health = 200 OK, PID $($ServerProc.Id))." -ForegroundColor Green
     }
 
-    $AgentProc = Start-Process -FilePath $AgentPython -ArgumentList $agentArgs `
-        -WorkingDirectory $RootDir -NoNewWindow -PassThru `
-        -RedirectStandardOutput $agentOutLog -RedirectStandardError $agentErrLog
+    if ($RunChild) {
+        Write-Host "[AGENT] Đang khởi động Familio Agent (Server=$TargetServerUrl | IPC=$IpcMode)..." -ForegroundColor Cyan
+        $agentOutLog = Join-Path $LogsDir "agent.out.log"
+        $agentErrLog = Join-Path $LogsDir "agent.err.log"
+        $agentArgs = @(
+            "-m", "agent.main",
+            "--server", $TargetServerUrl,
+            "--ipc-mode", $IpcMode,
+            "--ipc-port", "$IpcPort",
+            "--interval", "15",
+            "--db-path", $AgentDb,
+            "--dpapi-path", $DpapiPath,
+            "--cert-path", $TargetCertPath,
+            "--pin-path", $TargetPinPath,
+            "--dns-backup-path", $DnsBackupPath
+        )
+        if ($SafeMode) {
+            $agentArgs += @("--safe-mode", "--dns-port", "$SafeDnsPort")
+        } else {
+            $agentArgs += @("--dns-port", "53")
+        }
 
-    Start-Sleep -Seconds 2
-    if ($AgentProc.HasExited) {
-        $aErr = if (Test-Path $agentErrLog) { Get-Content $agentErrLog -Raw } else { "" }
-        throw "Familio Agent dừng sớm (exit $($AgentProc.ExitCode)). Chi tiết:`n$aErr"
+        $AgentProc = Start-Process -FilePath $VenvPython -ArgumentList $agentArgs `
+            -WorkingDirectory $RootDir -NoNewWindow -PassThru `
+            -RedirectStandardOutput $agentOutLog -RedirectStandardError $agentErrLog
+
+        Start-Sleep -Seconds 2
+        if ($AgentProc.HasExited) {
+            $aErr = if (Test-Path $agentErrLog) { Get-Content $agentErrLog -Raw } else { "" }
+            throw "Familio Agent dừng sớm (exit $($AgentProc.ExitCode)). Chi tiết:`n$aErr"
+        }
+        Write-Host "         -> Familio Agent sẵn sàng (PID $($AgentProc.Id))." -ForegroundColor Green
+
+        $env:FAMILIO_IPC_MODE   = $IpcMode
+        $env:FAMILIO_IPC_PORT   = "$IpcPort"
+        $env:FAMILIO_SERVER_URL = $TargetServerUrl
+        $env:FAMILIO_CA_CERT    = $TargetCertPath
+
+        Write-Host "[UI] Đang khởi động Child Tray UI..." -ForegroundColor Cyan
+        $childOutLog = Join-Path $LogsDir "child_ui.out.log"
+        $childErrLog = Join-Path $LogsDir "child_ui.err.log"
+        $ChildUiProc = Start-Process -FilePath $VenvPython -ArgumentList @("-m", "agent.tray_ui", "--agent") `
+            -WorkingDirectory $RootDir -PassThru `
+            -RedirectStandardOutput $childOutLog -RedirectStandardError $childErrLog
     }
-    Write-Host "      -> Familio Agent sẵn sàng (PID $($AgentProc.Id))." -ForegroundColor Green
 
-    Write-Host "[5/5] Đang khởi động Child Tray UI và Parentio..." -ForegroundColor Cyan
-    $env:FAMILIO_IPC_MODE = $IpcMode
-    $env:FAMILIO_IPC_PORT = "$IpcPort"
-    $env:FAMILIO_SERVER_URL = $ServerUrl
-    $env:FAMILIO_CA_CERT = $RootCaCert
-
-    $childOutLog = Join-Path $LogsDir "child_ui.out.log"
-    $childErrLog = Join-Path $LogsDir "child_ui.err.log"
-    $ChildUiProc = Start-Process -FilePath $UiPython -ArgumentList @("-m", "agent.tray_ui", "--agent") `
-        -WorkingDirectory $RootDir -PassThru `
-        -RedirectStandardOutput $childOutLog -RedirectStandardError $childErrLog
-
-    $parentOutLog = Join-Path $LogsDir "parent_ui.out.log"
-    $parentErrLog = Join-Path $LogsDir "parent_ui.err.log"
-    $ParentUiProc = Start-Process -FilePath $UiPython -ArgumentList @(
-        "-m", "parent_ui",
-        "--server", $ServerUrl,
-        "--ca-cert", $RootCaCert
-    ) -WorkingDirectory $RootDir -PassThru `
-        -RedirectStandardOutput $parentOutLog -RedirectStandardError $parentErrLog
+    if ($RunParentUi) {
+        $env:FAMILIO_SERVER_URL = $LocalServerUrl
+        $env:FAMILIO_CA_CERT    = $RootCaCert
+        Write-Host "[UI] Đang khởi động Parentio Desktop..." -ForegroundColor Cyan
+        $parentOutLog = Join-Path $LogsDir "parent_ui.out.log"
+        $parentErrLog = Join-Path $LogsDir "parent_ui.err.log"
+        $ParentUiProc = Start-Process -FilePath $VenvPython -ArgumentList @(
+            "-m", "parent_ui",
+            "--server", $LocalServerUrl,
+            "--ca-cert", $RootCaCert
+        ) -WorkingDirectory $RootDir -PassThru `
+            -RedirectStandardOutput $parentOutLog -RedirectStandardError $parentErrLog
+    }
 
     Write-Host ""
     Write-Host "========================================================================" -ForegroundColor Green
-    Write-Host "  FAMILIO ĐÃ KHỞI CHẠY THÀNH CÔNG (4/4 PHÂN HỆ + WEB DASHBOARD)" -ForegroundColor Green
+    Write-Host "  FAMILIO ĐÃ KHỞI CHẠY THÀNH CÔNG (Vai trò: $Role)" -ForegroundColor Green
     Write-Host "========================================================================" -ForegroundColor Green
     Write-Host "  Chế độ        : $ModeLabel"
-    Write-Host "  Kênh IPC      : $IpcMode $(if ($IpcMode -eq 'tcp') { "(127.0.0.1:$IpcPort)" } else { "(\\.\pipe\FamilioAgent)" })"
-    Write-Host "  DNS Proxy     : 127.0.0.1:$(if ($SafeMode) { $SafeDnsPort } else { 53 })"
-    Write-Host "  Server cục bộ : $ServerUrl/dashboard"
-    if ($Lan) {
-        Write-Host "  Web điện thoại: https://${ResolvedLanIp}:$ServerPort/dashboard" -ForegroundColor Cyan
-        Write-Host "  Tải Root CA   : https://${ResolvedLanIp}:$ServerPort/ca.crt" -ForegroundColor Cyan
-        if (-not (Test-FirewallRuleForPort -Port $ServerPort)) {
-            Write-Host "  [FIREWALL] Chưa thấy rule mở cổng TCP $ServerPort. Nếu điện thoại không truy cập được," -ForegroundColor Yellow
-            Write-Host "             mở PowerShell Run as Administrator và chạy 1 lần:" -ForegroundColor Yellow
-            Write-Host "             New-NetFirewallRule -DisplayName 'Familio Server $ServerPort' -Direction Inbound -Protocol TCP -LocalPort $ServerPort -Action Allow" -ForegroundColor White
+    Write-Host "  Python (.venv): $VenvPython"
+    if ($RunChild) {
+        Write-Host "  Kênh IPC      : $IpcMode $(if ($IpcMode -eq 'tcp') { "(127.0.0.1:$IpcPort)" } else { "(\\.\pipe\FamilioAgent)" })"
+        Write-Host "  DNS Proxy     : 127.0.0.1:$(if ($SafeMode) { $SafeDnsPort } else { 53 })"
+        Write-Host "  Máy chủ đích  : $TargetServerUrl"
+    }
+    if ($RunServer) {
+        Write-Host "  Web cục bộ    : $LocalServerUrl/dashboard"
+        if ($Lan -and $ResolvedLanIp) {
+            Write-Host "  Web điện thoại: https://${ResolvedLanIp}:$ServerPort/dashboard" -ForegroundColor Cyan
+            Write-Host "  Tải Root CA   : https://${ResolvedLanIp}:$ServerPort/ca.crt" -ForegroundColor Cyan
+            if (-not (Test-FirewallRuleForPort -Port $ServerPort)) {
+                Write-Host "  [FIREWALL] Chưa thấy rule mở cổng TCP $ServerPort. Nếu thiết bị khác không truy cập được," -ForegroundColor Yellow
+                Write-Host "             mở PowerShell Run as Administrator và chạy 1 lần:" -ForegroundColor Yellow
+                Write-Host "             New-NetFirewallRule -DisplayName 'Familio Server $ServerPort' -Direction Inbound -Protocol TCP -LocalPort $ServerPort -Action Allow" -ForegroundColor White
+            }
+        }
+        if ($NormalizedCfUrl) {
+            Write-Host "  Cloudflare URL: $NormalizedCfUrl/dashboard" -ForegroundColor Cyan
         }
     }
-    Write-Host "  PIDs          : Server=$($ServerProc.Id) | Agent=$($AgentProc.Id) | ChildUI=$($ChildUiProc.Id) | Parentio=$($ParentUiProc.Id)"
     Write-Host "  Log runtime   : .runtime\logs\"
     Write-Host "------------------------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  Tài khoản đăng nhập mặc định (Web Dashboard & Parentio):" -ForegroundColor Cyan
-    Write-Host "    - Phụ huynh  : parent@familio.local / Familio@2026!"
-    Write-Host "    - Trẻ (xem)  : child@familio.local  / FamilioChild@2026!"
-    Write-Host "    - Quản trị   : admin@familio.local  / FamilioAdmin@2026!"
+    if ($RunServer) {
+        if ($SafeMode) {
+            Write-Host "  Tài khoản DEMO (-SafeMode, có sẵn hồ sơ Bé Minh):" -ForegroundColor Cyan
+            Write-Host "    - Phụ huynh  : parent@familio.local / Familio@2026!"
+            Write-Host "    - Trẻ (xem)  : child@familio.local  / FamilioChild@2026!"
+            Write-Host "    - Quản trị   : admin@familio.local  / FamilioAdmin@2026!"
+        } else {
+            Write-Host "  CHẾ ĐỘ THẬT (0 tài khoản mẫu):" -ForegroundColor Cyan
+            Write-Host "    -> Mở Web Dashboard hoặc Parentio để thiết lập tài khoản phụ huynh lần đầu."
+        }
+    }
     Write-Host "========================================================================" -ForegroundColor Green
-    Write-Host "  Nhấn Ctrl+C tại cửa sổ này để dừng sạch toàn bộ 4 tiến trình" -ForegroundColor Yellow
-    if (-not $SafeMode) {
+    Write-Host "  Nhấn Ctrl+C tại cửa sổ này để dừng sạch toàn bộ tiến trình con" -ForegroundColor Yellow
+    if ($RunChild -and -not $SafeMode) {
         Write-Host "  và tự động khôi phục nguyên trạng DNS Windows." -ForegroundColor Yellow
     }
     Write-Host ""
 
     while ($true) {
         Start-Sleep -Milliseconds 500
-        if ($ServerProc.HasExited) {
-            Write-Host "[CẢNH BÁO] OGK-Server đã thoát (exit $($ServerProc.ExitCode)). Đang dừng toàn bộ hệ thống..." -ForegroundColor Yellow
+        if ($ServerProc -and $ServerProc.HasExited) {
+            Write-Host "[CẢNH BÁO] OGK-Server đã thoát (exit $($ServerProc.ExitCode)). Đang dừng toàn bộ..." -ForegroundColor Yellow
             break
         }
-        if ($AgentProc.HasExited) {
-            Write-Host "[CẢNH BÁO] Familio Agent đã thoát (exit $($AgentProc.ExitCode)). Đang dừng toàn bộ hệ thống..." -ForegroundColor Yellow
+        if ($AgentProc -and $AgentProc.HasExited) {
+            Write-Host "[CẢNH BÁO] Familio Agent đã thoát (exit $($AgentProc.ExitCode)). Đang dừng toàn bộ..." -ForegroundColor Yellow
             break
         }
     }
@@ -375,15 +442,15 @@ finally {
     Write-Host ""
     Write-Host "[SHUTDOWN] Đang dừng sạch các tiến trình Familio..." -ForegroundColor Cyan
     Stop-ProcessTree -Proc $ParentUiProc -Label "Parentio"
-    Stop-ProcessTree -Proc $ChildUiProc -Label "Child Tray UI"
-    Stop-ProcessTree -Proc $AgentProc -Label "Familio Agent"
-    Stop-ProcessTree -Proc $ServerProc -Label "OGK-Server"
+    Stop-ProcessTree -Proc $ChildUiProc  -Label "Child Tray UI"
+    Stop-ProcessTree -Proc $AgentProc    -Label "Familio Agent"
+    Stop-ProcessTree -Proc $ServerProc   -Label "OGK-Server"
 
-    if (-not $SafeMode) {
+    if ($RunChild -and -not $SafeMode) {
         if (Test-Path $DnsBackupPath) {
             Write-Host "[DNS SAFETY] Đang khôi phục nguyên trạng DNS Windows từ $DnsBackupPath..." -ForegroundColor Yellow
             try {
-                & $AgentPython -m agent.enforcer.dns_proxy --restore-dns --backup-path $DnsBackupPath
+                & $VenvPython -m agent.enforcer.dns_proxy --restore-dns --backup-path $DnsBackupPath
             } catch {
                 Write-Host "[CẢNH BÁO] Không thể tự động gọi --restore-dns: $_" -ForegroundColor Red
             }

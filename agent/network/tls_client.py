@@ -29,8 +29,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 import httpx
 
-# Đường dẫn mặc định tới chứng chỉ Root CA và tệp mã băm SHA-256 đã ghim
-CERTS_DIR: Path = Path(__file__).resolve().parent.parent / "certs"
+# Đường dẫn mặc định tới chứng chỉ Root CA và tệp mã băm SHA-256 đã ghim (.runtime/certs/)
+CERTS_DIR: Path = Path(__file__).resolve().parent.parent.parent / ".runtime" / "certs"
 DEFAULT_ROOT_CA_CERT_PATH: Path = CERTS_DIR / "root_ca.crt"
 DEFAULT_ROOT_CA_PIN_PATH: Path = CERTS_DIR / "root_ca_sha256.txt"
 

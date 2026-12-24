@@ -19,14 +19,17 @@ class AuthService:
         if not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email):
             raise ApiError("EMAIL")
         if setup:
-            if not isinstance(self.client, MockClient):
-                raise ApiError("DEMO_ONLY")
             if len(password) < 10:
                 raise ApiError("SHORT")
             if password != confirm:
                 raise ApiError("MISMATCH")
-            self.client.setup(name.strip(), email, password)
-            return
+            if isinstance(self.client, MockClient):
+                self.client.setup(name.strip(), email, password)
+                return
+            if hasattr(self.client, "setup_initial_parent"):
+                self.state.current = self.client.setup_initial_parent(name.strip(), email, password)
+                return
+            raise ApiError("DEMO_ONLY")
         self.state.current = self.client.login(email, password)
 
     def expired(self):
