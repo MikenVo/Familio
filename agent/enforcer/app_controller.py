@@ -702,6 +702,7 @@ class AppController:
         saved_date = str(sync_state.get("quota_date") or "")
         saved_groups = sync_state.get("group_used_sec")
         self.fail_open_active: bool = bool(sync_state.get("fail_open_active", False))
+        self.pause_until: int = max(0, int(sync_state.get("pause_until") or 0))
 
         self.quota_date: str = today_str
         self._group_used_float: dict[str, float] = {}
@@ -893,6 +894,21 @@ class AppController:
             group_used={} if clear_groups else self.group_used_sec,
             fail_open_active=self.fail_open_active,
         )
+
+    def is_paused(self, now_utc_ts: int | None = None) -> bool:
+        if self.pause_until <= 0:
+            return False
+        ts_now = (
+            int(_to_utc7_datetime(self.wall_time_fn()).timestamp())
+            if now_utc_ts is None
+            else int(now_utc_ts)
+        )
+        return self.pause_until > ts_now
+
+    def set_pause_until(self, pause_until_ts: int) -> None:
+        self.pause_until = max(0, int(pause_until_ts))
+        self._group_grace_start_mono.clear()
+        self._group_exhausted_today.clear()
 
     def set_fail_open(self, active: bool) -> None:
         """
@@ -1238,11 +1254,13 @@ class AppController:
             self.reset_usage(clean_today)
             state_changed_should_persist = False
 
-        # 2. Kiểm tra chuyển đổi trạng thái Fail-Open (> 4 ngày mất kết nối Server)
-        new_fail_open = bool(fail_open)
+        # 2. Kiểm tra chuyển đổi trạng thái Fail-Open (> 4 ngày) hoặc Tạm nghỉ (pause_until)
+        if self.pause_until > 0 and now_utc_ts >= self.pause_until:
+            self.pause_until = 0
+        new_fail_open = bool(fail_open) or self.is_paused(now_utc_ts)
         if new_fail_open != self.fail_open_active:
             self.fail_open_active = new_fail_open
-            # Khi vào hoặc thoát khỏi Fail-Open, xóa mốc ân hạn & cờ exhausted để cấp lại đủ ân hạn mới
+            # Khi vào hoặc thoát khỏi Fail-Open/Tạm nghỉ, xóa mốc ân hạn & cờ exhausted để cấp lại đủ ân hạn mới
             self._group_grace_start_mono.clear()
             self._group_exhausted_today.clear()
             state_changed_should_persist = True
@@ -2023,13 +2041,16 @@ class EnforcerCoordinator:
         )
         today_str = str(screen_snap.get("today_str", screen_snap["quota_date"]))
         fail_open = bool(screen_snap["fail_open_active"])
+        pause_active = bool(screen_snap.get("pause_active", False))
+        pause_until = int(screen_snap.get("pause_until", 0) or 0)
+        self.app_controller.pause_until = pause_until
 
         if cycle_reset_required:
             self.app_controller.reset_usage(today_str)
 
         is_counting = (
             False
-            if lock_active
+            if (lock_active or pause_active)
             else bool(
                 screen_snap.get(
                     "is_counting", screen_snap["effective_delta"] > 0.0
@@ -2046,7 +2067,7 @@ class EnforcerCoordinator:
             now_mono=now_mono,
             delta=delta,
             is_counting=is_counting,
-            fail_open=fail_open,
+            fail_open=fail_open or pause_active,
             today_str=today_str,
             lock_active=lock_active,
         )
@@ -2069,6 +2090,8 @@ class EnforcerCoordinator:
             "is_sleep_jump": screen_snap["is_sleep_jump"],
             "idle_sec": screen_snap["idle_sec"],
             "fail_open_active": fail_open,
+            "pause_active": pause_active,
+            "pause_until": pause_until,
             "quota_used_sec": screen_snap["quota_used_sec"],
             "daily_quota_sec": screen_snap["daily_quota_sec"],
             "remaining_sec": screen_snap["remaining_sec"],

@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QMainWindow, QS
 from .components.dashboard import Picture, label
 from .components.sidebar import Sidebar
 from .dialogs.child_alert import ChildAlert
+from .dialogs.eye_care_toast import EyeCareToast
 from .dialogs.time_warning import TimeWarning
 from .mock_dashboard import DashboardSample, MockAgentClient
 from .pages.activity import ActivityPage
@@ -53,6 +54,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.stack)
         self.home = HomePage(self.client)
         self.alert = ChildAlert(self)
+        self.eye_care_toast = EyeCareToast()
+        self.destroyed.connect(self.eye_care_toast.deleteLater)
         self.warning_popup = TimeWarning(self.client)
         self.warning_popup.request_extra.connect(self.alert.open_form)
         self.destroyed.connect(self.warning_popup.deleteLater)
@@ -85,6 +88,14 @@ class MainWindow(QMainWindow):
             self.client.sync_status_changed.connect(self._on_sync_status)
         if hasattr(self.client, "notify_tray"):
             self.client.notify_tray.connect(self._on_tray_notification)
+        if hasattr(self.client, "eye_care_reminder"):
+            self.client.eye_care_reminder.connect(self._on_eye_care_reminder)
+        if hasattr(self.client, "eye_care_dismiss"):
+            self.client.eye_care_dismiss.connect(self.eye_care_toast.dismiss)
+
+    def _on_eye_care_reminder(self):
+        cname = str(getattr(self.client, "child_name", "") or "")
+        self.eye_care_toast.show_reminder(child_name=cname)
 
     def _on_sync_status(self, message: str):
         if self.tray and not self.isVisible():
@@ -133,4 +144,5 @@ class MainWindow(QMainWindow):
             self.client.timer.stop()
             self.warning_popup.close()
             self.alert.close()
+            self.eye_care_toast.close()
             super().closeEvent(event)

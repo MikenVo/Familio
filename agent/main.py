@@ -694,6 +694,14 @@ class FamilioAgentDaemon:
             self.auth_manager = candidate_auth
             self._owns_auth_manager = owns_candidate
             self._sync_device_identity_to_storage()
+            if self.storage is not None:
+                enrolled_child_name = str(enroll_res.get("child_name") or "").strip()
+                enrolled_disp_name = str(enroll_res.get("display_name") or "").strip()
+                if enrolled_child_name or enrolled_disp_name:
+                    self.storage.update_sync_state(
+                        child_name=enrolled_child_name if enrolled_child_name else None,
+                        device_display_name=enrolled_disp_name if enrolled_disp_name else None,
+                    )
 
             logger.info(
                 "[IPC ENROLL] Ghép đôi thiết bị thành công (device_id=%s, child_id=%s; token đã ẩn bảo mật).",
@@ -708,6 +716,8 @@ class FamilioAgentDaemon:
                 "enrolled": True,
                 "device_id": str(enroll_res.get("device_id") or ""),
                 "child_id": int(enroll_res.get("child_id") or 0),
+                "child_name": str(enroll_res.get("child_name") or ""),
+                "display_name": str(enroll_res.get("display_name") or ""),
                 "server_url": target_url,
             }
 
@@ -895,6 +905,14 @@ class FamilioAgentDaemon:
                 enroll_res.get("child_id"),
             )
             self._sync_device_identity_to_storage()
+            if self.storage is not None:
+                enrolled_child_name = str(enroll_res.get("child_name") or "").strip()
+                enrolled_disp_name = str(enroll_res.get("display_name") or "").strip()
+                if enrolled_child_name or enrolled_disp_name:
+                    self.storage.update_sync_state(
+                        child_name=enrolled_child_name if enrolled_child_name else None,
+                        device_display_name=enrolled_disp_name if enrolled_disp_name else None,
+                    )
 
         # 5.3. Kiểm tra điều kiện bật luồng mạng (server_url + credential hợp lệ)
         effective_server_url = self.server_url or getattr(

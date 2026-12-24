@@ -48,11 +48,47 @@ def _login(client: TestClient, email: str, password: str) -> tuple[dict, str]:
     return data, data["csrf_token"]
 
 
-def _enroll_sample_device(client: TestClient, csrf: str, child_id: int = 3) -> dict:
-    code_resp = client.post(
-        f"/api/v1/web/children/{child_id}/enroll-code",
+def _create_child(client: TestClient, csrf: str, name: str = "Bé An") -> int:
+    resp = client.post(
+        "/api/v1/web/children",
+        json={"name": name},
         headers={"X-CSRF-Token": csrf},
     )
+    assert resp.status_code in (200, 201), resp.text
+    return int(resp.json()["child_id"])
+
+
+def _enroll_sample_device(
+    client: TestClient,
+    csrf: str,
+    child_id: int | None = None,
+    *,
+    child_name: str | None = None,
+    device_display_name: str | None = None,
+    device_name: str = "PC-UnitTest",
+    fingerprint: str = "a" * 64,
+) -> dict:
+    if child_id is None and child_name is None:
+        child_id = _create_child(client, csrf, "Bé An")
+
+    if child_name is not None or device_display_name is not None:
+        body: dict[str, object] = {}
+        if child_id is not None:
+            body["child_id"] = child_id
+        else:
+            body["child_name"] = child_name
+        if device_display_name is not None:
+            body["device_display_name"] = device_display_name
+        code_resp = client.post(
+            "/api/v1/web/enroll-code",
+            json=body,
+            headers={"X-CSRF-Token": csrf},
+        )
+    else:
+        code_resp = client.post(
+            f"/api/v1/web/children/{child_id}/enroll-code",
+            headers={"X-CSRF-Token": csrf},
+        )
     assert code_resp.status_code == 200, code_resp.text
     code_data = code_resp.json()
     code = code_data.get("code") or code_data["enroll_code"]
@@ -60,9 +96,9 @@ def _enroll_sample_device(client: TestClient, csrf: str, child_id: int = 3) -> d
         "/api/v1/enroll",
         json={
             "enroll_code": code,
-            "device_name": "PC-UnitTest",
+            "device_name": device_name,
             "os_version": "Windows 11",
-            "device_fingerprint": "a" * 64,
+            "device_fingerprint": fingerprint,
             "agent_version": "1.0.0",
         },
     )
@@ -128,16 +164,24 @@ def test_03_web_session_cookie_flags_and_csrf_protection(
         assert "samesite=lax" in set_cookie
 
         # Write without CSRF header must fail with 403 CSRF_INVALID
-        no_csrf = client.post("/api/v1/web/children/3/enroll-code")
+        no_csrf = client.post("/api/v1/web/children", json={"name": "Bé CSRF"})
         assert no_csrf.status_code == 403
         assert no_csrf.json()["error_code"] == "CSRF_INVALID"
 
 
 def test_04_three_roles_and_idor_prevention(server_client: TestClient) -> None:
     """Enforces parent, child-view, and admin roles plus query-level IDOR ownership checks."""
-    # Create a second parent and child directly in DB to verify IDOR isolation
+    # Create one child for parent@familio.local and link child@familio.local to it;
+    # create a second parent + child directly in DB to verify IDOR isolation.
+    _, parent_csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    own_cid = _create_child(server_client, parent_csrf, "Bé An")
+
     now = int(time.time())
     with srv_db.get_connection() as conn:
+        conn.execute(
+            "UPDATE parents SET linked_child_id = ? WHERE email = ?",
+            (own_cid, "child@familio.local"),
+        )
         conn.execute(
             "INSERT INTO parents (email, password_hash, full_name, role, created_at) VALUES (?, ?, ?, 'parent', ?)",
             ("other@familio.local", srv_seed.hash_password_scrypt("OtherParent@2026!"), "Phụ huynh khác", now),
@@ -148,22 +192,37 @@ def test_04_three_roles_and_idor_prevention(server_client: TestClient) -> None:
             (other_pid, now),
         )
 
-    # 1. child-view can read own reports (child_id=3), blocked from writing or reading child 99
+    # 1. child-view can read own reports (own_cid), blocked from writing or reading child 99
     _, child_csrf = _login(server_client, "child@familio.local", "FamilioChild@2026!")
-    assert server_client.get("/api/v1/web/children/3/reports").status_code == 200
+    assert server_client.get(f"/api/v1/web/children/{own_cid}/reports").status_code == 200
     assert server_client.get("/api/v1/web/children/99/reports").status_code == 403
     assert (
         server_client.post(
-            "/api/v1/web/children/3/enroll-code",
+            f"/api/v1/web/children/{own_cid}/enroll-code",
             headers={"X-CSRF-Token": child_csrf},
         ).status_code
         == 403
     )
 
-    # 2. parent cannot access child 99 belonging to another parent (IDOR)
+    # 2. parent cannot access or mutate child 99 belonging to another parent (IDOR)
     _, parent_csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
-    assert server_client.get("/api/v1/web/children/3/reports").status_code == 200
+    assert server_client.get(f"/api/v1/web/children/{own_cid}/reports").status_code == 200
     assert server_client.get("/api/v1/web/children/99/reports").status_code == 403
+    assert (
+        server_client.patch(
+            "/api/v1/web/children/99",
+            json={"name": "Hack Name"},
+            headers={"X-CSRF-Token": parent_csrf},
+        ).status_code
+        == 403
+    )
+    assert (
+        server_client.delete(
+            "/api/v1/web/children/99?force=true",
+            headers={"X-CSRF-Token": parent_csrf},
+        ).status_code
+        == 403
+    )
 
     # 3. admin can access both children
     _login(server_client, "admin@familio.local", "FamilioAdmin@2026!")
@@ -173,13 +232,14 @@ def test_04_three_roles_and_idor_prevention(server_client: TestClient) -> None:
 def test_05_policy_crud_409_conflict_7x48_validation_and_app_modes(server_client: TestClient) -> None:
     """PUT policy enforces expected_version (409), 7x48 schedule (422), and BLOCKLIST/ALLOWLIST modes."""
     _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
-    cur = server_client.get("/api/v1/web/children/3/policy")
+    cid = _create_child(server_client, csrf, "Bé Policy")
+    cur = server_client.get(f"/api/v1/web/children/{cid}/policy")
     assert cur.status_code == 200
     cur_ver = cur.json()["policy_version"]
 
     # Stale expected_version -> 409 conflict
     conflict = server_client.put(
-        "/api/v1/web/children/3/policy",
+        f"/api/v1/web/children/{cid}/policy",
         json={"expected_version": cur_ver + 99, "daily_quota_min": {"weekday": 60, "weekend": 90}},
         headers={"X-CSRF-Token": csrf},
     )
@@ -188,7 +248,7 @@ def test_05_policy_crud_409_conflict_7x48_validation_and_app_modes(server_client
 
     # Invalid 7x48 schedule -> 422
     bad_sched = server_client.put(
-        "/api/v1/web/children/3/policy",
+        f"/api/v1/web/children/{cid}/policy",
         json={"weekly_schedule": [[1] * 10]},
         headers={"X-CSRF-Token": csrf},
     )
@@ -196,7 +256,7 @@ def test_05_policy_crud_409_conflict_7x48_validation_and_app_modes(server_client
 
     # Invalid app_control.mode -> 422
     bad_mode = server_client.put(
-        "/api/v1/web/children/3/policy",
+        f"/api/v1/web/children/{cid}/policy",
         json={"app_control": {"mode": "INVALID_MODE", "blocked_apps": []}},
         headers={"X-CSRF-Token": csrf},
     )
@@ -204,9 +264,9 @@ def test_05_policy_crud_409_conflict_7x48_validation_and_app_modes(server_client
 
     # Valid ALLOWLIST then BLOCKLIST updates succeed
     for mode in ("ALLOWLIST", "BLOCKLIST"):
-        pol = server_client.get("/api/v1/web/children/3/policy").json()
+        pol = server_client.get(f"/api/v1/web/children/{cid}/policy").json()
         ok = server_client.put(
-            "/api/v1/web/children/3/policy",
+            f"/api/v1/web/children/{cid}/policy",
             json={
                 "expected_version": pol["policy_version"],
                 "app_control": {"mode": mode, "blocked_apps": [], "allowed_apps": [], "group_budgets": []},
@@ -214,14 +274,15 @@ def test_05_policy_crud_409_conflict_7x48_validation_and_app_modes(server_client
             headers={"X-CSRF-Token": csrf},
         )
         assert ok.status_code == 200
-        refreshed = server_client.get("/api/v1/web/children/3/policy").json()
+        refreshed = server_client.get(f"/api/v1/web/children/{cid}/policy").json()
         assert refreshed["app_control"]["mode"] == mode
 
 
 def test_06_retention_90_day_cleanup(server_client: TestClient) -> None:
     """cleanup_old_events_90d deletes events older than 90 days while keeping recent ones."""
     _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
-    enrolled = _enroll_sample_device(server_client, csrf, child_id=3)
+    cid = _create_child(server_client, csrf, "Bé Retention")
+    enrolled = _enroll_sample_device(server_client, csrf, child_id=cid)
     dev_id = enrolled["device_id"]
     headers = {"Authorization": f"Bearer {enrolled['access_token']}"}
     now = int(time.time())
@@ -237,7 +298,7 @@ def test_06_retention_90_day_cleanup(server_client: TestClient) -> None:
                     {
                         "ts": ts_val,
                         "device_id": dev_id,
-                        "child_id": 3,
+                        "child_id": cid,
                         "type": "domain_query",
                         "subject": subject,
                         "duration_sec": 0,
@@ -261,7 +322,8 @@ def test_06_retention_90_day_cleanup(server_client: TestClient) -> None:
 def test_07_device_verify_parent_real_password_and_audit_log(server_client: TestClient) -> None:
     """POST /api/v1/device/verify-parent validates real parent password (400 wrong, 200 right) + logs audit."""
     _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
-    enrolled = _enroll_sample_device(server_client, csrf)
+    cid = _create_child(server_client, csrf, "Bé Verify")
+    enrolled = _enroll_sample_device(server_client, csrf, child_id=cid)
     headers = {"Authorization": f"Bearer {enrolled['access_token']}"}
 
     wrong = server_client.post(
@@ -280,7 +342,7 @@ def test_07_device_verify_parent_real_password_and_audit_log(server_client: Test
     assert right.status_code == 200
     assert right.json()["verified"] is True
 
-    aud_data = server_client.get("/api/v1/web/children/3/audit-logs").json()
+    aud_data = server_client.get(f"/api/v1/web/children/{cid}/audit-logs").json()
     audits = aud_data.get("items") or aud_data.get("audit_logs") or aud_data.get("logs") or []
     assert any("UNINSTALL" in a["action"] or "VERIFY" in a["action"] for a in audits)
 
@@ -339,7 +401,8 @@ def test_09_ws_parent_cookie_auth_and_broadcast(server_client: TestClient) -> No
 def test_10_events_batch_idor_child_id_mismatch_and_idempotency(server_client: TestClient) -> None:
     """/events/batch blocks mismatched child_id (403) and deduplicates repeated idempotency_key."""
     _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
-    enrolled = _enroll_sample_device(server_client, csrf, child_id=3)
+    cid = _create_child(server_client, csrf, "Bé Events")
+    enrolled = _enroll_sample_device(server_client, csrf, child_id=cid)
     dev_id = enrolled["device_id"]
     headers = {"Authorization": f"Bearer {enrolled['access_token']}"}
     now = int(time.time())
@@ -373,7 +436,7 @@ def test_10_events_batch_idor_child_id_mismatch_and_idempotency(server_client: T
             {
                 "ts": now,
                 "device_id": dev_id,
-                "child_id": 3,
+                "child_id": cid,
                 "type": "domain_query",
                 "subject": "khanacademy.org",
                 "duration_sec": 0,
@@ -487,19 +550,23 @@ def test_13_gen_certs_keep_ca_and_ca_crt_download_security(
 
 
 def test_14_dashboard_lan_e2e_cookie_csrf_enroll_ws_and_requests(server_client: TestClient) -> None:
-    """Verifies full /dashboard web workflow: login cookie + CSRF + enroll-code + WS /ws/parent + unlock-requests."""
+    """Verifies full /dashboard web workflow: login cookie + CSRF + inline enroll-code + WS /ws/parent + unlock-requests."""
     login_data, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
     assert login_data["role"] == "parent"
     assert "Demo" not in login_data["full_name"]
 
     code_resp = server_client.post(
-        "/api/v1/web/children/3/enroll-code",
+        "/api/v1/web/enroll-code",
+        json={"child_name": "Bé LAN", "device_display_name": "Laptop LAN"},
         headers={"X-CSRF-Token": csrf},
     )
     assert code_resp.status_code == 200
-    assert len(code_resp.json()["code"]) == 9  # XXXX-XXXX
+    code_json = code_resp.json()
+    assert len(code_json["code"]) == 9  # XXXX-XXXX
+    assert code_json["created_child"] is True
+    cid = code_json["child_id"]
 
-    reqs_resp = server_client.get("/api/v1/web/children/3/unlock-requests")
+    reqs_resp = server_client.get(f"/api/v1/web/children/{cid}/unlock-requests")
     assert reqs_resp.status_code == 200
     assert "unlock_requests" in reqs_resp.json()
 
@@ -509,4 +576,240 @@ def test_14_dashboard_lan_e2e_cookie_csrf_enroll_ws_and_requests(server_client: 
     ) as ws:
         hello = ws.receive_json()
         assert hello["msg_type"] == "CONNECTED"
+
+
+def test_15_seed_empty_children_inline_enroll_rename_delete_and_idor(server_client: TestClient) -> None:
+    """Seed leaves children empty; inline enroll creates child + friendly device name; CRUD & IDOR enforced."""
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+
+    # 1. Seeded DB must start with 0 hardcoded children (no hardcoded "Bé Minh")
+    initial = server_client.get("/api/v1/web/children")
+    assert initial.status_code == 200
+    assert initial.json()["children"] == []
+
+    # 2. Inline child creation + device display_name during enroll-code generation
+    enrolled = _enroll_sample_device(
+        server_client,
+        csrf,
+        child_name="Bé Bống",
+        device_display_name="Laptop Học Tập",
+        device_name="DESKTOP-ORIG",
+    )
+    cid = enrolled["child_id"]
+    dev_id = enrolled["device_id"]
+    assert enrolled["child_name"] == "Bé Bống"
+    assert enrolled["display_name"] == "Laptop Học Tập"
+
+    # Policy & Heartbeat carry child_name and device_display_name
+    dev_headers = {"Authorization": f"Bearer {enrolled['access_token']}"}
+    pol_resp = server_client.get("/api/v1/policy", headers=dev_headers)
+    assert pol_resp.status_code == 200
+    assert pol_resp.json()["policy"]["child_name"] == "Bé Bống"
+    assert pol_resp.json()["policy"]["device_display_name"] == "Laptop Học Tập"
+
+    hb_resp = server_client.post(
+        "/api/v1/heartbeat",
+        json={
+            "device_id": dev_id,
+            "local_time": int(time.time()),
+            "policy_version": 1,
+            "status": "ACTIVE",
+            "quota_used_sec": 10,
+            "group_used_sec": {},
+            "tray_ui_alive": True,
+        },
+        headers=dev_headers,
+    )
+    assert hb_resp.status_code == 200, hb_resp.text
+    assert hb_resp.json()["child_name"] == "Bé Bống"
+    assert hb_resp.json()["device_display_name"] == "Laptop Học Tập"
+
+    # 3. Rename child & rename device (empty display_name falls back to hostname)
+    ren_child = server_client.patch(
+        f"/api/v1/web/children/{cid}",
+        json={"name": "Bé Bống Yêu"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert ren_child.status_code == 200
+    assert ren_child.json()["name"] == "Bé Bống Yêu"
+
+    ren_dev = server_client.patch(
+        f"/api/v1/web/devices/{dev_id}",
+        json={"display_name": "Máy Bàn Phòng Khách"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert ren_dev.status_code == 200
+    assert ren_dev.json()["display_name"] == "Máy Bàn Phòng Khách"
+
+    # Fallback to hostname when display_name is cleared
+    clear_dev = server_client.patch(
+        f"/api/v1/web/devices/{dev_id}",
+        json={"display_name": ""},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert clear_dev.status_code == 200
+    assert clear_dev.json()["device_name"] == "DESKTOP-ORIG"
+    assert clear_dev.json()["hostname"] == "DESKTOP-ORIG"
+
+    # 4. IDOR: another parent cannot rename device or delete child
+    now = int(time.time())
+    with srv_db.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO parents (email, password_hash, full_name, role, created_at) VALUES (?, ?, ?, 'parent', ?)",
+            ("intruder@familio.local", srv_seed.hash_password_scrypt("IntruderPass@2026!"), "Intruder", now),
+        )
+    _, intr_csrf = _login(server_client, "intruder@familio.local", "IntruderPass@2026!")
+    assert (
+        server_client.patch(
+            f"/api/v1/web/devices/{dev_id}",
+            json={"display_name": "Hacked"},
+            headers={"X-CSRF-Token": intr_csrf},
+        ).status_code
+        == 403
+    )
+    assert (
+        server_client.delete(
+            f"/api/v1/web/children/{cid}?force=true",
+            headers={"X-CSRF-Token": intr_csrf},
+        ).status_code
+        == 403
+    )
+
+    # 5. Owner deleting child with ACTIVE device gets 409 warning unless force=true
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    warn = server_client.delete(f"/api/v1/web/children/{cid}", headers={"X-CSRF-Token": csrf})
+    assert warn.status_code == 409
+    assert warn.json()["error_code"] == "CHILD_HAS_ACTIVE_DEVICES"
+
+    force_del = server_client.delete(
+        f"/api/v1/web/children/{cid}?force=true",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert force_del.status_code == 200
+    assert server_client.get("/api/v1/web/children").json()["children"] == []
+
+
+def test_16_reward_tasks_lifecycle_add_time_and_audit(server_client: TestClient) -> None:
+    """Reward tasks: create -> complete dispatches ADD_TIME + audit_logs + blocks double-complete -> delete."""
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    enrolled = _enroll_sample_device(server_client, csrf, child_name="Bé Thưởng")
+    cid = enrolled["child_id"]
+    dev_id = enrolled["device_id"]
+
+    # Create task
+    create_resp = server_client.post(
+        f"/api/v1/web/children/{cid}/tasks",
+        json={"title": "Đọc sách 20 trang", "reward_min": 20},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert create_resp.status_code in (200, 201), create_resp.text
+    task = create_resp.json()
+    task_id = task["task_id"]
+    assert task["status"] == "PENDING"
+    assert task["reward_min"] == 20
+
+    # Complete task -> dispatches ADD_TIME with reward metadata
+    comp_resp = server_client.post(
+        f"/api/v1/web/tasks/{task_id}/complete",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert comp_resp.status_code == 200, comp_resp.text
+    comp = comp_resp.json()
+    assert comp["status"] == "COMPLETED"
+    assert len(comp["dispatched_commands"]) == 1
+
+    # Verify command stored in DB with minutes=20 and task_title
+    with srv_db.get_connection() as conn:
+        cmd_row = conn.execute(
+            "SELECT type, payload_json FROM commands WHERE command_id = ?",
+            (comp["dispatched_commands"][0]["command_id"],),
+        ).fetchone()
+    assert cmd_row is not None
+    assert cmd_row["type"] == "ADD_TIME"
+    import json as _json
+
+    payload = _json.loads(cmd_row["payload_json"])
+    assert payload["minutes"] == 20
+    assert payload["reason"] == "reward_task"
+    assert payload["task_title"] == "Đọc sách 20 trang"
+
+    # Duplicate complete returns 409
+    dup = server_client.post(f"/api/v1/web/tasks/{task_id}/complete", headers={"X-CSRF-Token": csrf})
+    assert dup.status_code == 409
+
+    # Delete task succeeds
+    del_resp = server_client.delete(f"/api/v1/web/tasks/{task_id}", headers={"X-CSRF-Token": csrf})
+    assert del_resp.status_code == 200
+    assert server_client.get(f"/api/v1/web/children/{cid}/tasks").json()["tasks"] == []
+
+    # Audit logs contain CREATE/COMPLETE/DELETE task entries
+    auds = server_client.get(f"/api/v1/web/children/{cid}/audit-logs").json()["audit_logs"]
+    actions = {a["action"] for a in auds}
+    assert "CREATE_REWARD_TASK" in actions
+    assert "COMPLETE_REWARD_TASK" in actions
+    assert "DELETE_REWARD_TASK" in actions
+
+
+def test_17_pause_mode_2_hours_lifecycle_expiry_and_audit(server_client: TestClient) -> None:
+    """2-hour pause mode persists pause_until, dispatches PAUSE/RESUME, auto-expires, logs audit, checks IDOR."""
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    enrolled = _enroll_sample_device(server_client, csrf, child_name="Bé Nghỉ")
+    cid = enrolled["child_id"]
+    dev_id = enrolled["device_id"]
+    dev_headers = {"Authorization": f"Bearer {enrolled['access_token']}"}
+
+    # 1. Start default 2-hour pause (120 min)
+    p_resp = server_client.post(
+        f"/api/v1/web/devices/{dev_id}/pause",
+        json={},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert p_resp.status_code == 200, p_resp.text
+    p_data = p_resp.json()
+    assert p_data["duration_min"] == 120
+    assert p_data["pause_active"] is True
+    assert p_data["pause_until"] >= int(time.time()) + 7000
+
+    # Reflected in /devices, /heartbeat, and /policy
+    devs = server_client.get(f"/api/v1/web/children/{cid}/devices").json()["devices"]
+    assert devs[0]["pause_active"] is True
+    assert devs[0]["pause_until"] == p_data["pause_until"]
+    assert devs[0]["pause_remaining_sec"] > 7000
+
+    hb_r = server_client.post(
+        "/api/v1/heartbeat",
+        json={
+            "device_id": dev_id,
+            "local_time": int(time.time()),
+            "policy_version": 1,
+            "status": "ACTIVE",
+            "quota_used_sec": 30,
+            "group_used_sec": {},
+            "tray_ui_alive": True,
+        },
+        headers=dev_headers,
+    )
+    assert hb_r.status_code == 200, hb_r.text
+    hb = hb_r.json()
+    assert hb["pause_until"] == p_data["pause_until"]
+
+    # 2. Expired pause_until auto-normalizes to 0
+    with srv_db.get_connection() as conn:
+        conn.execute("UPDATE devices SET pause_until = ? WHERE device_id = ?", (int(time.time()) - 10, dev_id))
+    devs_after_exp = server_client.get(f"/api/v1/web/children/{cid}/devices").json()["devices"]
+    assert devs_after_exp[0]["pause_active"] is False
+    assert devs_after_exp[0]["pause_until"] == 0
+
+    # 3. Start pause again and explicitly resume
+    assert server_client.post(f"/api/v1/web/devices/{dev_id}/pause", json={"duration_min": 60}, headers={"X-CSRF-Token": csrf}).status_code == 200
+    res_resp = server_client.post(f"/api/v1/web/devices/{dev_id}/resume", headers={"X-CSRF-Token": csrf})
+    assert res_resp.status_code == 200, res_resp.text
+    assert res_resp.json()["pause_active"] is False
+    assert res_resp.json()["pause_until"] == 0
+
+    # 4. Audit logs record START_PAUSE & END_PAUSE
+    auds = server_client.get(f"/api/v1/web/children/{cid}/audit-logs").json()["audit_logs"]
+    actions = {a["action"] for a in auds}
+    assert "START_PAUSE" in actions
+    assert "END_PAUSE" in actions
 

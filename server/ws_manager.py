@@ -133,11 +133,11 @@ def resolve_parent_id_for_child(child_id: int) -> int | None:
 
 
 def resolve_owner_for_device(device_id: str) -> tuple[int | None, int | None, str]:
-    """Tra cứu (parent_id, child_id, device_name) của một thiết bị."""
+    """Tra cứu (parent_id, child_id, effective_device_name) của một thiết bị."""
     with get_connection() as conn:
         row = conn.execute(
             """
-            SELECT d.child_id, d.device_name, c.parent_id
+            SELECT d.child_id, d.device_name, d.display_name, c.parent_id
             FROM devices d
             LEFT JOIN children c ON d.child_id = c.child_id
             WHERE d.device_id = ?
@@ -148,7 +148,8 @@ def resolve_owner_for_device(device_id: str) -> tuple[int | None, int | None, st
         return None, None, device_id
     pid = int(row["parent_id"]) if row["parent_id"] is not None else None
     cid = int(row["child_id"]) if row["child_id"] is not None else None
-    return pid, cid, str(row["device_name"] or device_id)
+    eff_name = (str(row["display_name"] or "").strip()) or str(row["device_name"] or device_id)
+    return pid, cid, eff_name
 
 
 async def dispatch_command(device_id: str, cmd_type: str, payload: dict[str, Any]) -> dict[str, Any]:

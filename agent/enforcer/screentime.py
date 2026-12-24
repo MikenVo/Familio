@@ -687,6 +687,7 @@ class ScreenTimeEnforcer:
         self._warned_thresholds: set[int] = set()
         self._quota_used_float: float = 0.0
         self.bonus_quota_sec: int = 0
+        self.pause_until: int = 0
 
         # Nạp cấu hình chính sách từ policy_cache hoặc dict mặc định
         self.policy_id: int = 1
@@ -722,6 +723,8 @@ class ScreenTimeEnforcer:
         )
         saved_lock_reason = str(sync_state.get("lock_reason") or "")
         saved_was_muted = bool(sync_state.get("was_muted_before_lock", False))
+        saved_pause_until = max(0, int(sync_state.get("pause_until") or 0))
+        self.pause_until = saved_pause_until if saved_pause_until > now_utc_ts else 0
 
         self.quota_date: str = today_str
         # Chống chỉnh lùi ngày đồng hồ Windows ngoại tuyến (M6): nếu DB đã ghi nhận sử dụng/khóa
@@ -951,6 +954,12 @@ class ScreenTimeEnforcer:
             ]
         else:
             self.schedule_7x48 = build_default_schedule_7x48(1)
+
+        if "pause_until" in active_policy and active_policy["pause_until"] is not None:
+            try:
+                self.pause_until = max(0, int(active_policy["pause_until"]))
+            except (TypeError, ValueError):
+                pass
 
         # Kiểm tra gỡ khóa tức thì nếu máy đang khóa và chính sách mới đã cấp thêm quyền
         if getattr(self, "lock_active", False):
@@ -1196,6 +1205,47 @@ class ScreenTimeEnforcer:
     force_unlock = unlock_now
     unlock = unlock_now
 
+    def is_paused(self, now_utc_ts: int | None = None) -> bool:
+        """Trả về True nếu thiết bị đang trong khoảng thời gian tạm nghỉ (pause_until > now)."""
+        if self.pause_until <= 0:
+            return False
+        ts_now = (
+            int(_to_utc7_datetime(self.wall_time_fn()).timestamp())
+            if now_utc_ts is None
+            else int(now_utc_ts)
+        )
+        return self.pause_until > ts_now
+
+    def get_pause_remaining_sec(self, now_utc_ts: int | None = None) -> int:
+        """Số giây còn lại của chế độ tạm nghỉ (0 nếu không tạm nghỉ)."""
+        if self.pause_until <= 0:
+            return 0
+        ts_now = (
+            int(_to_utc7_datetime(self.wall_time_fn()).timestamp())
+            if now_utc_ts is None
+            else int(now_utc_ts)
+        )
+        return max(0, self.pause_until - ts_now)
+
+    def set_pause_until(self, pause_until_ts: int) -> None:
+        """Bật/tắt chế độ tạm nghỉ tới mốc Unix timestamp `pause_until_ts` (0 = kết thúc tạm nghỉ)."""
+        wall_dt = _to_utc7_datetime(self.wall_time_fn())
+        now_utc_ts = int(wall_dt.timestamp())
+        clean_ts = max(0, int(pause_until_ts))
+        self.pause_until = clean_ts if clean_ts > now_utc_ts else 0
+        if self.pause_until > now_utc_ts:
+            self._grace_start_mono = None
+            self._grace_reason = None
+            if self.lock_active:
+                self._exit_lock_and_restore_audio(
+                    now_utc_ts=now_utc_ts,
+                    unlock_reason="pause_mode",
+                    reset_cycle_quota=False,
+                    reset_group_used=False,
+                )
+                return
+        self.persist_state()
+
     def set_fail_open(self, active: bool) -> None:
         """
         Cập nhật cờ `fail_open_active` từ tầng đồng bộ mạng (`SyncClient`) và lưu xuống SQLite.
@@ -1287,6 +1337,7 @@ class ScreenTimeEnforcer:
             lock_reason=self.lock_reason,
             was_muted_before_lock=self.was_muted_before_lock,
             bonus_quota_sec=self.bonus_quota_sec,
+            pause_until=self.pause_until,
         )
 
     def _trigger_relock_if_needed(
@@ -1456,8 +1507,35 @@ class ScreenTimeEnforcer:
         daily_quota_sec = self._resolve_daily_quota_sec(wall_dt)
         allowed_by_schedule = bool(self.schedule_7x48[weekday][slot] == 1)
 
-        # 3. Xử lý khi máy đang ở trạng thái khóa cưỡng chế (lock_active == True)
-        if self.lock_active and not self.fail_open_active:
+        # 2.5. Kiểm tra chế độ Tạm nghỉ (F4 Bonus: tạm dừng khóa máy & đếm quota tới pause_until, tự hết hạn)
+        pause_active = False
+        if self.pause_until > 0:
+            if now_utc_ts >= self.pause_until:
+                self.pause_until = 0
+                state_changed_should_persist = True
+            else:
+                pause_active = True
+
+        # 3. Xử lý khi đang tạm nghỉ hoặc khóa cưỡng chế
+        if pause_active:
+            if self.lock_active:
+                unlocked_this_tick = True
+                self._exit_lock_and_restore_audio(
+                    now_utc_ts=now_utc_ts,
+                    unlock_reason="pause_mode",
+                    reset_cycle_quota=False,
+                    reset_group_used=False,
+                    events_out=events_this_tick,
+                )
+            self._grace_start_mono = None
+            self._grace_reason = None
+            self._is_locked_by_enforcer = False
+            is_counting = False
+            effective_delta = 0.0
+            remaining_sec = max(0, daily_quota_sec - self.quota_used_sec)
+            grace_remaining_sec = float(self.grace_period_sec)
+            status_str = "PAUSED"
+        elif self.lock_active and not self.fail_open_active:
             is_counting = False
             effective_delta = 0.0
 
@@ -1680,6 +1758,9 @@ class ScreenTimeEnforcer:
             "idle_sec": idle_sec,
             "is_workstation_locked": is_locked,
             "fail_open_active": self.fail_open_active,
+            "pause_active": pause_active,
+            "pause_until": self.pause_until,
+            "pause_remaining_sec": max(0, self.pause_until - now_utc_ts) if pause_active else 0,
             "in_grace_period": self.in_grace_period,
             "grace_remaining_sec": grace_remaining_sec,
             "lock_active": self.lock_active,

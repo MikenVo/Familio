@@ -218,15 +218,27 @@ def live_stack(tmp_path_factory: pytest.TempPathFactory):
 
 
 def test_01_scenario_enrollment_and_identity(live_stack: dict[str, Any]) -> None:
-    """Scenario 1: Parent issues enroll code -> IPC enroll -> Agent TLS Pinning + DPAPI -> Device ACTIVE."""
+    """Scenario 1: Empty initial children -> inline child+device enroll code -> IPC enroll -> child_name & display_name synced."""
     http: httpx.Client = live_stack["parent_http"]
     csrf: str = live_stack["csrf"]
     ipc_port: int = live_stack["ipc_port"]
 
-    code_resp = http.post("/api/v1/web/children/3/enroll-code", headers={"X-CSRF-Token": csrf})
-    assert code_resp.status_code == 200
+    # Seeded DB starts with 0 hardcoded children
+    init_children = http.get("/api/v1/web/children").json()["children"]
+    assert init_children == []
+
+    # Create child inline during enroll-code generation with friendly device display_name
+    code_resp = http.post(
+        "/api/v1/web/enroll-code",
+        json={"child_name": "Bé An", "device_display_name": "Laptop Học Tập"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert code_resp.status_code == 200, code_resp.text
     code_data = code_resp.json()
     enroll_code = code_data.get("code") or code_data["enroll_code"]
+    child_id = int(code_data["child_id"])
+    assert code_data["created_child"] is True
+    live_stack["child_id"] = child_id
 
     ipc_resp = _ipc_request(
         ipc_port,
@@ -243,11 +255,17 @@ def test_01_scenario_enrollment_and_identity(live_stack: dict[str, Any]) -> None
     assert "policy_secret" not in payload
     assert live_stack["dpapi_path"].exists()
 
-    # Parent sees device ACTIVE
-    devs = http.get("/api/v1/web/children/3/devices").json()["devices"]
+    # Agent IPC get_status exposes synced child_name & device_display_name
+    status = _ipc_request(ipc_port, "get_status")["payload"]
+    assert status["child_name"] == "Bé An"
+    assert status["device_display_name"] == "Laptop Học Tập"
+
+    # Parent sees device ACTIVE with friendly name
+    devs = http.get(f"/api/v1/web/children/{child_id}/devices").json()["devices"]
     matched = [d for d in devs if d["device_id"] == device_id]
     assert len(matched) == 1
     assert matched[0]["status"] == "ACTIVE"
+    assert matched[0]["device_name"] == "Laptop Học Tập"
     live_stack["device_id"] = device_id
 
     # Wait for Agent WS connection to establish
@@ -264,13 +282,14 @@ def test_02_scenario_policy_sync_and_conflict(live_stack: dict[str, Any]) -> Non
     http: httpx.Client = live_stack["parent_http"]
     csrf: str = live_stack["csrf"]
     ipc_port: int = live_stack["ipc_port"]
+    child_id: int = live_stack["child_id"]
 
-    cur = http.get("/api/v1/web/children/3/policy").json()
+    cur = http.get(f"/api/v1/web/children/{child_id}/policy").json()
     cur_ver = cur["policy_version"]
 
     # Stale expected_version -> 409 conflict
     stale = http.put(
-        "/api/v1/web/children/3/policy",
+        f"/api/v1/web/children/{child_id}/policy",
         json={"expected_version": cur_ver + 50, "daily_quota_min": {"weekday": 75, "weekend": 100}},
         headers={"X-CSRF-Token": csrf},
     )
@@ -278,7 +297,7 @@ def test_02_scenario_policy_sync_and_conflict(live_stack: dict[str, Any]) -> Non
 
     # Valid update -> pushes SYNC_POLICY over WS to Agent
     put_resp = http.put(
-        "/api/v1/web/children/3/policy",
+        f"/api/v1/web/children/{child_id}/policy",
         json={
             "expected_version": cur_ver,
             "daily_quota_min": {"weekday": 80, "weekend": 80},
@@ -301,6 +320,7 @@ def test_03_scenario_events_idempotency_and_2way_realtime(live_stack: dict[str, 
     http: httpx.Client = live_stack["parent_http"]
     csrf: str = live_stack["csrf"]
     ipc_port: int = live_stack["ipc_port"]
+    child_id: int = live_stack["child_id"]
     daemon: FamilioAgentDaemon = live_stack["daemon"]
     reason_vi = "Con cần thêm 15 phút làm nốt bài tập Toán"
 
@@ -351,7 +371,7 @@ def test_03_scenario_events_idempotency_and_2way_realtime(live_stack: dict[str, 
                 {
                     "ts": int(time.time()),
                     "device_id": live_stack["device_id"],
-                    "child_id": 3,
+                    "child_id": child_id,
                     "type": "domain_query",
                     "subject": "khanacademy.org",
                     "duration_sec": 0,
@@ -365,7 +385,7 @@ def test_03_scenario_events_idempotency_and_2way_realtime(live_stack: dict[str, 
         assert r2.status_code == 200 and r2.json()["duplicate"] is True
 
         # Parent approves the unlock request -> Server dispatches ADD_TIME -> Agent pushes extra_time_result
-        req_data = http.get("/api/v1/web/children/3/unlock-requests").json()
+        req_data = http.get(f"/api/v1/web/children/{child_id}/unlock-requests").json()
         reqs = req_data.get("unlock_requests") or req_data.get("items") or []
         target = next(r for r in reqs if r["status"] == "PENDING" and reason_vi in (r.get("reason") or ""))
         dec = http.post(
@@ -440,17 +460,18 @@ def test_04_scenario_emergency_lock_unlock_and_f3_wipe(live_stack: dict[str, Any
     )
 
     # 3. Enqueue local event then trigger F3 DELETE /data -> wipes local queue, preserves DPAPI
+    child_id: int = live_stack["child_id"]
     assert daemon.storage is not None
     daemon.storage.enqueue_event(
         ts=int(time.time()),
         device_id=dev_id,
-        child_id=3,
+        child_id=child_id,
         event_type="domain_query",
         subject="temp-wipe-check.example",
         duration_sec=0,
         policy_id=1,
     )
-    wipe_resp = http.delete("/api/v1/web/children/3/data", headers={"X-CSRF-Token": csrf})
+    wipe_resp = http.delete(f"/api/v1/web/children/{child_id}/data", headers={"X-CSRF-Token": csrf})
     assert wipe_resp.status_code == 200
 
     _wait_until(
@@ -463,11 +484,98 @@ def test_04_scenario_emergency_lock_unlock_and_f3_wipe(live_stack: dict[str, Any
     assert sync_resp["ok"] is True
 
 
+def test_04b_scenario_rename_sync_reward_task_and_pause_2h(live_stack: dict[str, Any]) -> None:
+    """Scenario 4b: Rename child syncs to Agent via SYNC_POLICY; reward task sends ADD_TIME; 2-hour pause & resume work live."""
+    http: httpx.Client = live_stack["parent_http"]
+    csrf: str = live_stack["csrf"]
+    ipc_port: int = live_stack["ipc_port"]
+    child_id: int = live_stack["child_id"]
+    dev_id: str = live_stack["device_id"]
+
+    # 1. Rename child -> Server pushes SYNC_POLICY -> Agent updates child_name in get_status
+    ren = http.patch(
+        f"/api/v1/web/children/{child_id}",
+        json={"name": "Bé Minh Khôi"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert ren.status_code == 200, ren.text
+    _wait_until(
+        lambda: _ipc_request(ipc_port, "get_status")["payload"].get("child_name") == "Bé Minh Khôi",
+        timeout=10.0,
+        desc="Agent synced renamed child_name='Bé Minh Khôi'",
+    )
+
+    # 2. Reward task: create + complete -> ADD_TIME over WS -> IPC extra_time_result with task_title + quota increase
+    quota_before = _ipc_request(ipc_port, "get_status")["payload"]["daily_quota_sec"]
+    task_resp = http.post(
+        f"/api/v1/web/children/{child_id}/tasks",
+        json={"title": "Rửa bát giúp mẹ", "reward_min": 10},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert task_resp.status_code in (200, 201), task_resp.text
+    task_id = task_resp.json()["task_id"]
+
+    ipc_sock = socket.create_connection(("127.0.0.1", ipc_port), timeout=5.0)
+    ipc_sock.settimeout(0.5)
+    ipc_events: list[dict[str, Any]] = []
+    try:
+        comp = http.post(f"/api/v1/web/tasks/{task_id}/complete", headers={"X-CSRF-Token": csrf})
+        assert comp.status_code == 200, comp.text
+
+        buf = bytearray()
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                chunk = ipc_sock.recv(4096)
+                if chunk:
+                    buf.extend(chunk)
+                    while b"\n" in buf:
+                        line, rest = buf.split(b"\n", 1)
+                        buf = bytearray(rest)
+                        ipc_events.append(json.loads(line.decode("utf-8")))
+            except socket.timeout:
+                pass
+            if any(ev.get("type") == "extra_time_result" for ev in ipc_events):
+                break
+        assert any(
+            ev.get("type") == "extra_time_result"
+            and ev.get("payload", {}).get("task_title") == "Rửa bát giúp mẹ"
+            for ev in ipc_events
+        ), f"Expected reward extra_time_result in IPC events: {ipc_events}"
+    finally:
+        ipc_sock.close()
+
+    _wait_until(
+        lambda: _ipc_request(ipc_port, "get_status")["payload"]["daily_quota_sec"] >= quota_before + 600,
+        timeout=8.0,
+        desc="Agent quota increased by 10 min reward task",
+    )
+
+    # 3. 2-hour pause mode -> PAUSE over WS -> Agent pauses -> RESUME over WS -> Agent resumes
+    pause_resp = http.post(f"/api/v1/web/devices/{dev_id}/pause", json={}, headers={"X-CSRF-Token": csrf})
+    assert pause_resp.status_code == 200, pause_resp.text
+    _wait_until(
+        lambda: _ipc_request(ipc_port, "get_status")["payload"]["pause_active"] is True,
+        timeout=8.0,
+        desc="Agent entered 2-hour pause mode",
+    )
+    assert _ipc_request(ipc_port, "get_status")["payload"]["pause_remaining_sec"] > 7000
+
+    resume_resp = http.post(f"/api/v1/web/devices/{dev_id}/resume", headers={"X-CSRF-Token": csrf})
+    assert resume_resp.status_code == 200, resume_resp.text
+    _wait_until(
+        lambda: _ipc_request(ipc_port, "get_status")["payload"]["pause_active"] is False,
+        timeout=8.0,
+        desc="Agent exited pause mode on resume",
+    )
+
+
 def test_05_scenario_verify_parent_and_device_revoke(live_stack: dict[str, Any]) -> None:
     """Scenario 5: verify-parent checks real password + audit_logs; revoke closes WS 4003, returns 403, wipes DPAPI."""
     http: httpx.Client = live_stack["parent_http"]
     csrf: str = live_stack["csrf"]
     ipc_port: int = live_stack["ipc_port"]
+    child_id: int = live_stack["child_id"]
     dev_id: str = live_stack["device_id"]
     daemon: FamilioAgentDaemon = live_stack["daemon"]
 
@@ -487,7 +595,7 @@ def test_05_scenario_verify_parent_and_device_revoke(live_stack: dict[str, Any])
     assert right["ok"] is True
     assert right["payload"]["verified"] is True
 
-    aud_data = http.get("/api/v1/web/children/3/audit-logs").json()
+    aud_data = http.get(f"/api/v1/web/children/{child_id}/audit-logs").json()
     audits = aud_data.get("items") or aud_data.get("audit_logs") or []
     assert any("UNINSTALL" in a["action"] or "VERIFY" in a["action"] for a in audits)
 

@@ -21,6 +21,7 @@ from parent_ui.api.remote_demo import (
     CommandStatus,
     ExtraTimeRequest,
     Notification,
+    PauseSession,
     RemoteCommand,
     RequestStatus,
 )
@@ -31,6 +32,7 @@ from parent_ui.models import (
     DeviceStatus,
     EnrollmentCode,
     ParentSession,
+    RewardTask,
 )
 from parent_ui.models.policy import Policy, validate
 from parent_ui.services.reports import ZONE, UsageStatistics, today
@@ -171,17 +173,46 @@ class LiveRemoteBridge:
                 self.locked[device_id] = latest["type"] == "LOCK"
         return cmds
 
-    def pause(self, device_id: str, minutes: int) -> None:
-        # Pause maps cleanly to ADD_TIME on live OGK-Server (Contract v1)
-        self.send_extra_command(device_id, "ADD_TIME", {"minutes": int(minutes)})
+    def sync_devices_pause(self, devices: list[Device]) -> None:
+        now = time.time()
+        for dev in devices:
+            until = int(getattr(dev, "pause_until", 0) or 0)
+            if until > now and dev.status == "ACTIVE":
+                existing = self.pauses.get(dev.device_id)
+                started = existing.started_at if existing else now
+                self.pauses[dev.device_id] = PauseSession(started, float(until))
+            elif dev.device_id in self.pauses:
+                self.pauses.pop(dev.device_id, None)
+
+    def pause(self, device_id: str, minutes: int = 120) -> None:
+        res = self.client.pause_device(device_id, int(minutes))
+        now = time.time()
+        expires = float(res.get("pause_until") or (now + int(minutes) * 60))
+        self.pauses[device_id] = PauseSession(now, expires)
+        self.restored.discard(device_id)
+        self.notify(f"Đã bật chế độ tạm nghỉ {int(minutes)} phút cho thiết bị.")
 
     def end_pause(self, device_id: str) -> None:
+        self.client.resume_device(device_id)
         self.pauses.pop(device_id, None)
+        self.restored.add(device_id)
+        self.notify("Đã kết thúc chế độ tạm nghỉ, khôi phục kiểm soát.")
 
     def tick(self) -> bool:
-        return False
+        changed = False
+        now = time.time()
+        for dev_id, sess in list(self.pauses.items()):
+            if now >= sess.expires_at:
+                self.pauses.pop(dev_id, None)
+                self.restored.add(dev_id)
+                changed = True
+        return changed
 
     def description(self, device_id: str) -> str:
+        pause = self.pauses.get(device_id)
+        if pause and pause.expires_at > time.time():
+            rem_min = max(1, int((pause.expires_at - time.time() + 59) // 60))
+            return f"Đang tạm nghỉ (còn {rem_min} phút)"
         return "Đã khóa" if self.locked.get(device_id) else "Đang hoạt động"
 
 
@@ -373,21 +404,45 @@ class HttpClient:
             for r in rows
         ]
 
-    def create_child(self, name: str, age_group: str) -> ChildProfile:
+    def create_child(self, name: str, age_group: str = "6-11") -> ChildProfile:
         clean_name = name.strip()
-        if not 1 <= len(clean_name) <= 100 or age_group not in ("6-11", "12-15", "16-18"):
+        if not 1 <= len(clean_name) <= 100:
             raise ApiError("INVALID_PROFILE")
         resp = self._request(
             "POST",
             "/api/v1/web/children",
-            json_body={"name": clean_name, "age_group": age_group},
+            json_body={"name": clean_name, "age_group": age_group or "6-11"},
         )
         data = resp.json()
         return ChildProfile(
             child_id=int(data["child_id"]),
             name=str(data["name"]),
-            age_group=str(data.get("age_group") or age_group),
+            age_group=str(data.get("age_group") or "6-11"),
         )
+
+    def update_child(self, child_id: int, name: str) -> ChildProfile:
+        clean_name = name.strip()
+        if not 1 <= len(clean_name) <= 100:
+            raise ApiError("INVALID_PROFILE")
+        resp = self._request(
+            "PATCH",
+            f"/api/v1/web/children/{int(child_id)}",
+            json_body={"name": clean_name},
+        )
+        data = resp.json()
+        return ChildProfile(
+            child_id=int(data["child_id"]),
+            name=str(data["name"]),
+            age_group=str(data.get("age_group") or "6-11"),
+        )
+
+    def delete_child(self, child_id: int, *, force: bool = False) -> dict[str, Any]:
+        resp = self._request(
+            "DELETE",
+            f"/api/v1/web/children/{int(child_id)}",
+            params={"force": "true" if force else "false"},
+        )
+        return resp.json()
 
     def devices(self, child_id: int) -> list[Device]:
         resp = self._request("GET", f"/api/v1/web/children/{int(child_id)}/devices")
@@ -404,11 +459,14 @@ class HttpClient:
                 conn_state = DeviceStatus.ONLINE
             else:
                 conn_state = DeviceStatus.OFFLINE
+            eff_name = str(r.get("display_name") or r.get("device_name") or r["device_id"])
+            raw_host = str(r.get("hostname") or r.get("device_name") or "")
+            p_until = int(r.get("pause_until") or 0)
             result.append(
                 Device(
                     device_id=str(r["device_id"]),
                     child_id=int(r["child_id"]),
-                    device_name=str(r.get("device_name") or r["device_id"]),
+                    device_name=eff_name,
                     quota_used_sec=int(r.get("quota_used_sec") or 0),
                     os_version=str(r.get("os_version") or "Windows"),
                     agent_version=str(r.get("agent_version") or "1.0.0"),
@@ -417,18 +475,109 @@ class HttpClient:
                     last_heartbeat_at=hb_int,
                     tray_ui_alive=bool(r["tray_ui_alive"]) if r.get("tray_ui_alive") is not None else None,
                     fail_open_active=bool(r["fail_open_active"]) if r.get("fail_open_active") is not None else None,
+                    hostname=raw_host,
+                    pause_until=p_until if p_until > now else 0,
                 )
             )
+        if self._remote is not None:
+            self._remote.sync_devices_pause(result)
         return result
 
-    def enroll_code(self, child_id: int) -> EnrollmentCode:
-        resp = self._request("POST", f"/api/v1/web/children/{int(child_id)}/enroll-code")
+    def enroll_code(self, child_id: int, device_display_name: str | None = None) -> EnrollmentCode:
+        body = {"device_display_name": device_display_name.strip()} if device_display_name and device_display_name.strip() else None
+        resp = self._request("POST", f"/api/v1/web/children/{int(child_id)}/enroll-code", json_body=body)
         data = resp.json()
         return EnrollmentCode(
             child_id=int(data["child_id"]),
             expires_at=int(data["expires_at"]),
             code=str(data["code"]),
         )
+
+    def create_enroll_code_flexible(
+        self,
+        *,
+        child_id: int | None = None,
+        child_name: str | None = None,
+        device_display_name: str | None = None,
+    ) -> EnrollmentCode:
+        payload: dict[str, Any] = {}
+        if child_id is not None:
+            payload["child_id"] = int(child_id)
+        elif child_name and child_name.strip():
+            payload["child_name"] = child_name.strip()
+        else:
+            raise ApiError("INVALID_PROFILE")
+        if device_display_name and device_display_name.strip():
+            payload["device_display_name"] = device_display_name.strip()
+        resp = self._request("POST", "/api/v1/web/enroll-code", json_body=payload)
+        data = resp.json()
+        return EnrollmentCode(
+            child_id=int(data["child_id"]),
+            expires_at=int(data["expires_at"]),
+            code=str(data["code"]),
+            child_name=str(data.get("child_name") or ""),
+            created_child=bool(data.get("created_child", False)),
+        )
+
+    def rename_device(self, device_id: str, display_name: str) -> dict[str, Any]:
+        resp = self._request(
+            "PATCH",
+            f"/api/v1/web/devices/{device_id}",
+            json_body={"display_name": display_name.strip()},
+        )
+        return resp.json()
+
+    def pause_device(self, device_id: str, duration_min: int = 120) -> dict[str, Any]:
+        resp = self._request(
+            "POST",
+            f"/api/v1/web/devices/{device_id}/pause",
+            json_body={"duration_min": int(duration_min)},
+        )
+        return resp.json()
+
+    def resume_device(self, device_id: str) -> dict[str, Any]:
+        resp = self._request("POST", f"/api/v1/web/devices/{device_id}/resume")
+        return resp.json()
+
+    def list_tasks(self, child_id: int) -> list[RewardTask]:
+        resp = self._request("GET", f"/api/v1/web/children/{int(child_id)}/tasks")
+        return [
+            RewardTask(
+                task_id=int(t["task_id"]),
+                child_id=int(t["child_id"]),
+                title=str(t["title"]),
+                reward_min=int(t["reward_min"]),
+                status=str(t.get("status") or "PENDING"),
+                created_at=int(t.get("created_at") or 0),
+                completed_at=int(t["completed_at"]) if t.get("completed_at") is not None else None,
+            )
+            for t in resp.json().get("tasks", [])
+        ]
+
+    def create_task(self, child_id: int, title: str, reward_min: int) -> RewardTask:
+        resp = self._request(
+            "POST",
+            f"/api/v1/web/children/{int(child_id)}/tasks",
+            json_body={"title": title.strip(), "reward_min": int(reward_min)},
+        )
+        t = resp.json()
+        return RewardTask(
+            task_id=int(t["task_id"]),
+            child_id=int(t["child_id"]),
+            title=str(t["title"]),
+            reward_min=int(t["reward_min"]),
+            status=str(t.get("status") or "PENDING"),
+            created_at=int(t.get("created_at") or 0),
+            completed_at=None,
+        )
+
+    def complete_task(self, task_id: int) -> dict[str, Any]:
+        resp = self._request("POST", f"/api/v1/web/tasks/{int(task_id)}/complete")
+        return resp.json()
+
+    def delete_task(self, task_id: int) -> dict[str, Any]:
+        resp = self._request("DELETE", f"/api/v1/web/tasks/{int(task_id)}")
+        return resp.json()
 
     def revoke(self, device_id: str) -> None:
         self._request("POST", f"/api/v1/web/devices/{device_id}/revoke")

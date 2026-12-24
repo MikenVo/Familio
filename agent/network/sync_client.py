@@ -534,13 +534,24 @@ class SyncClient:
             server_time=server_time,
         )
 
-        # 2. Ghi nhận mốc kết nối thành công mới nhất và tắt Fail-Open (M5)
+        # 2. Ghi nhận mốc kết nối thành công mới nhất, tắt Fail-Open (M5) và đồng bộ tên bé / tạm nghỉ
+        hb_child_name = data.get("child_name")
+        hb_dev_disp = data.get("device_display_name")
+        hb_pause_raw = data.get("pause_until")
+        hb_pause_until = max(0, int(hb_pause_raw)) if hb_pause_raw is not None else None
         self.storage.update_sync_state(
             last_server_contact_ts=server_time,
             last_sync_success=server_time,
             fail_open_active=False,
+            child_name=str(hb_child_name).strip() if isinstance(hb_child_name, str) else None,
+            device_display_name=str(hb_dev_disp).strip() if isinstance(hb_dev_disp, str) else None,
+            pause_until=hb_pause_until,
         )
         self._apply_fail_open_state(False)
+        if hb_pause_until is not None:
+            for enforcer in (self.screentime, self.app_controller, self.dns_proxy):
+                if enforcer is not None and hasattr(enforcer, "set_pause_until"):
+                    enforcer.set_pause_until(hb_pause_until)
 
         # 3. Xử lý danh sách lệnh khẩn đính kèm trong Heartbeat (pending_commands)
         raw_commands = data.get("pending_commands")
@@ -783,6 +794,22 @@ class SyncClient:
             signature=signature,
             policy_secret_hex=policy_secret,
         )
+
+        # Đồng bộ tên bé, tên hiển thị thiết bị & mốc tạm nghỉ từ Policy đã xác thực HMAC
+        pol_child_name = policy_obj.get("child_name")
+        pol_dev_disp = policy_obj.get("device_display_name")
+        pol_pause_raw = policy_obj.get("pause_until")
+        pol_pause_until = max(0, int(pol_pause_raw)) if pol_pause_raw is not None else None
+        if isinstance(pol_child_name, str) or isinstance(pol_dev_disp, str) or pol_pause_until is not None:
+            self.storage.update_sync_state(
+                child_name=pol_child_name.strip() if isinstance(pol_child_name, str) else None,
+                device_display_name=pol_dev_disp.strip() if isinstance(pol_dev_disp, str) else None,
+                pause_until=pol_pause_until,
+            )
+            if pol_pause_until is not None:
+                for enforcer in (self.screentime, self.app_controller, self.dns_proxy):
+                    if enforcer is not None and hasattr(enforcer, "set_pause_until"):
+                        enforcer.set_pause_until(pol_pause_until)
 
         # Cập nhật cấu hình ngưỡng lệch đồng hồ và số ngày fail-open từ Policy mới nếu có
         if policy_obj.get("clock_skew_threshold_sec") is not None:

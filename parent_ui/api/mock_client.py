@@ -10,7 +10,7 @@ import time
 from enum import Enum
 from math import ceil
 
-from parent_ui.models import ApiError, ChildProfile, Device, DeviceStatus, EnrollmentCode, ParentSession
+from parent_ui.models import ApiError, ChildProfile, Device, DeviceStatus, EnrollmentCode, ParentSession, RewardTask
 
 
 class Scenario(Enum):
@@ -40,6 +40,7 @@ class MockClient:
         self.policy_audit = []
         self.policy_error = None
         self.families = {}
+        self.tasks = {}
         self.active_email = None
         self.policy_error = None
         self.device_error = None
@@ -120,16 +121,42 @@ class MockClient:
             raise ApiError("ACCESS_DENIED")
         return [d for d in devices if d.child_id == child_id]
 
-    def create_child(self, name, age_group):
+    def create_child(self, name, age_group="6-11"):
         children, _, _ = self.family()
-        if not 1 <= len(name.strip()) <= 100 or age_group not in ("6-11", "12-15", "16-18"):
+        if not 1 <= len(name.strip()) <= 100:
             raise ApiError("INVALID_PROFILE")
-        child = ChildProfile(max((c.child_id for c in children), default=0)+1, name.strip(), age_group)
+        child = ChildProfile(max((c.child_id for c in children), default=0)+1, name.strip(), age_group or "6-11")
         children.append(child)
-        self.record_activity(child.child_id, "CREATE_CHILD", child.name, None, {"age_group":age_group})
+        self.record_activity(child.child_id, "CREATE_CHILD", child.name, None, {"name": child.name})
         return child
 
-    def enroll_code(self, child_id):
+    def update_child(self, child_id, name):
+        children, _, _ = self.family()
+        clean = name.strip()
+        if not 1 <= len(clean) <= 100:
+            raise ApiError("INVALID_PROFILE")
+        for i, c in enumerate(children):
+            if c.child_id == child_id:
+                updated = replace(c, name=clean)
+                children[i] = updated
+                self.record_activity(child_id, "UPDATE_CHILD", clean, {"name": c.name}, {"name": clean})
+                return updated
+        raise ApiError("ACCESS_DENIED")
+
+    def delete_child(self, child_id, *, force=False):
+        children, devices, _ = self.family()
+        target = next((c for c in children if c.child_id == child_id), None)
+        if target is None:
+            raise ApiError("ACCESS_DENIED")
+        active = [d for d in devices if d.child_id == child_id and d.connection != DeviceStatus.REVOKED]
+        if active and not force:
+            raise ApiError("CHILD_HAS_ACTIVE_DEVICES")
+        children[:] = [c for c in children if c.child_id != child_id]
+        devices[:] = [d for d in devices if d.child_id != child_id]
+        self.record_activity(child_id, "DELETE_CHILD", target.name, {"name": target.name}, None)
+        return {"ok": True, "child_id": child_id}
+
+    def enroll_code(self, child_id, device_display_name=None):
         self.devices(child_id)
         alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         code = "-".join("".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(2))
@@ -137,6 +164,72 @@ class MockClient:
         self.family()[2][code] = enrollment
         self.record_activity(child_id, "CREATE_ENROLL_CODE", str(child_id), None, {"expires_at":enrollment.expires_at})
         return enrollment
+
+    def create_enroll_code_flexible(self, *, child_id=None, child_name=None, device_display_name=None):
+        created_child = False
+        cname = ""
+        if child_id is None:
+            if not child_name or not child_name.strip():
+                raise ApiError("INVALID_PROFILE")
+            c = self.create_child(child_name.strip())
+            child_id = c.child_id
+            cname = c.name
+            created_child = True
+        else:
+            c = next((p for p in self.children() if p.child_id == child_id), None)
+            cname = c.name if c else ""
+        enr = self.enroll_code(child_id, device_display_name=device_display_name)
+        return EnrollmentCode(child_id, enr.expires_at, enr.code, child_name=cname, created_child=created_child)
+
+    def rename_device(self, device_id, display_name):
+        _, devices, _ = self.family()
+        for i, device in enumerate(devices):
+            if device.device_id == device_id:
+                new_name = display_name.strip() or device.hostname or device.device_name
+                devices[i] = replace(device, device_name=new_name, hostname=device.hostname or device.device_name)
+                self.record_activity(device.child_id, "UPDATE_DEVICE", device_id, device.device_name, new_name)
+                return {"ok": True, "device_id": device_id, "display_name": new_name}
+        raise ApiError("ACCESS_DENIED")
+
+    def list_tasks(self, child_id):
+        self.devices(child_id)
+        return list(self.tasks.get((self.active_email, child_id), []))
+
+    def create_task(self, child_id, title, reward_min):
+        self.devices(child_id)
+        bucket = self.tasks.setdefault((self.active_email, child_id), [])
+        tid = max((t.task_id for t in bucket), default=0) + 1
+        task = RewardTask(tid, child_id, title.strip(), int(reward_min), "PENDING", int(time.time()), None)
+        bucket.insert(0, task)
+        self.record_activity(child_id, "CREATE_REWARD_TASK", title.strip(), None, {"reward_min": int(reward_min)})
+        return task
+
+    def complete_task(self, task_id):
+        self.family()
+        for (em, cid), bucket in self.tasks.items():
+            if em != self.active_email:
+                continue
+            for i, t in enumerate(bucket):
+                if t.task_id == task_id:
+                    if t.status == "COMPLETED":
+                        raise ApiError("ALREADY_DONE")
+                    done = replace(t, status="COMPLETED", completed_at=int(time.time()))
+                    bucket[i] = done
+                    self.record_activity(cid, "COMPLETE_REWARD_TASK", t.title, "PENDING", {"reward_min": t.reward_min})
+                    return {"task_id": task_id, "status": "COMPLETED", "reward_min": t.reward_min}
+        raise ApiError("ACCESS_DENIED")
+
+    def delete_task(self, task_id):
+        self.family()
+        for (em, cid), bucket in self.tasks.items():
+            if em != self.active_email:
+                continue
+            for i, t in enumerate(bucket):
+                if t.task_id == task_id:
+                    bucket.pop(i)
+                    self.record_activity(cid, "DELETE_REWARD_TASK", t.title, t.status, None)
+                    return {"ok": True, "task_id": task_id}
+        raise ApiError("ACCESS_DENIED")
 
     def simulate_pair(self, code):
         _, devices, codes = self.family()

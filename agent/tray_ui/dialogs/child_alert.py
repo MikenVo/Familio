@@ -19,6 +19,8 @@ MESSAGES = {
                 "Bố mẹ sẽ xem lời nhắn của em sớm nhé. Trong lúc chờ, em không cần gửi lại."),
     "approved": ("ĐÃ PHÊ DUYỆT", "Bố mẹ đã đồng ý!",
                  "Em được thêm 15 phút. Hãy sử dụng khoảng thời gian này thật hợp lý nhé!"),
+    "reward_granted": ("THƯỞNG NHIỆM VỤ", "Chúc mừng em được thưởng giờ!",
+                       "Bố mẹ vừa thưởng thêm thời gian sử dụng cho em vì đã hoàn thành nhiệm vụ."),
     "rejected": ("CHƯA ĐƯỢC DUYỆT", "Lần này chưa được rồi",
                  "Bố mẹ chưa thể đồng ý yêu cầu này. Em có thể trao đổi thêm với bố mẹ nhé."),
     "error": ("MẤT KẾT NỐI", "Chưa gửi được yêu cầu",
@@ -171,6 +173,16 @@ class ChildAlert(QDialog):
             title = f"Xin thêm {self.minutes.value()} phút"
         elif mode == "approved":
             body = f"Em được thêm {granted_mins} phút. Hãy sử dụng khoảng thời gian này thật hợp lý nhé!"
+        elif mode == "reward_granted":
+            r_mins = int(self._event_data.get("granted_minutes") or granted_mins or 15)
+            t_title = str(self._event_data.get("task_title") or "").strip()
+            title = f"Em được thưởng +{r_mins} phút! 🎉"
+            default_r_body = (
+                f"Chúc mừng em đã hoàn thành nhiệm vụ \"{t_title}\" và được cộng thêm {r_mins} phút!"
+                if t_title
+                else f"Chúc mừng em vừa được thưởng thêm {r_mins} phút sử dụng!"
+            )
+            body = str(self._event_data.get("message") or default_r_body)
         elif mode == "error" and getattr(self.client, "last_error_message", ""):
             body = self.client.last_error_message
         elif mode == "app_blocked":
@@ -213,7 +225,7 @@ class ChildAlert(QDialog):
         tone = (
             "danger" if mode in ("error", "emergency", "app_blocked", "lock_countdown", "device_revoked")
             else "warning" if mode in ("rejected", "outside", "blocked_domain", "group_warning", "data_wiped")
-            else "success" if mode in ("approved", "device_unlocked")
+            else "success" if mode in ("approved", "reward_granted", "device_unlocked")
             else "default"
         )
         self.tag.setProperty("tone", tone)
@@ -228,7 +240,11 @@ class ChildAlert(QDialog):
             "pending": f"Xin thêm {req_mins} phút",
             "approved": f"+{granted_mins} phút",
         }.get(mode)
-        if mode == "outside":
+        if mode == "reward_granted":
+            r_mins = int(self._event_data.get("granted_minutes") or granted_mins or 15)
+            t_title = str(self._event_data.get("task_title") or "").strip()
+            info = f"+{r_mins} phút · {t_title}" if t_title else f"+{r_mins} phút thưởng"
+        elif mode == "outside":
             info = "Tiếp theo · " + self.client.next_text()
         elif mode == "app_blocked":
             info = f"Ứng dụng · {self._event_data.get('app_name', '—')}"
@@ -259,6 +275,7 @@ class ChildAlert(QDialog):
             "form": ("Gửi yêu cầu", "Hủy"),
             "error": ("Thử lại", "Để sau"),
             "approved": ("Tuyệt quá", ""),
+            "reward_granted": ("Tuyệt quá", ""),
         }.get(mode, ("Đã hiểu", ""))
         y = 305 if mode == "form" else 264 if info else 213
         self.secondary.setVisible(bool(secondary))

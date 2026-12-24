@@ -1,6 +1,7 @@
 """
 Script tạo dữ liệu mẫu (seed) cho OGK-Server (Mục 8 & F5).
-Tạo tài khoản phụ huynh demo và trẻ mẫu (child_id = 3) nếu chưa có.
+Chỉ tạo sẵn các tài khoản đăng nhập mẫu (parent, child-view, admin);
+để danh sách hồ sơ trẻ trống ban đầu để phụ huynh tự đặt tên linh hoạt.
 """
 
 import hashlib
@@ -43,29 +44,16 @@ def seed_demo_data() -> None:
             parent_id = parent["parent_id"]
             print(f"[SEED] Phụ huynh demo đã tồn tại (parent_id={parent_id})")
 
-        child = conn.execute("SELECT child_id FROM children WHERE child_id = 3").fetchone()
-        if child is None:
-            conn.execute(
-                """
-                INSERT INTO children (child_id, parent_id, name, age_group, created_at)
-                VALUES (3, ?, 'Bé Minh', '6-11', ?)
-                """,
-                (parent_id, now),
-            )
-            print("[SEED] Đã tạo trẻ mẫu: Bé Minh (child_id=3, nhóm 6-11 tuổi)")
-        else:
-            print("[SEED] Trẻ mẫu child_id=3 đã tồn tại")
-
-        # Tài khoản vai trò child-view (minh bạch cho trẻ xem báo cáo & audit logs của chính mình)
+        # Tài khoản vai trò child-view (minh bạch cho trẻ xem báo cáo & audit logs; chưa gắn sẵn trẻ cứng)
         child_view_email = "child@familio.local"
         child_view_pass = "FamilioChild@2026!"
         if conn.execute("SELECT 1 FROM parents WHERE email = ?", (child_view_email,)).fetchone() is None:
             conn.execute(
                 """
                 INSERT INTO parents (email, password_hash, full_name, role, linked_child_id, created_at)
-                VALUES (?, ?, ?, 'child-view', 3, ?)
+                VALUES (?, ?, ?, 'child-view', NULL, ?)
                 """,
-                (child_view_email, hash_password_scrypt(child_view_pass), "Bé Minh (Child View)", now),
+                (child_view_email, hash_password_scrypt(child_view_pass), "Tài khoản trẻ (Child View)", now),
             )
             print(f"[SEED] Đã tạo tài khoản child-view: {child_view_email} / {child_view_pass}")
 

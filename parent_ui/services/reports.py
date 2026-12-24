@@ -131,7 +131,8 @@ def filtered(events, query="", action=None, actor=None, since=0):
 def action_name(event):
     if event.action == "DEMO_SECURITY":
         return str(event.new_value)
-    return {"CREATE_CHILD":"Thêm hồ sơ trẻ", "CREATE_ENROLL_CODE":"Tạo mã ghép đôi",
+    return {"CREATE_CHILD":"Thêm hồ sơ trẻ", "UPDATE_CHILD":"Đổi tên hồ sơ trẻ", "DELETE_CHILD":"Xóa hồ sơ trẻ",
+            "CREATE_ENROLL_CODE":"Tạo mã ghép đôi", "UPDATE_DEVICE":"Đổi tên thiết bị",
             "DEMO_ENROLLED":"Ghép đôi thiết bị", "REVOKE_DEVICE":"Thu hồi thiết bị",
             "UPDATE_POLICY":"Cập nhật chính sách", "APPROVED":"Duyệt thêm giờ", "REJECTED":"Từ chối thêm giờ",
             "DECIDE_UNLOCK_REQUEST":"Xử lý yêu cầu thêm giờ", "DISPATCH_COMMAND":"Gửi lệnh điều khiển thiết bị",
@@ -140,5 +141,7 @@ def action_name(event):
             "PARENT_VERIFY_DEVICE":"Xác thực phụ huynh trên máy trẻ",
             "PARENT_VERIFY_FAILED":"Nhập sai mật khẩu phụ huynh",
             "UNINSTALL_REQUESTED":"Yêu cầu gỡ cài đặt Familio",
+            "CREATE_REWARD_TASK":"Tạo nhiệm vụ thưởng giờ", "COMPLETE_REWARD_TASK":"Hoàn thành & thưởng giờ",
+            "DELETE_REWARD_TASK":"Xóa nhiệm vụ thưởng giờ",
             "LOCK":"Gửi lệnh khóa", "UNLOCK":"Gửi lệnh mở khóa", "START_PAUSE":"Bắt đầu tạm nghỉ",
             "END_PAUSE":"Kết thúc tạm nghỉ"}.get(event.action,event.action)

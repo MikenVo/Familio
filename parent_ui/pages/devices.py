@@ -4,7 +4,16 @@ from parent_ui.resources import ROOT
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 
 from parent_ui.components.widgets import Dropdown, button, label
-from parent_ui.dialogs.devices import AddChild, Enrollment, ERRORS, Form, Revoke
+from parent_ui.dialogs.devices import (
+    AddChild,
+    DeleteChild,
+    Enrollment,
+    ERRORS,
+    Form,
+    RenameChild,
+    RenameDevice,
+    Revoke,
+)
 from parent_ui.models import ApiError, DeviceStatus
 
 
@@ -73,7 +82,7 @@ class Devices(QWidget):
         form.open()
 
     def enroll(self):
-        self.show_form(Enrollment(self) if self.family.profiles else AddChild(self))
+        self.show_form(Enrollment(self))
 
     def render(self, *_):
         while self.panel.count():
@@ -91,25 +100,35 @@ class Devices(QWidget):
             return item
         toolbar = QHBoxLayout()
         body.addLayout(toolbar)
+        action("Thêm thiết bị", self.enroll, toolbar, style="primary")
         action("Thêm hồ sơ trẻ", lambda: self.show_form(AddChild(self)), toolbar)
         action("Làm mới", self.refresh, toolbar)
         if not self.family.profiles:
-            body.addWidget(label("Chưa có hồ sơ trẻ. Thêm hồ sơ để bắt đầu ghép đôi."))
+            empty_card = QFrame(objectName="card")
+            ec_layout = QVBoxLayout(empty_card)
+            ec_layout.setContentsMargins(20, 20, 20, 20)
+            ec_layout.addWidget(label("Chưa có hồ sơ trẻ nào", "section"))
+            ec_layout.addWidget(label("Hãy bấm \"Thêm thiết bị\" để nhập tên bé và tạo ngay mã ghép đôi 8 ký tự cho máy tính của con."))
+            body.addWidget(empty_card)
             return
         body.addWidget(label("Hồ sơ đang quản lý", "field"))
         profiles = self.family.profiles
-        idx = next(i for i,p in enumerate(profiles) if p.child_id == self.family.child_id)
-        options = [f"{p.name} · {p.age_group} tuổi · {len(self.family.by_child[p.child_id])} thiết bị" for p in profiles]
+        idx = next((i for i, p in enumerate(profiles) if p.child_id == self.family.child_id), 0)
+        options = [f"{p.name} · {len(self.family.by_child.get(p.child_id, []))} thiết bị" for p in profiles]
+        profile_row = QHBoxLayout()
         picker = Dropdown(options, text_width=235)
         picker.choose(idx)
         picker.setIcon(QIcon(str(ROOT / "assets/avatar.png")))
         picker.selected.connect(self.family.choose)
-        body.addWidget(picker)
+        profile_row.addWidget(picker)
         profile = profiles[idx]
-        action("Thêm thiết bị", self.enroll, style="primary")
-        devices = self.family.by_child[profile.child_id]
+        devices = self.family.by_child.get(profile.child_id, [])
+        active_cnt = sum(1 for d in devices if d.connection != DeviceStatus.REVOKED)
+        action("Đổi tên bé", lambda: self.show_form(RenameChild(self, profile)), profile_row)
+        action("Xóa hồ sơ", lambda: self.show_form(DeleteChild(self, profile, active_cnt)), profile_row, style="danger")
+        body.addLayout(profile_row)
         if not devices:
-            body.addWidget(label("Hồ sơ này chưa có thiết bị."))
+            body.addWidget(label(f"Hồ sơ {profile.name} chưa có thiết bị nào."))
         if devices and not self.compact:
             table = QFrame(objectName="card")
             grid = QGridLayout(table)
@@ -118,7 +137,8 @@ class Devices(QWidget):
             for col, title in enumerate(("Thiết bị", "Hệ điều hành", "Trạng thái", "Heartbeat", "Thao tác")):
                 grid.addWidget(label(title, "field"), 0, col)
             for row, device in enumerate(devices, start=1):
-                for col, text in enumerate((device.device_name, device.os_version,
+                host_note = f"\n({device.hostname})" if getattr(device, "hostname", "") and device.hostname != device.device_name else ""
+                for col, text in enumerate((device.device_name + host_note, device.os_version,
                                             device.connection.value + " · " + self.remote.description(device.device_id), device.heartbeat)):
                     grid.addWidget(label(text), row, col)
                 actions = QHBoxLayout()
@@ -130,7 +150,8 @@ class Devices(QWidget):
             card = QFrame(objectName="card")
             content = QVBoxLayout(card)
             content.addWidget(label(device.device_name, "section"))
-            content.addWidget(label(details(device)+"\n"+self.remote.description(device.device_id)))
+            host_line = f"Tên máy gốc: {device.hostname}\n" if getattr(device, "hostname", "") and device.hostname != device.device_name else ""
+            content.addWidget(label(host_line + details(device)+"\n"+self.remote.description(device.device_id)))
             controls = QHBoxLayout()
             content.addLayout(controls)
             self.device_actions(controls, profile, device)
@@ -140,6 +161,10 @@ class Devices(QWidget):
         show = button("Chi tiết")
         show.clicked.connect(lambda: self.detail(profile, device))
         controls.addWidget(show)
+        rename = button("Đổi tên")
+        rename.setEnabled(device.connection != DeviceStatus.REVOKED)
+        rename.clicked.connect(lambda: self.show_form(RenameDevice(self, device)))
+        controls.addWidget(rename)
         revoke = button("Thu hồi")
         revoke.setEnabled(device.connection != DeviceStatus.REVOKED)
         revoke.clicked.connect(lambda: self.show_form(Revoke(self, profile, device)))

@@ -38,6 +38,8 @@ VALID_COMMAND_TYPES: frozenset[str] = frozenset({
     "LOCK",
     "UNLOCK",
     "WIPE_LOCAL_DATA",
+    "PAUSE",
+    "RESUME",
 })
 
 
@@ -267,10 +269,16 @@ class CommandDispatcher:
             req_id = f"cmd-{command_id}"
 
         raw_msg = payload.get("message")
+        task_title = str(payload.get("task_title") or "").strip() or None
+        reason = str(payload.get("reason") or "").strip() or None
         message = (
             str(raw_msg).strip()
             if isinstance(raw_msg, str) and raw_msg.strip()
-            else f"Phụ huynh đã đồng ý cấp thêm {granted_minutes} phút sử dụng."
+            else (
+                f"Chúc mừng! Em được thưởng +{granted_minutes} phút vì hoàn thành nhiệm vụ: {task_title}"
+                if task_title
+                else f"Phụ huynh đã đồng ý cấp thêm {granted_minutes} phút sử dụng."
+            )
         )
 
         event_payload: dict[str, Any] = {
@@ -279,6 +287,10 @@ class CommandDispatcher:
             "granted_minutes": granted_minutes,
             "message": message,
         }
+        if task_title:
+            event_payload["task_title"] = task_title
+        if reason:
+            event_payload["reason"] = reason
 
         if self.pipe_server is not None:
             try:
@@ -290,6 +302,8 @@ class CommandDispatcher:
                         approved=True,
                         granted_minutes=granted_minutes,
                         message=message,
+                        task_title=task_title,
+                        reason=reason,
                     )
                 elif hasattr(self.pipe_server, "broadcast_event") and callable(
                     self.pipe_server.broadcast_event
@@ -354,7 +368,9 @@ class CommandDispatcher:
             return "EXECUTED", f"Synchronized policy immediately{ver_suffix}"
 
         if cmd_type == "ADD_TIME":
-            raw_minutes = payload.get("minutes", 15)
+            raw_minutes = payload.get("minutes")
+            if raw_minutes is None:
+                raw_minutes = payload.get("extra_minutes", 15)
             try:
                 minutes_f = float(raw_minutes)
             except (TypeError, ValueError) as exc:
@@ -474,6 +490,48 @@ class CommandDispatcher:
                 else "Workstation unlocked"
             )
             return "EXECUTED", detail_msg
+
+        if cmd_type == "PAUSE":
+            raw_until = payload.get("pause_until")
+            raw_dur = payload.get("duration_min", 120)
+            dur_min = max(1, min(240, int(raw_dur))) if raw_dur is not None else 120
+            pause_until = (
+                int(raw_until)
+                if raw_until is not None and int(raw_until) > 0
+                else (exec_ts + dur_min * 60)
+            )
+            self.storage.update_sync_state(pause_until=pause_until)
+            for enf in (self.screentime, self.app_controller, self.dns_proxy):
+                if enf is not None and hasattr(enf, "set_pause_until"):
+                    enf.set_pause_until(pause_until)
+            self.execution_counts["PAUSE"] = self.execution_counts.get("PAUSE", 0) + 1
+            if self.pipe_server is not None and hasattr(self.pipe_server, "push_pause_updated"):
+                try:
+                    self.pipe_server.push_pause_updated(
+                        pause_active=True,
+                        pause_until=pause_until,
+                        message=f"Phụ huynh đã bật chế độ tạm nghỉ ({dur_min} phút). Mọi giới hạn tạm thời được tạm dừng.",
+                    )
+                except Exception as exc:
+                    logger.debug("Không thể đẩy sự kiện pause_updated sang Tray UI: %s", exc)
+            return "EXECUTED", f"Paused enforcement until {pause_until} ({dur_min}m)"
+
+        if cmd_type == "RESUME":
+            self.storage.update_sync_state(pause_until=0)
+            for enf in (self.screentime, self.app_controller, self.dns_proxy):
+                if enf is not None and hasattr(enf, "set_pause_until"):
+                    enf.set_pause_until(0)
+            self.execution_counts["RESUME"] = self.execution_counts.get("RESUME", 0) + 1
+            if self.pipe_server is not None and hasattr(self.pipe_server, "push_pause_updated"):
+                try:
+                    self.pipe_server.push_pause_updated(
+                        pause_active=False,
+                        pause_until=0,
+                        message="Phụ huynh đã kết thúc chế độ tạm nghỉ. Các giới hạn đã được bật lại.",
+                    )
+                except Exception as exc:
+                    logger.debug("Không thể đẩy sự kiện pause_updated sang Tray UI: %s", exc)
+            return "EXECUTED", "Resumed enforcement immediately"
 
         if cmd_type == "WIPE_LOCAL_DATA":
             raw_wipe_ts = payload.get("wipe_before_ts")

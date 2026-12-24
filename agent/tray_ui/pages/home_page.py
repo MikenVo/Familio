@@ -11,7 +11,7 @@ class HomePage(QWidget):
         super().__init__()
         self.client = client
         self.setFixedSize(736, 680)
-        label(self, f"Chào {client.sample.name}! 👋", "welcome", 32, 27, 580, 34)
+        self.welcome = label(self, self._greeting_text(), "welcome", 32, 27, 580, 34)
         label(self, "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé.",
               "subtitle", 32, 61, 600, 22)
         Picture(self, "avatar", 660, 30, 44)
@@ -48,6 +48,7 @@ class HomePage(QWidget):
         self.bar.setTextVisible(False)
         self.summary = label(budget, "", "summary", 20, 273, 222, 20)
         client.changed.connect(self.refresh)
+        client.state_changed.connect(self._refresh_greeting)
         self.refresh()
 
         schedule = Card("Lịch sử dụng hôm nay", 672, 190)
@@ -89,7 +90,19 @@ class HomePage(QWidget):
         self.slots[1][0].setText("Khung giờ tiếp theo")
         self.slots[1][1].setText(self.client.next_text() if offset else following)
 
+    def _greeting_text(self) -> str:
+        raw_name = str(getattr(self.client, "child_name", "") or "").strip()
+        if not raw_name and not getattr(self.client, "is_live", False):
+            raw_name = str(getattr(self.client.sample, "name", "") or "").strip()
+        if raw_name:
+            return f"Chào {raw_name}! 👋"
+        return "Chào em! 👋"
+
+    def _refresh_greeting(self):
+        self.welcome.setText(self._greeting_text())
+
     def refresh(self):
+        self._refresh_greeting()
         # Round the remaining budget up to keep both minute labels complementary.
         quota = self.client.quota
         used = self.client.used
@@ -102,8 +115,17 @@ class HomePage(QWidget):
         pending = self.client.request_state == "pending"
         self.extra.setEnabled(not pending)
         self.extra.setText("Yêu cầu đang chờ" if pending else "  Xin thêm 15 phút")
-        message = {"outside": "Ngoài khung giờ cho phép", "emergency": "Thiết bị đang tạm khóa",
-                   "break": "Đang trong chế độ tạm nghỉ"}.get(self.client.restriction)
+        pause_active = bool(getattr(self.client, "pause_active", False))
+        pause_rem = int(getattr(self.client, "pause_remaining_sec", 0) or 0)
+        if pause_active and pause_rem > 0:
+            h, r = divmod(pause_rem, 3600)
+            m = (r + 59) // 60 if h else r // 60
+            s = r % 60
+            rem_str = f"{h}g {m:02}p" if h else f"{m:02}:{s:02}"
+            message = f"Đang tạm nghỉ · còn {rem_str}"
+        else:
+            message = {"outside": "Ngoài khung giờ cho phép", "emergency": "Thiết bị đang tạm khóa",
+                       "break": "Đang trong chế độ tạm nghỉ"}.get(self.client.restriction)
         if not message and getattr(self.client, "lock_active", False):
             lock_r = str(getattr(self.client, "lock_reason", "") or "")
             if lock_r in ("outside_schedule", "schedule_restricted"):

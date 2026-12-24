@@ -11,7 +11,9 @@ from parent_ui.models import ApiError
 ERRORS = {
     "NETWORK": "Lỗi kết nối. Vui lòng thử lại.",
     "ACCESS_DENIED": "Bạn không có quyền thực hiện thao tác này.",
-    "INVALID_PROFILE": "Tên phải từ 1 đến 100 ký tự. Hãy kiểm tra nhóm tuổi.",
+    "INVALID_PROFILE": "Tên bé phải từ 1 đến 100 ký tự.",
+    "INVALID_CHILD_NAME": "Tên bé phải từ 1 đến 100 ký tự.",
+    "CHILD_HAS_ACTIVE_DEVICES": "Hồ sơ đang còn thiết bị hoạt động.",
     "CODE_EXPIRED": "Mã đã hết hạn hoặc đã được sử dụng.",
     "SESSION_EXPIRED": "Phiên đã hết hạn.",
 }
@@ -62,26 +64,82 @@ class Form(ParentioDialog):
 class AddChild(Form):
     def __init__(self, page):
         super().__init__(page, "Thêm hồ sơ trẻ")
-        self.body.addWidget(label("Họ và tên", "field"))
-        self.name = Input("Tên của trẻ")
+        self.body.addWidget(label("Tên bé là gì?", "field"))
+        self.name = Input("Ví dụ: Bé An, Bống, Bin…")
         self.body.addWidget(self.name)
-        self.body.addWidget(label("Nhóm tuổi", "field"))
-        self.age = Dropdown(["6–11", "12–15", "16–18"])
-        self.group = "6-11"
-        self.age.selected.connect(self.select_age)
-        self.body.addWidget(self.age)
         self.control("Thêm hồ sơ", lambda: self.run(self.create), "primary")
         self.control("Hủy", self.reject)
-
-    def select_age(self, index):
-        self.group = ("6-11", "12-15", "16-18")[index]
 
     def create(self):
         name = self.name.edit.text().strip()
         if not 1 <= len(name) <= 100:
             raise ApiError("INVALID_PROFILE")
-        child = self.client.create_child(name, self.group)
-        self.done_ok("Đã thêm hồ sơ trẻ.", child.child_id)
+        child = self.client.create_child(name, "6-11")
+        self.done_ok(f"Đã thêm hồ sơ {child.name}.", child.child_id)
+
+
+class RenameChild(Form):
+    def __init__(self, page, profile):
+        super().__init__(page, "Đổi tên hồ sơ trẻ")
+        self.profile = profile
+        self.body.addWidget(label("Tên hiển thị mới của bé", "field"))
+        self.name = Input("Nhập tên mới cho bé")
+        self.name.edit.setText(profile.name)
+        self.body.addWidget(self.name)
+        self.control("Lưu tên mới", lambda: self.run(self.save), "primary")
+        self.control("Hủy", self.reject)
+
+    def save(self):
+        name = self.name.edit.text().strip()
+        if not 1 <= len(name) <= 100:
+            raise ApiError("INVALID_PROFILE")
+        updated = self.client.update_child(self.profile.child_id, name)
+        self.done_ok(f"Đã đổi tên hồ sơ thành {updated.name}.", updated.child_id)
+
+
+class DeleteChild(Form):
+    def __init__(self, page, profile, active_count: int):
+        super().__init__(page, "Xóa hồ sơ trẻ?", "warning")
+        self.profile = profile
+        if active_count > 0:
+            self.notice.setText(
+                f"Cảnh báo: Hồ sơ \"{profile.name}\" đang còn {active_count} thiết bị hoạt động. "
+                "Xóa hồ sơ sẽ thu hồi thiết bị và xóa toàn bộ dữ liệu liên quan."
+            )
+        else:
+            self.notice.setText(
+                f"Bạn chắc chắn muốn xóa hồ sơ \"{profile.name}\" và toàn bộ dữ liệu liên quan?"
+            )
+        self.control("Hủy", self.reject)
+        self.control(
+            "Xóa & thu hồi thiết bị" if active_count > 0 else "Xác nhận xóa hồ sơ",
+            lambda: self.run(self.delete),
+            "danger",
+        )
+
+    def delete(self):
+        self.client.delete_child(self.profile.child_id, force=True)
+        self.done_ok(f"Đã xóa hồ sơ {self.profile.name}.")
+
+
+class RenameDevice(Form):
+    def __init__(self, page, device):
+        super().__init__(page, "Đổi tên thiết bị")
+        self.device = device
+        self.body.addWidget(label("Tên gợi nhớ cho thiết bị", "field"))
+        self.name = Input("Ví dụ: Laptop học tập, Máy bàn phòng khách")
+        self.name.edit.setText(device.device_name)
+        self.body.addWidget(self.name)
+        if getattr(device, "hostname", ""):
+            self.body.addWidget(label(f"Tên máy gốc (hostname): {device.hostname} (để trống để khôi phục)", "note"))
+        self.control("Lưu tên thiết bị", lambda: self.run(self.save), "primary")
+        self.control("Hủy", self.reject)
+
+    def save(self):
+        new_name = self.name.edit.text().strip()
+        res = self.client.rename_device(self.device.device_id, new_name)
+        eff = res.get("display_name") if isinstance(res, dict) else (new_name or self.device.device_name)
+        self.done_ok(f"Đã đổi tên thiết bị thành {eff}.", self.device.child_id)
 
 
 class Revoke(Form):
@@ -100,13 +158,37 @@ class Revoke(Form):
 class Enrollment(Form):
     def __init__(self, page):
         super().__init__(page, "Thêm thiết bị")
-        self.picker_label = label("Chọn hồ sơ trẻ để tạo mã ghép đôi.")
-        self.body.addWidget(self.picker_label)
-        self.picker = Dropdown([p.name for p in self.family.profiles], text_width=235)
         self.profiles = list(self.family.profiles)
+        self.creating_new = len(self.profiles) == 0
+        self.child_id = self.family.child_id if self.profiles else None
+        self.baseline = set()
+
+        self.picker_label = label("Chọn hồ sơ trẻ hoặc tạo mới")
+        self.body.addWidget(self.picker_label)
+        options = [p.name for p in self.profiles] + ["+ Tạo hồ sơ trẻ mới…"]
+        self.picker = Dropdown(options, text_width=235)
         self.picker.selected.connect(self.pick)
-        self.picker.choose(next(i for i,p in enumerate(self.profiles) if p.child_id == self.family.child_id))
+        if self.profiles:
+            default_idx = next((i for i, p in enumerate(self.profiles) if p.child_id == self.family.child_id), 0)
+            self.picker.choose(default_idx)
+        else:
+            self.picker.choose(0)
+            self.picker_label.hide()
+            self.picker.hide()
         self.body.addWidget(self.picker)
+
+        self.new_name_label = label("Tên bé là gì?", "field")
+        self.new_name = Input("Ví dụ: Bé An, Bống, Bin…")
+        self.body.addWidget(self.new_name_label)
+        self.body.addWidget(self.new_name)
+
+        self.device_name_label = label("Tên gợi nhớ cho thiết bị (tùy chọn)", "field")
+        self.device_name = Input("Ví dụ: Laptop học tập, Máy bàn phòng khách")
+        self.body.addWidget(self.device_name_label)
+        self.body.addWidget(self.device_name)
+
+        self._sync_new_child_fields()
+
         self.code = QLineEdit(readOnly=True)
         self.code.setAccessibleName("Mã ghép đôi")
         self.code.setObjectName("pairCode")
@@ -126,8 +208,19 @@ class Enrollment(Form):
         self.entry = None
         self.stop()
 
+    def _sync_new_child_fields(self):
+        show_new = self.creating_new or len(self.profiles) == 0
+        self.new_name_label.setVisible(show_new)
+        self.new_name.setVisible(show_new)
+
     def pick(self, index):
-        self.child_id = self.profiles[index].child_id
+        if index < len(self.profiles):
+            self.creating_new = False
+            self.child_id = self.profiles[index].child_id
+        else:
+            self.creating_new = True
+            self.child_id = None
+        self._sync_new_child_fields()
 
     def stop(self):
         self.timer.stop()
@@ -139,9 +232,36 @@ class Enrollment(Form):
         self.code.hide()
 
     def issue(self):
-        self.baseline = {d.device_id for d in self.client.devices(self.child_id)}
-        self.entry = self.client.enroll_code(self.child_id)
+        disp_name = self.device_name.edit.text().strip() or None
+        if self.creating_new or self.child_id is None:
+            child_name = self.new_name.edit.text().strip()
+            if not 1 <= len(child_name) <= 100:
+                raise ApiError("INVALID_PROFILE")
+            self.baseline = set()
+            if hasattr(self.client, "create_enroll_code_flexible"):
+                self.entry = self.client.create_enroll_code_flexible(
+                    child_name=child_name,
+                    device_display_name=disp_name,
+                )
+            else:
+                child = self.client.create_child(child_name, "6-11")
+                self.entry = self.client.enroll_code(child.child_id)
+            self.child_id = self.entry.child_id
+            if hasattr(self.family, "refresh"):
+                self.family.refresh(self.child_id)
+        else:
+            self.baseline = {d.device_id for d in self.client.devices(self.child_id)}
+            if hasattr(self.client, "create_enroll_code_flexible"):
+                self.entry = self.client.create_enroll_code_flexible(
+                    child_id=self.child_id,
+                    device_display_name=disp_name,
+                )
+            else:
+                self.entry = self.client.enroll_code(self.child_id)
+
         self.picker.setEnabled(False)
+        self.new_name.setEnabled(False)
+        self.device_name.setEnabled(False)
         self.code.setText(self.entry.code)
         self.code.show()
         self.refresh.show()
@@ -163,6 +283,8 @@ class Enrollment(Form):
             self.generate.setText("Yêu cầu mã mới")
             self.generate.show()
             self.picker.setEnabled(True)
+            self.new_name.setEnabled(True)
+            self.device_name.setEnabled(True)
         else:
             self.clock.setText(f"Mã hết hạn sau {remaining//60:02}:{remaining%60:02}")
 
@@ -179,6 +301,10 @@ class Enrollment(Form):
                 self.clock.clear()
                 self.picker_label.hide()
                 self.picker.hide()
+                self.new_name_label.hide()
+                self.new_name.hide()
+                self.device_name_label.hide()
+                self.device_name.hide()
                 self.set_kind("success")
                 self.notice.setText("Ghép đôi thành công.")
                 self.page.notice.setText("Đã kết nối thiết bị mới.")

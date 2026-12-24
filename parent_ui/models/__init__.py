@@ -31,6 +31,19 @@ class EnrollmentCode:
     child_id: int
     expires_at: int
     code: str = field(repr=False)
+    child_name: str = ""
+    created_child: bool = False
+
+
+@dataclass(frozen=True)
+class RewardTask:
+    task_id: int
+    child_id: int
+    title: str
+    reward_min: int
+    status: str = "PENDING"
+    created_at: int = 0
+    completed_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +59,8 @@ class Device:
     last_heartbeat_at: int | None = None
     tray_ui_alive: bool | None = None
     fail_open_active: bool | None = None
+    hostname: str = ""
+    pause_until: int = 0
 
     @property
     def heartbeat(self):

@@ -134,6 +134,7 @@ VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
     "device_revoked",
     "device_unlocked",
     "data_wiped",
+    "pause_updated",
 })
 
 # Các lệnh ủy quyền Agent -> Tray UI (Mục 4.3 Hợp đồng 2)
@@ -1747,6 +1748,29 @@ class IpcPipeServer:
             schedule_7x48=schedule_7x48,
         )
 
+        now_utc_ts = int(wall_dt.timestamp())
+        raw_pause_until = max(
+            0,
+            int(
+                getattr(self.screentime, "pause_until", 0)
+                if self.screentime is not None
+                else (sync_state.get("pause_until") or 0)
+            ),
+        )
+        pause_active = raw_pause_until > now_utc_ts
+        pause_until = raw_pause_until if pause_active else 0
+        pause_remaining_sec = max(0, pause_until - now_utc_ts) if pause_active else 0
+        child_name = (
+            str(sync_state.get("child_name") or "").strip()
+            or str(cached_policy.get("child_name") or "").strip()
+        )
+        device_display_name = (
+            str(sync_state.get("device_display_name") or "").strip()
+            or str(cached_policy.get("device_display_name") or "").strip()
+        )
+        if pause_active:
+            is_counting = False
+
         return {
             "quota_date": quota_date,
             "daily_quota_sec": daily_quota_sec,
@@ -1756,6 +1780,11 @@ class IpcPipeServer:
             "is_idle": is_idle,
             "is_locked_screen": is_locked_screen,
             "fail_open_active": fail_open_active,
+            "pause_active": pause_active,
+            "pause_until": pause_until,
+            "pause_remaining_sec": pause_remaining_sec,
+            "child_name": child_name,
+            "device_display_name": device_display_name,
             "lock_active": lock_active,
             "lock_remaining_sec": lock_remaining_sec,
             "lock_reason": lock_reason,
@@ -2284,12 +2313,16 @@ class IpcPipeServer:
         # Tuyệt đối chỉ trả về định danh không nhạy cảm (không lộ token/policy_secret)
         device_id = str(res.get("device_id", "")) if isinstance(res, dict) else ""
         child_id = int(res.get("child_id", 0)) if isinstance(res, dict) and res.get("child_id") is not None else 0
+        child_name = str(res.get("child_name", "")) if isinstance(res, dict) else ""
+        display_name = str(res.get("display_name", "")) if isinstance(res, dict) else ""
         return _build_ok_response(
             req_id,
             {
                 "enrolled": True,
                 "device_id": device_id,
                 "child_id": child_id,
+                "child_name": child_name,
+                "display_name": display_name,
                 "server_url": clean_url,
                 "message": "Đã ghép đôi thiết bị thành công và kích hoạt đồng bộ máy chủ.",
             },
@@ -2519,22 +2552,57 @@ class IpcPipeServer:
         approved: bool,
         granted_minutes: int = 0,
         message: str | None = None,
+        task_title: str | None = None,
+        reason: str | None = None,
     ) -> int:
-        """Đẩy sự kiện `extra_time_result` (Mục 4.2.E Hợp đồng 2)."""
+        """Đẩy sự kiện `extra_time_result` (Mục 4.2.E Hợp đồng 2, hỗ trợ cả thưởng nhiệm vụ)."""
         is_ok = bool(approved)
         mins = max(0, int(granted_minutes)) if is_ok else 0
+        clean_task = str(task_title or "").strip() or None
+        clean_reason = str(reason or "").strip() or None
         if message is not None:
             msg = message
+        elif is_ok and clean_task:
+            msg = f"Chúc mừng! Em được thưởng +{mins} phút vì hoàn thành nhiệm vụ: {clean_task}"
         elif is_ok:
             msg = f"Phụ huynh đã đồng ý cấp thêm {mins} phút sử dụng."
         else:
             msg = "Phụ huynh chưa chấp thuận yêu cầu xin thêm giờ lần này."
+        ev_payload: dict[str, Any] = {
+            "request_id": str(request_id).strip(),
+            "approved": is_ok,
+            "granted_minutes": mins,
+            "message": msg,
+        }
+        if clean_task:
+            ev_payload["task_title"] = clean_task
+        if clean_reason:
+            ev_payload["reason"] = clean_reason
+        return self.broadcast_event("extra_time_result", ev_payload)
+
+    def push_pause_updated(
+        self,
+        pause_active: bool,
+        pause_until: int = 0,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy sự kiện `pause_updated` khi phụ huynh bật/tắt chế độ tạm nghỉ (F4 Bonus)."""
+        active = bool(pause_active)
+        until = max(0, int(pause_until)) if active else 0
+        msg = (
+            message
+            if message is not None
+            else (
+                "Phụ huynh đã bật chế độ tạm nghỉ. Các giới hạn tạm thời được nới lỏng."
+                if active
+                else "Chế độ tạm nghỉ đã kết thúc. Các giới hạn kiểm soát đã được bật lại."
+            )
+        )
         return self.broadcast_event(
-            "extra_time_result",
+            "pause_updated",
             {
-                "request_id": str(request_id).strip(),
-                "approved": is_ok,
-                "granted_minutes": mins,
+                "pause_active": active,
+                "pause_until": until,
                 "message": msg,
             },
         )

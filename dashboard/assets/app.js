@@ -46,6 +46,7 @@ const state = {
   activeTab: "overview",
   selectedDay: 0,
   devices: [],
+  rewardTasks: [],
   policy: null,
   policyDraft: null,
   policySavedNotice: "",
@@ -61,6 +62,7 @@ const state = {
   fallbackPollTimer: null,
   lockoutTimer: null,
   pairTimers: [],
+  pauseTickTimer: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -142,6 +144,62 @@ function isDeviceOnline(dev) {
   if (!dev || dev.status !== "ACTIVE") return false;
   if (!dev.last_heartbeat_at) return false;
   return Date.now() / 1000 - Number(dev.last_heartbeat_at) <= 180;
+}
+
+function getDeviceDisplayName(dev) {
+  if (!dev) return "";
+  return String(dev.display_name || dev.device_name || dev.hostname || dev.device_id || "").trim();
+}
+
+function getPauseRemainingSec(dev) {
+  if (!dev) return 0;
+  const until = Number(dev.pause_until || 0);
+  if (!until) return 0;
+  return Math.max(0, Math.ceil(until - Date.now() / 1000));
+}
+
+function isDevicePaused(dev) {
+  return Boolean(dev && dev.status === "ACTIVE" && getPauseRemainingSec(dev) > 0);
+}
+
+function formatCountdown(seconds) {
+  const s = Math.max(0, Math.ceil(Number(seconds) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}g ${String(m).padStart(2, "0")}p`;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function renderEmptyChildState(container) {
+  const actions = [];
+  if (!isReadOnly()) {
+    actions.push(
+      el("button", {
+        type: "button",
+        className: "btn btn-primary",
+        text: "+ Thêm thiết bị",
+        onClick: openEnrollModal,
+      }),
+      el("button", {
+        type: "button",
+        className: "btn btn-secondary",
+        text: "+ Tạo hồ sơ trẻ",
+        onClick: openAddChildModal,
+      })
+    );
+  }
+  container.appendChild(
+    el("section", { className: "card empty-state stack-md" }, [
+      el("div", { className: "empty-icon", text: "👨‍👩‍👧‍👦" }),
+      el("h3", { className: "card-title", style: { margin: "0" }, text: "Chưa có hồ sơ trẻ nào" }),
+      el("p", {
+        className: "hint",
+        text: "Bắt đầu thật nhanh: bấm \"+ Thêm thiết bị\", nhập tên bé và nhận ngay mã ghép đôi 8 ký tự cho máy tính của con.",
+      }),
+      actions.length > 0 ? el("div", { className: "row-wrap", style: { justifyContent: "center" } }, actions) : null,
+    ])
+  );
 }
 
 function deepClone(obj) {
@@ -446,13 +504,23 @@ function handleRealtimeEvent(msg) {
 
   let targetTab = "security";
   if (eventType === "unlock_request") targetTab = "requests";
-  else if (["device_enrolled", "device_online", "device_offline", "locked", "unlocked", "command_ack"].includes(eventType)) {
+  else if (
+    ["device_enrolled", "device_online", "device_offline", "device_updated", "device_paused", "device_resumed", "locked", "unlocked", "command_ack"].includes(
+      eventType
+    )
+  ) {
     targetTab = "devices";
+  } else if (["child_created", "child_updated", "child_deleted", "reward_task_created", "reward_task_completed", "reward_task_deleted"].includes(eventType)) {
+    targetTab = "overview";
   }
 
   showToast(title, message, category, targetTab);
   renderNavigation();
-  refreshSelectedChildData(true);
+  if (["child_created", "child_updated", "child_deleted", "device_enrolled", "device_updated"].includes(eventType)) {
+    loadChildrenAndData();
+  } else {
+    refreshSelectedChildData(true);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +611,7 @@ async function loadChildrenAndData() {
 async function refreshSelectedChildData(silent) {
   if (!state.selectedChildId) {
     state.devices = [];
+    state.rewardTasks = [];
     state.policy = null;
     state.policyDraft = null;
     state.unlockRequests = [];
@@ -555,14 +624,16 @@ async function refreshSelectedChildData(silent) {
 
   const cid = state.selectedChildId;
   try {
-    const [devRes, polRes, reqRes, repRes, audRes] = await Promise.all([
+    const [devRes, polRes, reqRes, repRes, audRes, taskRes] = await Promise.all([
       apiRequest(`/api/v1/web/children/${cid}/devices`),
       apiRequest(`/api/v1/web/children/${cid}/policy`),
       apiRequest(`/api/v1/web/children/${cid}/unlock-requests`),
       apiRequest(`/api/v1/web/children/${cid}/reports?days=7`),
       apiRequest(`/api/v1/web/children/${cid}/audit-logs?limit=50&offset=0`),
+      apiRequest(`/api/v1/web/children/${cid}/tasks`),
     ]);
     state.devices = devRes.devices || [];
+    state.rewardTasks = taskRes.tasks || [];
     const prevVersion = state.policy ? state.policy.policy_version : null;
     state.policy = polRes;
     if (!state.policyDraft || prevVersion !== polRes.policy_version || state.policyDraft.child_id !== cid) {
@@ -571,6 +642,7 @@ async function refreshSelectedChildData(silent) {
     state.unlockRequests = reqRes.unlock_requests || [];
     state.reports = repRes;
     state.auditLogs = audRes.audit_logs || [];
+    syncPauseCountdownTimer();
     renderNavigation();
     renderCurrentTab();
   } catch (err) {
@@ -580,14 +652,48 @@ async function refreshSelectedChildData(silent) {
   }
 }
 
+function syncPauseCountdownTimer() {
+  const anyPaused = state.devices.some(isDevicePaused);
+  if (anyPaused && !state.pauseTickTimer) {
+    state.pauseTickTimer = window.setInterval(() => {
+      const nodes = document.querySelectorAll("[data-pause-until]");
+      let stillActive = false;
+      nodes.forEach((node) => {
+        const until = Number(node.getAttribute("data-pause-until") || "0");
+        const rem = Math.max(0, Math.ceil(until - Date.now() / 1000));
+        if (rem > 0) {
+          stillActive = true;
+          const prefix = node.getAttribute("data-pause-prefix") || "Đang tạm nghỉ · còn ";
+          node.textContent = `${prefix}${formatCountdown(rem)}`;
+        } else {
+          node.textContent = "Tạm nghỉ đã hết hạn — đang khôi phục…";
+        }
+      });
+      if (!stillActive && !state.devices.some(isDevicePaused)) {
+        window.clearInterval(state.pauseTickTimer);
+        state.pauseTickTimer = null;
+        refreshSelectedChildData(true);
+      }
+    }, 1000);
+  } else if (!anyPaused && state.pauseTickTimer) {
+    window.clearInterval(state.pauseTickTimer);
+    state.pauseTickTimer = null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Tab 1: Tổng quan (Overview)
 // ---------------------------------------------------------------------------
 
 function renderOverview(container) {
   const child = state.children.find((c) => c.child_id === state.selectedChildId);
+  if (!child) {
+    renderEmptyChildState(container);
+    return;
+  }
   const activeDevices = state.devices.filter((d) => d.status === "ACTIVE");
   const onlineDevices = activeDevices.filter(isDeviceOnline);
+  const pausedDevices = activeDevices.filter(isDevicePaused);
   const pendingReqs = state.unlockRequests.filter((r) => r.status === "PENDING");
   const todaySec = (state.reports && state.reports.today_duration_sec) || 0;
   const weekdayMin = state.policy && state.policy.daily_quota_min ? state.policy.daily_quota_min.weekday : 90;
@@ -600,9 +706,21 @@ function renderOverview(container) {
     headerActions.push(
       el("button", {
         type: "button",
-        className: "btn btn-secondary btn-sm",
-        text: "+ Thêm hồ sơ trẻ",
-        onClick: openAddChildModal,
+        className: "btn btn-primary btn-sm",
+        text: "+ Thêm thiết bị",
+        onClick: openEnrollModal,
+      }),
+      el("button", {
+        type: "button",
+        className: "btn btn-outline btn-sm",
+        text: "Đổi tên bé",
+        onClick: () => openRenameChildModal(child),
+      }),
+      el("button", {
+        type: "button",
+        className: "btn btn-danger-soft btn-sm",
+        text: "Xóa hồ sơ",
+        onClick: () => openDeleteChildModal(child),
       })
     );
   }
@@ -610,7 +728,7 @@ function renderOverview(container) {
   container.appendChild(
     el("div", { className: "row-between" }, [
       el("div", {}, [
-        el("strong", { text: child ? `${child.name} (Nhóm ${child.age_group} tuổi)` : "Chưa có hồ sơ trẻ" }),
+        el("strong", { text: child.name }),
         el("div", {
           className: "item-meta",
           text: state.policy ? `Chính sách phiên bản v${state.policy.policy_version} · Fail-open ${state.policy.offline_fail_open_days || 4} ngày` : "",
@@ -619,6 +737,29 @@ function renderOverview(container) {
       el("div", { className: "row-wrap" }, headerActions),
     ])
   );
+
+  // Active Pause Mode Banner (F4 Bonus)
+  if (pausedDevices.length > 0) {
+    const pauseItems = pausedDevices.map((d) => {
+      const rem = getPauseRemainingSec(d);
+      return el("div", { className: "row-between" }, [
+        el("span", {
+          "data-pause-until": String(d.pause_until),
+          "data-pause-prefix": `${getDeviceDisplayName(d)}: Đang tạm nghỉ · còn `,
+          text: `${getDeviceDisplayName(d)}: Đang tạm nghỉ · còn ${formatCountdown(rem)}`,
+        }),
+        !isReadOnly()
+          ? el("button", {
+              type: "button",
+              className: "btn btn-outline btn-sm",
+              text: "Kết thúc tạm nghỉ",
+              onClick: () => resumeDevicePause(d),
+            })
+          : null,
+      ]);
+    });
+    container.appendChild(el("div", { className: "alert alert-warning stack-sm" }, pauseItems));
+  }
 
   // 4 metric cards
   container.appendChild(
@@ -651,20 +792,23 @@ function renderOverview(container) {
     ])
   );
 
-  // Quick emergency controls card
+  // Quick emergency controls card + 2-Hour Pause Mode
   if (!isReadOnly()) {
     const devSelect = el(
       "select",
       { "aria-label": "Chọn thiết bị điều khiển" },
       activeDevices.length > 0
-        ? activeDevices.map((d) =>
-            el("option", {
+        ? activeDevices.map((d) => {
+            const pTag = isDevicePaused(d) ? " · Đang tạm nghỉ" : "";
+            return el("option", {
               value: d.device_id,
-              text: `${d.device_name} (${isDeviceOnline(d) ? "Trực tuyến" : "Ngoại tuyến"})`,
-            })
-          )
+              text: `${getDeviceDisplayName(d)} (${isDeviceOnline(d) ? "Trực tuyến" : "Ngoại tuyến"}${pTag})`,
+            });
+          })
         : [el("option", { value: "", text: "Chưa có thiết bị đang hoạt động" })]
     );
+
+    const getSelectedDevice = () => activeDevices.find((d) => d.device_id === devSelect.value) || null;
 
     const dispatchQuick = (cmdType, labelVi, danger, payload) => {
       const devId = devSelect.value;
@@ -688,9 +832,40 @@ function renderOverview(container) {
       );
     };
 
+    const pauseToggleBtn = el("button", {
+      type: "button",
+      className: "btn btn-outline",
+      text: "Tạm nghỉ 2 giờ",
+      onClick: () => {
+        const dev = getSelectedDevice();
+        if (!dev) {
+          showToast("Chưa có thiết bị", "Hãy ghép đôi thiết bị trước khi bật tạm nghỉ.", "warning");
+          return;
+        }
+        if (isDevicePaused(dev)) {
+          resumeDevicePause(dev);
+        } else {
+          startDevicePause(dev, 120);
+        }
+      },
+    });
+
+    const syncPauseBtnText = () => {
+      const dev = getSelectedDevice();
+      if (dev && isDevicePaused(dev)) {
+        pauseToggleBtn.textContent = "Kết thúc tạm nghỉ";
+        pauseToggleBtn.className = "btn btn-warning-soft";
+      } else {
+        pauseToggleBtn.textContent = "Tạm nghỉ 2 giờ";
+        pauseToggleBtn.className = "btn btn-outline";
+      }
+    };
+    devSelect.addEventListener("change", syncPauseBtnText);
+    syncPauseBtnText();
+
     container.appendChild(
       el("section", { className: "card stack-md" }, [
-        el("h3", { className: "card-title", text: "Điều khiển khẩn cấp" }),
+        el("h3", { className: "card-title", text: "Điều khiển khẩn cấp & Tạm nghỉ" }),
         el("div", { className: "field" }, [el("label", { text: "Thiết bị mục tiêu" }), devSelect]),
         el("div", { className: "row-wrap" }, [
           el("button", {
@@ -709,8 +884,9 @@ function renderOverview(container) {
             type: "button",
             className: "btn btn-secondary",
             text: "+15 phút ngay",
-            onClick: () => dispatchQuick("ADD_TIME", "Cộng thêm 15 phút", false, { extra_minutes: 15 }),
+            onClick: () => dispatchQuick("ADD_TIME", "Cộng thêm 15 phút", false, { minutes: 15 }),
           }),
+          pauseToggleBtn,
           el("button", {
             type: "button",
             className: "btn btn-outline",
@@ -721,6 +897,9 @@ function renderOverview(container) {
       ])
     );
   }
+
+  // Reward Tasks Card (F1 Bonus)
+  renderRewardTasksCard(container, child);
 
   // Pending unlock requests shortcut
   if (pendingReqs.length > 0) {
@@ -744,15 +923,173 @@ function renderOverview(container) {
   }
 }
 
+function startDevicePause(dev, durationMin) {
+  const mins = Number(durationMin) || 120;
+  const devName = getDeviceDisplayName(dev);
+  openConfirmModal(
+    `Bật tạm nghỉ ${mins} phút`,
+    `Tạm dừng toàn bộ khóa máy, đếm giờ, chặn ứng dụng và chặn web trên "${devName}" trong ${mins} phút (tự bật lại khi hết giờ)?`,
+    `Tạm nghỉ ${mins} phút`,
+    false,
+    async () => {
+      await apiRequest(`/api/v1/web/devices/${encodeURIComponent(dev.device_id)}/pause`, {
+        method: "POST",
+        body: { duration_min: mins },
+      });
+      showToast("Đã bật tạm nghỉ", `${devName} tạm ngưng kiểm soát trong ${mins} phút.`, "activity");
+      await refreshSelectedChildData(true);
+    }
+  );
+}
+
+function resumeDevicePause(dev) {
+  const devName = getDeviceDisplayName(dev);
+  openConfirmModal(
+    "Kết thúc tạm nghỉ",
+    `Bật lại ngay toàn bộ quy tắc kiểm soát trên "${devName}"?`,
+    "Kết thúc tạm nghỉ",
+    false,
+    async () => {
+      await apiRequest(`/api/v1/web/devices/${encodeURIComponent(dev.device_id)}/resume`, {
+        method: "POST",
+      });
+      showToast("Đã kết thúc tạm nghỉ", `${devName} đã bật lại kiểm soát.`, "activity");
+      await refreshSelectedChildData(true);
+    }
+  );
+}
+
+function renderRewardTasksCard(container, child) {
+  const ro = isReadOnly();
+  const cardChildren = [
+    el("div", { className: "row-between" }, [
+      el("h3", { className: "card-title", style: { margin: "0" }, text: `Nhiệm vụ thưởng giờ (${state.rewardTasks.length})` }),
+      el("span", { className: "item-meta", text: "Hoàn thành sẽ tự cộng phút xuống máy bé" }),
+    ]),
+  ];
+
+  if (!ro) {
+    const titleInp = el("input", {
+      type: "text",
+      placeholder: "Ví dụ: Làm xong bài tập Toán, Dọn góc học tập…",
+      maxlength: "120",
+    });
+    const minInp = el("input", {
+      type: "number",
+      min: "1",
+      max: "180",
+      value: "15",
+      style: { maxWidth: "110px" },
+      "aria-label": "Số phút thưởng",
+    });
+    const addBtn = el("button", {
+      type: "button",
+      className: "btn btn-primary",
+      text: "+ Tạo nhiệm vụ",
+      onClick: async () => {
+        const title = titleInp.value.trim();
+        const rewardMin = Math.max(1, Math.min(180, parseInt(minInp.value || "15", 10) || 15));
+        if (!title) {
+          showToast("Thiếu tên nhiệm vụ", "Vui lòng nhập tên việc bé cần làm.", "warning");
+          return;
+        }
+        addBtn.disabled = true;
+        try {
+          await apiRequest(`/api/v1/web/children/${child.child_id}/tasks`, {
+            method: "POST",
+            body: { title, reward_min: rewardMin },
+          });
+          titleInp.value = "";
+          showToast("Đã tạo nhiệm vụ", `Đã thêm "${title}" (+${rewardMin} phút).`, "activity");
+          await refreshSelectedChildData(true);
+        } catch (err) {
+          addBtn.disabled = false;
+          showToast("Không tạo được nhiệm vụ", err.message, "security");
+        }
+      },
+    });
+    cardChildren.push(
+      el("div", { className: "reward-form-row" }, [titleInp, minInp, addBtn])
+    );
+  }
+
+  if (state.rewardTasks.length === 0) {
+    cardChildren.push(
+      el("p", { className: "hint", text: "Chưa có nhiệm vụ thưởng giờ nào cho bé." })
+    );
+  } else {
+    const taskList = el("div", { className: "stack-sm" });
+    for (const task of state.rewardTasks) {
+      const done = task.status === "COMPLETED";
+      const rowActions = [];
+      if (!ro && !done) {
+        rowActions.push(
+          el("button", {
+            type: "button",
+            className: "btn btn-success btn-sm",
+            text: `Hoàn thành & Thưởng (+${task.reward_min}p)`,
+            onClick: async () => {
+              try {
+                await apiRequest(`/api/v1/web/tasks/${task.task_id}/complete`, { method: "POST" });
+                showToast("Đã thưởng giờ!", `Đã cộng +${task.reward_min} phút cho nhiệm vụ "${task.title}".`, "activity");
+                await refreshSelectedChildData(true);
+              } catch (err) {
+                showToast("Không thể thưởng giờ", err.message, "security");
+              }
+            },
+          })
+        );
+      }
+      if (!ro) {
+        rowActions.push(
+          el("button", {
+            type: "button",
+            className: "btn btn-danger-soft btn-sm",
+            text: "Xóa",
+            onClick: () =>
+              openConfirmModal(
+                "Xóa nhiệm vụ",
+                `Xóa nhiệm vụ "${task.title}" khỏi danh sách?`,
+                "Xóa",
+                true,
+                async () => {
+                  await apiRequest(`/api/v1/web/tasks/${task.task_id}`, { method: "DELETE" });
+                  showToast("Đã xóa nhiệm vụ", `Đã xóa "${task.title}".`, "activity");
+                  await refreshSelectedChildData(true);
+                }
+              ),
+          })
+        );
+      }
+      taskList.appendChild(
+        el("div", { className: "list-item" }, [
+          el("div", { className: "row-between" }, [
+            el("span", { className: "item-title", text: task.title }),
+            el("span", {
+              className: `pill ${done ? "pill-success" : "pill-primary"}`,
+              text: done ? `Đã thưởng +${task.reward_min}p` : `+${task.reward_min} phút`,
+            }),
+          ]),
+          el("div", {
+            className: "item-meta",
+            text: done
+              ? `Hoàn thành lúc ${formatTime(task.completed_at)}`
+              : `Tạo lúc ${formatTime(task.created_at)} · Chờ hoàn thành`,
+          }),
+          rowActions.length > 0 ? el("div", { className: "row-wrap" }, rowActions) : null,
+        ])
+      );
+    }
+    cardChildren.push(taskList);
+  }
+
+  container.appendChild(el("section", { className: "card stack-md" }, cardChildren));
+}
+
 function openAddChildModal() {
-  const nameInput = el("input", { type: "text", placeholder: "Ví dụ: Bé An", required: true });
-  const ageSelect = el("select", {}, [
-    el("option", { value: "6-11", text: "6–11 tuổi (Tiểu học)" }),
-    el("option", { value: "12-15", text: "12–15 tuổi (THCS)" }),
-  ]);
+  const nameInput = el("input", { type: "text", placeholder: "Ví dụ: Bé An, Bống, Bin…", required: true });
   const form = el("div", { className: "stack-md" }, [
-    el("div", { className: "field" }, [el("label", { text: "Tên hiển thị của trẻ" }), nameInput]),
-    el("div", { className: "field" }, [el("label", { text: "Nhóm độ tuổi" }), ageSelect]),
+    el("div", { className: "field" }, [el("label", { text: "Tên bé là gì?" }), nameInput]),
   ]);
 
   const submitBtn = el("button", {
@@ -762,14 +1099,14 @@ function openAddChildModal() {
     onClick: async () => {
       const name = nameInput.value.trim();
       if (!name) {
-        showToast("Thiếu thông tin", "Vui lòng nhập tên hiển thị của trẻ.", "warning");
+        showToast("Thiếu thông tin", "Vui lòng nhập tên bé.", "warning");
         return;
       }
       submitBtn.disabled = true;
       try {
         const created = await apiRequest("/api/v1/web/children", {
           method: "POST",
-          body: { name, age_group: ageSelect.value },
+          body: { name },
         });
         state.selectedChildId = created.child_id;
         closeModal();
@@ -788,11 +1125,102 @@ function openAddChildModal() {
   ]);
 }
 
+function openRenameChildModal(child) {
+  const nameInput = el("input", { type: "text", value: child.name || "", placeholder: "Nhập tên mới cho bé", required: true });
+  const saveBtn = el("button", {
+    type: "button",
+    className: "btn btn-primary",
+    text: "Lưu tên mới",
+    onClick: async () => {
+      const name = nameInput.value.trim();
+      if (!name) {
+        showToast("Thiếu thông tin", "Tên bé không được để trống.", "warning");
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        await apiRequest(`/api/v1/web/children/${child.child_id}`, {
+          method: "PATCH",
+          body: { name },
+        });
+        closeModal();
+        showToast("Đã đổi tên hồ sơ", `Đã cập nhật thành "${name}" và đồng bộ tới máy trẻ.`, "activity");
+        await loadChildrenAndData();
+      } catch (err) {
+        saveBtn.disabled = false;
+        showToast("Không thể đổi tên", err.message, "security");
+      }
+    },
+  });
+  openModal(
+    "Đổi tên hồ sơ trẻ",
+    el("div", { className: "field" }, [el("label", { text: "Tên hiển thị mới của bé" }), nameInput]),
+    [el("button", { type: "button", className: "btn btn-outline", text: "Hủy", onClick: closeModal }), saveBtn]
+  );
+}
+
+function openDeleteChildModal(child) {
+  const activeCount = state.devices.filter((d) => d.child_id === child.child_id && d.status === "ACTIVE").length;
+  const warningText =
+    activeCount > 0
+      ? `Cảnh báo: Hồ sơ "${child.name}" đang còn ${activeCount} thiết bị hoạt động. Xóa hồ sơ sẽ thu hồi các thiết bị này và xóa toàn bộ lịch sử/nhiệm vụ liên quan.`
+      : `Bạn chắc chắn muốn xóa hồ sơ "${child.name}" cùng toàn bộ chính sách và dữ liệu liên quan?`;
+  openConfirmModal("Xác nhận xóa hồ sơ trẻ", warningText, activeCount > 0 ? "Xóa & thu hồi thiết bị" : "Xóa hồ sơ", true, async () => {
+    await apiRequest(`/api/v1/web/children/${child.child_id}?force=true`, { method: "DELETE" });
+    showToast("Đã xóa hồ sơ", `Hồ sơ "${child.name}" đã được xóa sạch.`, "security");
+    state.selectedChildId = null;
+    await loadChildrenAndData();
+  });
+}
+
+function openRenameDeviceModal(dev) {
+  const currentDisp = getDeviceDisplayName(dev);
+  const nameInput = el("input", {
+    type: "text",
+    value: currentDisp,
+    placeholder: dev.hostname ? `Để trống sẽ dùng tên máy gốc (${dev.hostname})` : "Ví dụ: Laptop học tập",
+  });
+  const saveBtn = el("button", {
+    type: "button",
+    className: "btn btn-primary",
+    text: "Lưu tên thiết bị",
+    onClick: async () => {
+      saveBtn.disabled = true;
+      try {
+        const res = await apiRequest(`/api/v1/web/devices/${encodeURIComponent(dev.device_id)}`, {
+          method: "PATCH",
+          body: { display_name: nameInput.value.trim() },
+        });
+        closeModal();
+        showToast("Đã đổi tên thiết bị", `Tên thiết bị hiện là "${res.display_name}".`, "activity");
+        await refreshSelectedChildData(true);
+      } catch (err) {
+        saveBtn.disabled = false;
+        showToast("Không thể đổi tên thiết bị", err.message, "security");
+      }
+    },
+  });
+  openModal(
+    "Đổi tên thiết bị",
+    el("div", { className: "stack-sm" }, [
+      el("div", { className: "field" }, [el("label", { text: "Tên gợi nhớ cho thiết bị" }), nameInput]),
+      dev.hostname ? el("p", { className: "hint", text: `Tên máy tính gốc (hostname): ${dev.hostname}` }) : null,
+    ]),
+    [el("button", { type: "button", className: "btn btn-outline", text: "Hủy", onClick: closeModal }), saveBtn]
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Tab 2: Thiết bị & Ghép đôi (Devices & Enrollment)
 // ---------------------------------------------------------------------------
 
 function renderDevices(container) {
+  const child = state.children.find((c) => c.child_id === state.selectedChildId);
+  if (!child) {
+    renderEmptyChildState(container);
+    return;
+  }
+
   const topActions = [];
   if (!isReadOnly()) {
     topActions.push(
@@ -808,7 +1236,7 @@ function renderDevices(container) {
   container.appendChild(
     el("div", { className: "row-between" }, [
       el("div", {}, [
-        el("strong", { text: `Danh sách thiết bị (${state.devices.length})` }),
+        el("strong", { text: `Thiết bị của ${child.name} (${state.devices.length})` }),
         el("div", { className: "item-meta", text: "Ghép đôi qua mã 8 ký tự có hiệu lực 10 phút." }),
       ]),
       el("div", { className: "row-wrap" }, topActions),
@@ -818,7 +1246,7 @@ function renderDevices(container) {
   if (state.devices.length === 0) {
     container.appendChild(
       el("div", { className: "card" }, [
-        el("p", { className: "hint", text: "Chưa có thiết bị nào được ghép đôi với hồ sơ trẻ này." }),
+        el("p", { className: "hint", text: `Chưa có thiết bị nào được ghép đôi với hồ sơ ${child.name}.` }),
       ])
     );
     return;
@@ -828,8 +1256,18 @@ function renderDevices(container) {
   for (const dev of state.devices) {
     const online = isDeviceOnline(dev);
     const revoked = dev.status === "REVOKED";
+    const paused = isDevicePaused(dev);
+    const dispName = getDeviceDisplayName(dev);
+    const hostNote = dev.hostname && dev.hostname !== dispName ? ` · Máy gốc: ${dev.hostname}` : "";
     const statusPill = revoked
       ? el("span", { className: "pill pill-danger", text: "Đã thu hồi" })
+      : paused
+      ? el("span", {
+          className: "pill pill-warning",
+          "data-pause-until": String(dev.pause_until),
+          "data-pause-prefix": "Tạm nghỉ · ",
+          text: `Tạm nghỉ · ${formatCountdown(getPauseRemainingSec(dev))}`,
+        })
       : online
       ? el("span", { className: "pill pill-success", text: "Trực tuyến" })
       : el("span", { className: "pill pill-muted", text: "Ngoại tuyến" });
@@ -839,19 +1277,31 @@ function renderDevices(container) {
       actions.push(
         el("button", {
           type: "button",
+          className: "btn btn-outline btn-sm",
+          text: "Đổi tên",
+          onClick: () => openRenameDeviceModal(dev),
+        }),
+        el("button", {
+          type: "button",
+          className: paused ? "btn btn-warning-soft btn-sm" : "btn btn-secondary btn-sm",
+          text: paused ? "Kết thúc tạm nghỉ" : "Tạm nghỉ 2 giờ",
+          onClick: () => (paused ? resumeDevicePause(dev) : startDevicePause(dev, 120)),
+        }),
+        el("button", {
+          type: "button",
           className: "btn btn-danger-soft btn-sm",
           text: "Thu hồi thiết bị",
           onClick: () =>
             openConfirmModal(
               "Xác nhận thu hồi thiết bị",
-              `Thu hồi thiết bị "${dev.device_name}"? Thiết bị sẽ bị ngắt kết nối ngay lập tức và xóa chứng thực cục bộ.`,
+              `Thu hồi thiết bị "${dispName}"? Thiết bị sẽ bị ngắt kết nối ngay lập tức và xóa chứng thực cục bộ.`,
               "Thu hồi ngay",
               true,
               async () => {
                 await apiRequest(`/api/v1/web/devices/${encodeURIComponent(dev.device_id)}/revoke`, {
                   method: "POST",
                 });
-                showToast("Đã thu hồi thiết bị", `${dev.device_name} đã chuyển sang REVOKED.`, "security");
+                showToast("Đã thu hồi thiết bị", `${dispName} đã chuyển sang REVOKED.`, "security");
                 await refreshSelectedChildData(true);
               }
             ),
@@ -862,12 +1312,12 @@ function renderDevices(container) {
     list.appendChild(
       el("article", { className: "card stack-sm" }, [
         el("div", { className: "row-between" }, [
-          el("div", { className: "item-title", text: dev.device_name || dev.device_id }),
+          el("div", { className: "item-title", text: dispName }),
           statusPill,
         ]),
         el("div", {
           className: "item-meta",
-          text: `HĐH: ${dev.os_version || "Windows"} · Agent v${dev.agent_version || "1.0"} · Trạng thái: ${dev.last_agent_status || dev.status}`,
+          text: `HĐH: ${dev.os_version || "Windows"} · Agent v${dev.agent_version || "1.0"} · Trạng thái: ${dev.last_agent_status || dev.status}${hostNote}`,
         }),
         el("div", {
           className: "item-meta",
@@ -881,25 +1331,49 @@ function renderDevices(container) {
 }
 
 function openEnrollModal() {
-  if (state.children.length === 0) {
-    showToast("Chưa có hồ sơ trẻ", "Vui lòng tạo hồ sơ trẻ trước khi thêm thiết bị.", "warning");
-    return;
-  }
-  const pickerWrap = el("div", { className: "field" });
-  const pickerLabel = el("label", { text: "Chọn hồ sơ trẻ để tạo mã ghép đôi" });
-  const picker = el(
-    "select",
-    {},
-    state.children.map((c) =>
-      el("option", {
-        value: String(c.child_id),
-        text: c.name,
-        selected: c.child_id === state.selectedChildId,
-      })
-    )
+  const hasChildren = state.children.length > 0;
+  const pickerWrap = el("div", { className: hasChildren ? "field" : "field hidden" });
+  const pickerLabel = el("label", { text: "Chọn hồ sơ trẻ hoặc tạo mới" });
+  const pickerOptions = state.children.map((c) =>
+    el("option", {
+      value: String(c.child_id),
+      text: c.name,
+      selected: c.child_id === state.selectedChildId,
+    })
   );
+  pickerOptions.push(el("option", { value: "__new__", text: "+ Tạo hồ sơ trẻ mới…", selected: !hasChildren }));
+  const picker = el("select", {}, pickerOptions);
   pickerWrap.appendChild(pickerLabel);
   pickerWrap.appendChild(picker);
+
+  const newChildNameInput = el("input", {
+    type: "text",
+    placeholder: "Ví dụ: Bé An, Bống, Bin…",
+    maxlength: "100",
+  });
+  const newChildWrap = el(
+    "div",
+    { className: hasChildren ? "field hidden" : "field" },
+    [el("label", { text: "Tên bé là gì?" }), newChildNameInput]
+  );
+
+  const deviceDisplayInput = el("input", {
+    type: "text",
+    placeholder: "Tùy chọn (VD: Laptop học tập, Máy bàn phòng khách)",
+    maxlength: "100",
+  });
+  const deviceDisplayWrap = el("div", { className: "field" }, [
+    el("label", { text: "Tên gợi nhớ cho thiết bị (tùy chọn)" }),
+    deviceDisplayInput,
+  ]);
+
+  const syncNewChildVisibility = () => {
+    const createNew = !hasChildren || picker.value === "__new__";
+    if (createNew) newChildWrap.classList.remove("hidden");
+    else newChildWrap.classList.add("hidden");
+  };
+  picker.addEventListener("change", syncNewChildVisibility);
+  syncNewChildVisibility();
 
   const codeBox = el("div", { className: "pair-code hidden" });
   const countdownEl = el("div", { className: "item-meta", style: { textAlign: "center" } });
@@ -923,14 +1397,43 @@ function openEnrollModal() {
     className: "btn btn-primary",
     text: "Tạo mã ghép đôi",
     onClick: async () => {
-      const targetChildId = Number(picker.value);
+      const creatingNew = !hasChildren || picker.value === "__new__";
+      const reqBody = {};
+      const dispName = deviceDisplayInput.value.trim();
+      if (dispName) reqBody.device_display_name = dispName;
+
+      if (creatingNew) {
+        const cname = newChildNameInput.value.trim();
+        if (!cname) {
+          showToast("Thiếu tên bé", "Vui lòng nhập tên bé trước khi tạo mã ghép đôi.", "warning");
+          newChildNameInput.focus();
+          return;
+        }
+        reqBody.child_name = cname;
+      } else {
+        reqBody.child_id = Number(picker.value);
+      }
+
       genBtn.disabled = true;
       try {
-        const beforeRes = await apiRequest(`/api/v1/web/children/${targetChildId}/devices`);
-        const baseline = new Set((beforeRes.devices || []).map((d) => d.device_id));
-        const res = await apiRequest(`/api/v1/web/children/${targetChildId}/enroll-code`, { method: "POST" });
+        let baseline = new Set();
+        if (!creatingNew && reqBody.child_id) {
+          const beforeRes = await apiRequest(`/api/v1/web/children/${reqBody.child_id}/devices`);
+          baseline = new Set((beforeRes.devices || []).map((d) => d.device_id));
+        }
+        const res = await apiRequest("/api/v1/web/enroll-code", {
+          method: "POST",
+          body: reqBody,
+        });
+        const targetChildId = Number(res.child_id);
+        if (res.created_child) {
+          state.selectedChildId = targetChildId;
+          await loadChildrenAndData();
+        }
 
         picker.disabled = true;
+        newChildNameInput.disabled = true;
+        deviceDisplayInput.disabled = true;
         codeBox.textContent = res.code;
         codeBox.classList.remove("hidden");
         copyBtn.classList.remove("hidden");
@@ -946,10 +1449,12 @@ function openEnrollModal() {
             genBtn.disabled = false;
             genBtn.classList.remove("hidden");
             picker.disabled = false;
+            newChildNameInput.disabled = false;
+            deviceDisplayInput.disabled = false;
           } else {
             const m = Math.floor(left / 60);
             const s = left % 60;
-            countdownEl.textContent = `Mã hết hạn sau ${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")} · Đang chờ máy trẻ nhập mã…`;
+            countdownEl.textContent = `Mã cho ${res.child_name} hết hạn sau ${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")} · Đang chờ máy trẻ nhập mã…`;
           }
         }, 500);
         state.pairTimers.push(tickId);
@@ -961,14 +1466,16 @@ function openEnrollModal() {
             if (devs.some((d) => !baseline.has(d.device_id))) {
               for (const tid of state.pairTimers) window.clearInterval(tid);
               state.pairTimers = [];
-              // Ẩn khu vực chọn trẻ khi đã ghép đôi thành công
               pickerWrap.classList.add("hidden");
+              newChildWrap.classList.add("hidden");
+              deviceDisplayWrap.classList.add("hidden");
               codeBox.classList.add("hidden");
               copyBtn.classList.add("hidden");
               countdownEl.textContent = "";
-              statusEl.textContent = "Ghép đôi thành công! Thiết bị mới đã kết nối an toàn.";
+              statusEl.textContent = `Ghép đôi thành công! Thiết bị mới đã kết nối an toàn với hồ sơ ${res.child_name}.`;
               statusEl.classList.remove("hidden");
-              await refreshSelectedChildData(true);
+              state.selectedChildId = targetChildId;
+              await loadChildrenAndData();
             }
           } catch {
             // ignore transient poll error
@@ -984,7 +1491,7 @@ function openEnrollModal() {
 
   openModal(
     "Thêm thiết bị mới",
-    el("div", { className: "stack-md" }, [pickerWrap, codeBox, countdownEl, statusEl]),
+    el("div", { className: "stack-md" }, [pickerWrap, newChildWrap, deviceDisplayWrap, codeBox, countdownEl, statusEl]),
     [
       copyBtn,
       genBtn,
@@ -1050,6 +1557,10 @@ async function savePolicyDraft(partialKeys) {
 }
 
 function renderSchedule(container) {
+  if (!state.selectedChildId) {
+    renderEmptyChildState(container);
+    return;
+  }
   const draft = ensurePolicyDraft();
   if (!draft) {
     container.appendChild(el("div", { className: "card" }, [el("p", { className: "hint", text: "Chưa có chính sách cho hồ sơ này." })]));
@@ -1356,6 +1867,10 @@ function parseAppEntries(rawText) {
 }
 
 function renderFilters(container) {
+  if (!state.selectedChildId) {
+    renderEmptyChildState(container);
+    return;
+  }
   const draft = ensurePolicyDraft();
   if (!draft) {
     container.appendChild(el("div", { className: "card" }, [el("p", { className: "hint", text: "Chưa có chính sách lọc." })]));
@@ -1504,10 +2019,15 @@ function renderFilters(container) {
 // ---------------------------------------------------------------------------
 
 function renderRequests(container) {
+  if (!state.selectedChildId) {
+    renderEmptyChildState(container);
+    return;
+  }
   const ro = isReadOnly();
+  const child = state.children.find((c) => c.child_id === state.selectedChildId);
   container.appendChild(
     el("div", { className: "row-between" }, [
-      el("strong", { text: `Yêu cầu xin thêm giờ (${state.unlockRequests.length})` }),
+      el("strong", { text: `Yêu cầu xin thêm giờ${child ? ` — ${child.name}` : ""} (${state.unlockRequests.length})` }),
       el("span", { className: "item-meta", text: "Cập nhật tức thì qua WebSocket" }),
     ])
   );
@@ -1532,18 +2052,20 @@ function renderRequests(container) {
         : el("span", { className: "pill pill-warning", text: "Đang chờ duyệt" });
 
     const reasonText = (req.reason || "").trim() || "(Trẻ không ghi thêm lý do cụ thể)";
+    const devLabel = req.device_name || req.display_name || req.device_id;
     const actionRow = [];
 
     if (!ro && isPending) {
       const decide = async (approve) => {
         try {
+          const reqMins = Number(req.requested_minutes) || 15;
           await apiRequest(`/api/v1/web/unlock-requests/${req.request_id}/decision`, {
             method: "POST",
-            body: { approve, granted_minutes: approve ? Number(req.requested_minutes) || 15 : 0 },
+            body: { approve, minutes: reqMins },
           });
           showToast(
             approve ? "Đã phê duyệt thêm giờ" : "Đã từ chối yêu cầu",
-            approve ? `Đã gửi lệnh cộng +${req.requested_minutes} phút xuống máy trẻ.` : "Đã phản hồi từ chối tới máy trẻ.",
+            approve ? `Đã gửi lệnh cộng +${reqMins} phút xuống máy trẻ.` : "Đã phản hồi từ chối tới máy trẻ.",
             "activity"
           );
           await refreshSelectedChildData(true);
@@ -1576,7 +2098,7 @@ function renderRequests(container) {
           el("span", { className: "item-title", text: `Xin thêm ${req.requested_minutes || 15} phút` }),
           statusPill,
         ]),
-        el("div", { className: "item-meta", text: `Thời điểm: ${formatTime(req.ts)} · Thiết bị: ${req.device_id}` }),
+        el("div", { className: "item-meta", text: `Thời điểm: ${formatTime(req.ts)} · Thiết bị: ${devLabel}` }),
         el("div", { className: "reason-box", text: `Lý do của trẻ: ${reasonText}` }),
         actionRow.length > 0 ? el("div", { className: "row-wrap" }, actionRow) : null,
       ])
@@ -1590,9 +2112,14 @@ function renderRequests(container) {
 // ---------------------------------------------------------------------------
 
 function renderReports(container) {
+  if (!state.selectedChildId) {
+    renderEmptyChildState(container);
+    return;
+  }
   const rep = state.reports;
   const cid = state.selectedChildId;
   const ro = isReadOnly();
+  const child = state.children.find((c) => c.child_id === cid);
 
   const exportBar = el("div", { className: "row-wrap no-print" }, [
     el("a", {
@@ -1611,7 +2138,7 @@ function renderReports(container) {
 
   container.appendChild(
     el("div", { className: "row-between" }, [
-      el("strong", { text: "Báo cáo hoạt động 7 ngày" }),
+      el("strong", { text: `Báo cáo hoạt động 7 ngày${child ? ` — ${child.name}` : ""}` }),
       exportBar,
     ])
   );
@@ -1971,6 +2498,10 @@ function showShellScreen() {
 function handleSessionExpired(message) {
   state.user = null;
   state.csrfToken = "";
+  if (state.pauseTickTimer) {
+    window.clearInterval(state.pauseTickTimer);
+    state.pauseTickTimer = null;
+  }
   closeModal();
   showLoginScreen(message);
 }

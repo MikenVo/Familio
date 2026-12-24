@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import json
 import math
 import platform
 import socket
-from time import monotonic
+from time import monotonic, time as wall_time
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -15,6 +16,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from .mock_dashboard import Budget, DashboardSample
 from .mock_records import Application, Change, Notice
 from .pages.overview import GROUP_NAMES, LOCK_REASONS, allowed_time
+from .services.eye_care import EyeCareTracker
 
 _GROUP_ASSETS: dict[str, str] = {
     "study": "study",
@@ -53,6 +55,14 @@ _AUDIT_ACTION_LABELS: dict[str, tuple[str, str]] = {
     "PARENT_VERIFY_FAILED": ("Bảo mật", "Nhập sai mật khẩu phụ huynh"),
     "UNINSTALL_REQUESTED": ("Bảo mật", "Xác thực gỡ cài đặt Familio"),
     "CREATE_CHILD": ("Hồ sơ", "Tạo hồ sơ trẻ"),
+    "UPDATE_CHILD": ("Hồ sơ", "Đổi tên hồ sơ trẻ"),
+    "DELETE_CHILD": ("Hồ sơ", "Xóa hồ sơ trẻ"),
+    "UPDATE_DEVICE": ("Thiết bị", "Đổi tên thiết bị"),
+    "START_PAUSE": ("Tạm nghỉ", "Bật chế độ tạm nghỉ"),
+    "END_PAUSE": ("Tạm nghỉ", "Kết thúc chế độ tạm nghỉ"),
+    "CREATE_REWARD_TASK": ("Thưởng giờ", "Tạo nhiệm vụ thưởng giờ"),
+    "COMPLETE_REWARD_TASK": ("Thưởng giờ", "Hoàn thành nhiệm vụ & thưởng giờ"),
+    "DELETE_REWARD_TASK": ("Thưởng giờ", "Xóa nhiệm vụ thưởng giờ"),
 }
 
 
@@ -278,6 +288,8 @@ class LiveDashboardClient(QObject):
     sync_status_changed = Signal(str)
     enroll_finished = Signal(bool, object)
     notify_tray = Signal(str, str)
+    eye_care_reminder = Signal()
+    eye_care_dismiss = Signal()
 
     def __init__(self, ipc_client, parent=None, now=datetime.now):
         super().__init__(parent)
@@ -319,11 +331,18 @@ class LiveDashboardClient(QObject):
         self.is_idle = False
         self.is_locked_screen = False
         self.fail_open_active = False
+        self.pause_active = False
+        self.pause_until = 0
+        self.pause_remaining_sec = 0
+        self.child_name = ""
+        self.device_display_name = socket.gethostname() or "Máy tính của em"
         self.lock_active = False
         self.lock_remaining_sec = 0.0
         self.lock_reason = ""
         self.next_allowed_time: str | None = None
         self.restriction = ""
+        self.eye_care = EyeCareTracker()
+        self._last_eye_tick_mono = monotonic()
 
         self.request_state = "idle"
         self.reason = ""
@@ -372,7 +391,48 @@ class LiveDashboardClient(QObject):
         self.now = now
         if minute_changed:
             self.minute_changed.emit()
-        if self._ipc_connected and (monotonic() - self._last_records_poll_mono) >= 15.0:
+
+        # Cập nhật đếm ngược chế độ tạm nghỉ (F4 Bonus)
+        if self.pause_until > 0:
+            rem = max(0, int(self.pause_until - wall_time()))
+            self.pause_remaining_sec = rem
+            if rem <= 0 and self.pause_active:
+                self.pause_active = False
+                self.pause_until = 0
+                if not self.fail_open_active and self.restriction == "break":
+                    self.restriction = ""
+                    self.restriction_changed.emit("")
+                self.changed.emit(self.remaining)
+            elif self.pause_active:
+                self.changed.emit(self.remaining)
+
+        # Bộ đếm nhắc nghỉ mắt 20-20-20 (F3)
+        now_m = monotonic()
+        dt = max(0.0, now_m - self._last_eye_tick_mono)
+        self._last_eye_tick_mono = now_m
+        locked_now = bool(self.lock_active or self.is_locked_screen)
+        paused_now = bool(self.pause_active or self.restriction == "break")
+        if locked_now or self.is_idle or paused_now:
+            self.eye_care_dismiss.emit()
+        should_remind = self.eye_care.tick(
+            dt,
+            is_active=bool(self._ipc_connected and self.state == "ready" and self.is_counting),
+            is_locked=locked_now,
+            is_idle=bool(self.is_idle),
+            is_paused=paused_now,
+        )
+        if should_remind:
+            self.add_notice(
+                Notice(
+                    "Nhắc nghỉ mắt 20-20-20",
+                    "Em đã dùng máy liên tục 20 phút. Hãy nhìn ra xa ~6 mét trong 20 giây nhé!",
+                    self.now,
+                    "time_active",
+                )
+            )
+            self.eye_care_reminder.emit()
+
+        if self._ipc_connected and (now_m - self._last_records_poll_mono) >= 15.0:
             self.refresh_records()
 
     def refresh_records(self):
@@ -507,6 +567,14 @@ class LiveDashboardClient(QObject):
             if ok:
                 self.revoked = False
                 dev_id = str(body.get("device_id") or "—")
+                cname = str(body.get("child_name") or "").strip()
+                dname = str(body.get("display_name") or "").strip()
+                if cname:
+                    self.child_name = cname
+                    self.sample = replace(self.sample, name=cname)
+                if dname:
+                    self.device_display_name = dname
+                    self.sample = replace(self.sample, device=dname)
                 when = self._now()
                 msg = str(body.get("message") or f"Thiết bị đã kích hoạt ({dev_id}).")
                 self.add_notice(Notice("Ghép đôi thiết bị thành công", msg, when, "check"))
@@ -514,6 +582,8 @@ class LiveDashboardClient(QObject):
                     Change("Thiết bị", "Ghép đôi thiết bị", "Phụ huynh", when, "—", "Chưa ghép đôi", dev_id)
                 )
                 self.notify_tray.emit("Ghép đôi thiết bị thành công", msg)
+                self.state_changed.emit()
+                self.changed.emit(self.remaining)
                 self.enroll_finished.emit(True, dict(body))
                 self.refresh_records()
             else:
@@ -546,6 +616,28 @@ class LiveDashboardClient(QObject):
         self.is_idle = bool(data.get("is_idle", False))
         self.is_locked_screen = bool(data.get("is_locked_screen", False))
         self.fail_open_active = bool(data.get("fail_open_active", False))
+        self.pause_active = bool(data.get("pause_active", False))
+        self.pause_until = max(0, int(data.get("pause_until") or 0))
+        self.pause_remaining_sec = max(0, int(data.get("pause_remaining_sec") or 0))
+        if self.pause_active and self.pause_until > 0 and self.pause_remaining_sec <= 0:
+            self.pause_remaining_sec = max(0, int(self.pause_until - wall_time()))
+
+        identity_changed = False
+        raw_cname = data.get("child_name")
+        if isinstance(raw_cname, str):
+            clean_cname = raw_cname.strip()
+            if clean_cname != self.child_name:
+                self.child_name = clean_cname
+                self.sample = replace(self.sample, name=clean_cname or "em")
+                identity_changed = True
+        raw_dname = data.get("device_display_name")
+        if isinstance(raw_dname, str) and raw_dname.strip():
+            clean_dname = raw_dname.strip()
+            if clean_dname != self.device_display_name:
+                self.device_display_name = clean_dname
+                self.sample = replace(self.sample, device=clean_dname)
+                identity_changed = True
+
         self.lock_active = bool(data.get("lock_active", False))
         raw_lock_rem = data.get("lock_remaining_sec")
         self.lock_remaining_sec = (
@@ -574,7 +666,7 @@ class LiveDashboardClient(QObject):
         self._active_apps = [str(a) for a in apps if isinstance(a, str)] if isinstance(apps, list) else []
 
         old_restriction = self.restriction
-        if self.fail_open_active:
+        if self.pause_active or self.fail_open_active:
             self.restriction = "break"
         elif self.lock_active:
             if self.lock_reason in ("outside_schedule", "schedule_restricted"):
@@ -586,12 +678,16 @@ class LiveDashboardClient(QObject):
         else:
             self.restriction = ""
 
-        if not was_ready:
+        if not was_ready or identity_changed:
             self.state_changed.emit()
         self.changed.emit(self.remaining)
         if old_restriction != self.restriction:
             if self.restriction == "break":
-                msg = "Chế độ tạm nghỉ / nới hạn chế đang bật. Các giới hạn tạm thời được nới lỏng."
+                msg = (
+                    "Phụ huynh đã bật chế độ tạm nghỉ. Các giới hạn tạm thời được tạm dừng."
+                    if self.pause_active
+                    else "Chế độ tạm nghỉ / nới hạn chế đang bật. Các giới hạn tạm thời được nới lỏng."
+                )
                 self.add_notice(Notice("Chế độ tạm nghỉ", msg, self.now, "time_active"))
                 self.notify_tray.emit("Chế độ tạm nghỉ", msg)
             self.restriction_changed.emit(self.restriction)
@@ -674,18 +770,52 @@ class LiveDashboardClient(QObject):
         if kind == "extra_time_result":
             approved = bool(data.get("approved"))
             granted = int(data.get("granted_minutes") or 0)
+            task_title = str(data.get("task_title") or "").strip()
+            is_reward = bool(task_title or data.get("reason") == "reward_task")
             msg = str(
                 data.get("message")
                 or (
-                    f"Bố mẹ đã đồng ý thêm {granted} phút cho em."
-                    if approved
-                    else "Bố mẹ chưa thể đồng ý yêu cầu lần này."
+                    f"Chúc mừng! Em được thưởng +{granted} phút vì hoàn thành nhiệm vụ: {task_title}"
+                    if is_reward and task_title
+                    else (
+                        f"Bố mẹ đã đồng ý thêm {granted} phút cho em."
+                        if approved
+                        else "Bố mẹ chưa thể đồng ý yêu cầu lần này."
+                    )
                 )
             )
             self._last_result_id = data.get("request_id")
             self._pending_request_id = None
             self.last_granted_minutes = granted if approved else 0
             self.reason = ""
+            if is_reward and approved:
+                title_txt = f"Chúc mừng! Thưởng +{granted} phút"
+                self.add_notice(Notice(title_txt, msg, when, "check"))
+                self._add_change(
+                    Change(
+                        "Thưởng giờ",
+                        f"Nhiệm vụ: {task_title or 'Hoàn thành nhiệm vụ'}",
+                        "Phụ huynh",
+                        when,
+                        "—",
+                        "Hoàn thành",
+                        f"+{granted} phút",
+                    )
+                )
+                self.alert_event.emit(
+                    "reward_granted",
+                    {
+                        "granted_minutes": granted,
+                        "task_title": task_title,
+                        "message": msg,
+                    },
+                )
+                self.notify_tray.emit(title_txt, msg)
+                if self._ipc_connected:
+                    self.ipc.request("get_status", {})
+                self.refresh_records()
+                return
+
             self.request_state = "approved" if approved else "rejected"
             title_txt = "Yêu cầu thêm thời gian được duyệt" if approved else "Yêu cầu thêm thời gian bị từ chối"
             self.add_notice(Notice(title_txt, msg, when, "check" if approved else "bell"))
@@ -702,6 +832,38 @@ class LiveDashboardClient(QObject):
             )
             self.notify_tray.emit(title_txt, msg)
             self.request_changed.emit(self.request_state)
+            if self._ipc_connected:
+                self.ipc.request("get_status", {})
+            self.refresh_records()
+            return
+
+        if kind == "pause_updated":
+            p_active = bool(data.get("pause_active"))
+            p_until = max(0, int(data.get("pause_until") or 0))
+            self.pause_active = p_active
+            self.pause_until = p_until if p_active else 0
+            self.pause_remaining_sec = max(0, int(p_until - wall_time())) if p_active and p_until > 0 else 0
+            msg = str(
+                data.get("message")
+                or (
+                    "Phụ huynh đã bật chế độ tạm nghỉ. Các giới hạn tạm thời được tạm dừng."
+                    if p_active
+                    else "Chế độ tạm nghỉ đã kết thúc. Các giới hạn đã được bật lại."
+                )
+            )
+            title_txt = "Đang trong chế độ tạm nghỉ" if p_active else "Đã kết thúc tạm nghỉ"
+            self.add_notice(Notice(title_txt, msg, when, "time_active"))
+            old_r = self.restriction
+            self.restriction = "break" if (p_active or self.fail_open_active) else ("" if old_r == "break" else old_r)
+            if p_active:
+                self.eye_care.reset("paused")
+                self.eye_care_dismiss.emit()
+            if old_r != self.restriction:
+                self.restriction_changed.emit(self.restriction)
+            self.notify_tray.emit(title_txt, msg)
+            self.changed.emit(self.remaining)
+            if self._ipc_connected:
+                self.ipc.request("get_status", {})
             self.refresh_records()
             return
 

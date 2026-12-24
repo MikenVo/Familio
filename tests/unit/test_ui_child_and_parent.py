@@ -391,3 +391,234 @@ def test_08_ui_entrypoints_check_startup_no_crash() -> None:
         timeout=25,
     )
     assert parent_proc.returncode == 0, f"Parentio startup failed: {parent_proc.stderr}"
+
+
+def test_09_child_personalization_reward_popup_and_pause_banner(qapp) -> None:
+    """HomePage greets child by name (fallback 'Chào em!'), shows pause banner, and ChildAlert shows reward_granted."""
+    from agent.tray_ui.dashboard_window import MainWindow
+    from agent.tray_ui.ipc_dashboard import LiveDashboardClient
+
+    ipc = _FakeIpcClient()
+    client = LiveDashboardClient(ipc)
+    ipc.connection_changed.emit(True)
+
+    win = MainWindow(client)
+    try:
+        # 1. Default fallback greeting before child_name is synced
+        assert win.home.welcome.text() == "Chào em! 👋"
+
+        # 2. Sync child_name + active pause mode via get_status
+        ipc.response.emit(
+            "get_status",
+            {
+                "ok": True,
+                "payload": {
+                    "child_name": "Bé Bống",
+                    "device_display_name": "Laptop Học Tập",
+                    "quota_date": "2026-12-14",
+                    "daily_quota_sec": 7200,
+                    "quota_used_sec": 600,
+                    "quota_remaining_sec": 6600,
+                    "is_counting": False,
+                    "is_idle": False,
+                    "is_locked_screen": False,
+                    "fail_open_active": False,
+                    "pause_active": True,
+                    "pause_until": 9999999999,
+                    "pause_remaining_sec": 7100,
+                    "lock_active": False,
+                    "lock_remaining_sec": 0,
+                    "lock_reason": "",
+                    "next_allowed_time": None,
+                    "group_usage": {},
+                    "active_monitored_apps": [],
+                },
+            },
+        )
+        assert win.home.welcome.text() == "Chào Bé Bống! 👋"
+        assert "tạm nghỉ" in win.home.message.text().lower()
+
+        # 3. Reward task extra_time_result triggers reward_granted alert & immediate get_status refresh
+        sent_before = len(ipc.sent)
+        ipc.event_received.emit(
+            {
+                "kind": "event",
+                "type": "extra_time_result",
+                "payload": {
+                    "approved": True,
+                    "granted_minutes": 15,
+                    "reason": "reward_task",
+                    "task_title": "Rửa bát giúp mẹ",
+                    "message": "Thưởng +15 phút cho nhiệm vụ: Rửa bát giúp mẹ",
+                },
+            }
+        )
+        assert "thưởng" in win.alert.title.text().lower() or "15" in win.alert.title.text()
+        assert "Rửa bát giúp mẹ" in win.alert.body.text()
+        assert any(act == "get_status" for act, _ in ipc.sent[sent_before:])
+    finally:
+        win.close()
+        client.timer.stop()
+
+
+def test_10_child_20_20_20_eye_care_tracker_and_toast(qapp) -> None:
+    """EyeCareTracker fires at 20 min active use and resets on lock/idle/pause/sleep; EyeCareToast is non-focus-stealing."""
+    from agent.tray_ui.dialogs.eye_care_toast import EyeCareToast
+    from agent.tray_ui.services.eye_care import EyeCareTracker
+
+    tracker = EyeCareTracker(interval_sec=1200.0, break_sec=20, max_delta_sec=15.0)
+
+    # Accumulate 10 minutes (600s)
+    for _ in range(120):
+        assert tracker.tick(5.0, is_active=True) is False
+    assert tracker.active_elapsed_sec == pytest.approx(600.0)
+
+    # Idle resets counter to 0
+    assert tracker.tick(5.0, is_active=True, is_idle=True) is False
+    assert tracker.active_elapsed_sec == 0.0
+    assert tracker.last_reset_reason == "idle"
+
+    # Locked resets counter to 0
+    tracker.tick(5.0, is_active=True)
+    assert tracker.tick(5.0, is_active=True, is_locked=True) is False
+    assert tracker.active_elapsed_sec == 0.0
+    assert tracker.last_reset_reason == "locked"
+
+    # Paused resets counter to 0
+    tracker.tick(5.0, is_active=True)
+    assert tracker.tick(5.0, is_active=True, is_paused=True) is False
+    assert tracker.active_elapsed_sec == 0.0
+    assert tracker.last_reset_reason == "paused"
+
+    # Sleep jump (> 15s) resets counter to 0
+    tracker.tick(5.0, is_active=True)
+    assert tracker.tick(60.0, is_active=True) is False
+    assert tracker.active_elapsed_sec == 0.0
+    assert tracker.last_reset_reason == "sleep_jump"
+
+    # Full 20 minutes continuous active use triggers reminder exactly once and resets
+    triggered = 0
+    for _ in range(240):
+        if tracker.tick(5.0, is_active=True):
+            triggered += 1
+    assert triggered == 1
+    assert tracker.reminders_triggered == 1
+    assert tracker.active_elapsed_sec == 0.0
+
+    # Toast widget must not steal focus and dismisses cleanly on button click
+    toast = EyeCareToast()
+    try:
+        assert bool(toast.windowFlags() & Qt.WindowDoesNotAcceptFocus)
+        assert toast.testAttribute(Qt.WA_ShowWithoutActivating)
+        toast.show_reminder("Bé An")
+        assert "Bé An" in toast.title_lbl.text()
+        assert toast.isVisible() is True
+        toast.dismiss_btn.click()
+        assert toast.isVisible() is False
+    finally:
+        toast.close()
+
+
+def test_11_parent_ui_empty_state_inline_enroll_and_new_http_endpoints(qapp) -> None:
+    """Parentio Enrollment supports 0 children inline creation; HttpClient supports rename, pause/resume & reward tasks."""
+    from PySide6.QtWidgets import QWidget
+
+    from parent_ui.api.http_client import HttpClient
+    from parent_ui.dialogs.devices import Enrollment, RenameChild, RenameDevice
+    from parent_ui.models import ChildProfile, Device, EnrollmentCode
+
+    # 1. Enrollment dialog works cleanly with empty profiles list ("Tên bé là gì?")
+    created_calls: list[dict] = []
+    fake_client = SimpleNamespace(
+        is_live=True,
+        devices=lambda _cid: [],
+        create_enroll_code_flexible=lambda **kw: (
+            created_calls.append(kw)
+            or EnrollmentCode(
+                7,
+                9999999999,
+                "ZXCV-9876",
+                child_name=kw.get("child_name") or "",
+                created_child=True,
+            )
+        ),
+    )
+    fake_family = SimpleNamespace(
+        profiles=[],
+        child_id=None,
+        client=fake_client,
+        refresh=lambda cid=None: None,
+    )
+
+    class _FakePage(QWidget):
+        def __init__(self, fam):
+            super().__init__()
+            self.family = fam
+            self.notice = SimpleNamespace(setText=lambda _t: None)
+
+        def handle_error(self, _err):
+            pass
+
+    page = _FakePage(fake_family)
+    dlg = Enrollment(page)
+    try:
+        assert dlg.creating_new is True
+        assert not dlg.new_name.isHidden()
+        dlg.new_name.edit.setText("Bé An")
+        dlg.device_name.edit.setText("Laptop Học Tập")
+        dlg.issue()
+        assert created_calls and created_calls[0]["child_name"] == "Bé An"
+        assert created_calls[0]["device_display_name"] == "Laptop Học Tập"
+        assert dlg.code.text() == "ZXCV-9876"
+    finally:
+        dlg.close()
+
+    # RenameChild & RenameDevice dialogs instantiate cleanly
+    rc = RenameChild(page, ChildProfile(7, "Bé An", "6-11"))
+    rd = RenameDevice(page, Device("dev-7", 7, "Laptop Học Tập", 0, hostname="WIN-PC"))
+    try:
+        assert rc.name.edit.text() == "Bé An"
+        assert rd.name.edit.text() == "Laptop Học Tập"
+    finally:
+        rc.close()
+        rd.close()
+        page.close()
+
+    # 2. HttpClient new endpoints send CSRF and parse responses
+    def _handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/api/v1/web/auth/login":
+            return httpx.Response(
+                200,
+                json={"parent_id": 1, "email": "parent@familio.local", "full_name": "Phụ huynh", "role": "parent", "csrf_token": "tok-1"},
+                headers={"Set-Cookie": "ogk_session=s1; Path=/"},
+            )
+        if p == "/api/v1/web/children/7" and request.method == "PATCH":
+            return httpx.Response(200, json={"child_id": 7, "name": "Bé Mới", "age_group": "6-11"})
+        if p == "/api/v1/web/devices/dev-7" and request.method == "PATCH":
+            return httpx.Response(200, json={"device_id": "dev-7", "display_name": "Máy Bàn"})
+        if p == "/api/v1/web/devices/dev-7/pause":
+            return httpx.Response(200, json={"device_id": "dev-7", "pause_until": 1999999999, "pause_active": True})
+        if p == "/api/v1/web/devices/dev-7/resume":
+            return httpx.Response(200, json={"device_id": "dev-7", "pause_until": 0, "pause_active": False})
+        if p == "/api/v1/web/children/7/tasks" and request.method == "POST":
+            return httpx.Response(201, json={"task_id": 11, "child_id": 7, "title": "Đọc sách", "reward_min": 15, "status": "PENDING", "created_at": 100})
+        if p == "/api/v1/web/tasks/11/complete":
+            return httpx.Response(200, json={"task": {"task_id": 11, "status": "COMPLETED"}, "dispatched_command_ids": [5]})
+        if p == "/api/v1/web/tasks/11" and request.method == "DELETE":
+            return httpx.Response(200, json={"deleted": True})
+        return httpx.Response(404, json={"error_code": "NOT_FOUND"})
+
+    http = HttpClient("https://127.0.0.1:8443", transport=httpx.MockTransport(_handler))
+    try:
+        http.login("parent@familio.local", "Familio@2026!")
+        assert http.update_child(7, "Bé Mới").name == "Bé Mới"
+        assert http.rename_device("dev-7", "Máy Bàn")["display_name"] == "Máy Bàn"
+        assert http.pause_device("dev-7", 120)["pause_active"] is True
+        assert http.resume_device("dev-7")["pause_active"] is False
+        t = http.create_task(7, "Đọc sách", 15)
+        assert t.task_id == 11 and t.reward_min == 15
+        assert http.complete_task(11)["dispatched_command_ids"] == [5]
+        http.delete_task(11)
+    finally:
+        http.close()

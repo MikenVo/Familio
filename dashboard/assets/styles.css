@@ -161,6 +161,34 @@ input[type="checkbox"] {
   border-color: #FECACA;
 }
 
+.btn-warning-soft {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-color: #FDE68A;
+}
+
+.empty-state {
+  text-align: center;
+  padding: 28px 20px;
+  align-items: center;
+}
+
+.empty-icon {
+  font-size: 36px;
+  line-height: 1;
+}
+
+.reward-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.reward-form-row > input[type="text"] {
+  flex: 1 1 200px;
+}
+
 .btn-success {
   background: var(--success);
   color: #FFFFFF;

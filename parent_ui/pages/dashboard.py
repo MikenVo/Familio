@@ -144,33 +144,46 @@ class Dashboard(QWidget):
             page.decision.connect(self.remote_pages[5].decide)
             page.navigate.connect(self.menu.choose)
             page.selector.selected.connect(self.family.choose)
-            page.selector.choose(next(i for i,p in enumerate(self.family.profiles) if p.child_id == self.family.child_id))
+            page.selector.choose(next((i for i, p in enumerate(self.family.profiles) if p.child_id == self.family.child_id), 0))
         else:
-            page = QWidget()
-            QVBoxLayout(page).addWidget(label("Chưa có hồ sơ trẻ.", "section"))
+            page = QWidget(objectName="page")
+            empty_layout = QVBoxLayout(page)
+            empty_layout.setContentsMargins(0, 12, 0, 0)
+            empty_layout.setSpacing(14)
+            empty_layout.addWidget(label("Chào mừng bạn đến với Familio!", "title"))
+            empty_layout.addWidget(
+                Card(
+                    "Chưa có hồ sơ trẻ nào",
+                    "Bấm \"Thêm thiết bị\" bên dưới để đặt tên bé và sinh ngay mã ghép đôi 8 ký tự cho máy tính của con.",
+                )
+            )
+            empty_layout.addStretch()
         self.overview = page
         devices = [d for group in self.family.by_child.values() for d in group]
+        if hasattr(self.remote, "sync_devices_pause"):
+            self.remote.sync_devices_pause(devices)
         online = sum(d.connection == DeviceStatus.ONLINE for d in devices)
         offline = sum(d.connection == DeviceStatus.OFFLINE for d in devices)
         stats = label(f"{len(rows)} hồ sơ trẻ   ·   {len(devices)} thiết bị   ·   {online} trực tuyến   ·   {offline} ngoại tuyến")
-        page.layout().insertWidget(2 if rows else 0, stats)
-        recent = sorted(devices, key=lambda d: d.last_heartbeat_at or 0, reverse=True)[:3]
-        names = {p.child_id:p.name for p in self.family.profiles}
-        items = [f"{d.device_name} · {names[d.child_id]} · {d.heartbeat} · {self.remote.description(d.device_id)}" for d in recent]
-        page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị gần đây", "\n".join(items) or "Chưa có thiết bị"))
-        history = sorted(self.remote.requests.values(), key=lambda r:r.created_at,reverse=True)[:3]
-        def _req_line(r):
-            reason_part = f" · {r.reason}" if (r.reason or "").strip() else ""
-            return f"{names.get(r.child_id, r.child_id)} · +{r.minutes} phút · {r.status.value}{reason_part}"
-        page.layout().insertWidget(page.layout().count()-1, Card("Yêu cầu gần đây", "\n".join(
-            _req_line(r) for r in history) or "Chưa có yêu cầu"))
-        active = [f"{d.device_name} · {names[d.child_id]} · {self.remote.description(d.device_id)}" for d in devices
-                  if self.remote.locked.get(d.device_id) or d.device_id in self.remote.pauses]
-        if active:
-            page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị đang khóa hoặc tạm nghỉ", "\n".join(active)))
-        quick = button("Thêm thiết bị", "outline")
+        page.layout().insertWidget(2 if rows else 2, stats)
+        if rows:
+            recent = sorted(devices, key=lambda d: d.last_heartbeat_at or 0, reverse=True)[:3]
+            names = {p.child_id: p.name for p in self.family.profiles}
+            items = [f"{d.device_name} · {names.get(d.child_id, '')} · {d.heartbeat} · {self.remote.description(d.device_id)}" for d in recent]
+            page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị gần đây", "\n".join(items) or "Chưa có thiết bị"))
+            history = sorted(self.remote.requests.values(), key=lambda r: r.created_at, reverse=True)[:3]
+            def _req_line(r):
+                reason_part = f" · {r.reason}" if (r.reason or "").strip() else ""
+                return f"{names.get(r.child_id, r.child_id)} · +{r.minutes} phút · {r.status.value}{reason_part}"
+            page.layout().insertWidget(page.layout().count()-1, Card("Yêu cầu gần đây", "\n".join(
+                _req_line(r) for r in history) or "Chưa có yêu cầu"))
+            active = [f"{d.device_name} · {names.get(d.child_id, '')} · {self.remote.description(d.device_id)}" for d in devices
+                      if self.remote.locked.get(d.device_id) or d.device_id in self.remote.pauses]
+            if active:
+                page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị đang khóa hoặc tạm nghỉ", "\n".join(active)))
+        quick = button("Thêm thiết bị", "outline" if rows else "primary")
         quick.clicked.connect(self.devices.enroll)
-        page.layout().insertWidget(3 if rows else 1, quick)
+        page.layout().insertWidget(3 if rows else 3, quick)
         self.stack.insertWidget(0, page)
         self.stack.setCurrentIndex(max(0,index))
         if rows:
@@ -268,7 +281,19 @@ class Dashboard(QWidget):
         self.tray_notify.emit(title, message)
 
         try:
-            if ev_type in ("device_enrolled", "device_online", "device_offline", "locked", "unlocked"):
+            if ev_type in (
+                "device_enrolled",
+                "device_online",
+                "device_offline",
+                "device_updated",
+                "device_paused",
+                "device_resumed",
+                "child_created",
+                "child_updated",
+                "child_deleted",
+                "locked",
+                "unlocked",
+            ):
                 self.family.refresh(self.family.child_id)
             if ev_type == "unlock_request" and self.family.child_id is not None:
                 self.remote.for_child(self.family.child_id)

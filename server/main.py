@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
@@ -35,7 +35,7 @@ from auth import (
     verify_device_id,
     verify_ws_token,
 )
-from database import get_connection, init_db
+from database import build_default_policy, get_connection, init_db
 from auth_web import (
     check_login_lockout,
     clear_login_failures,
@@ -358,7 +358,83 @@ class CommandAckRequest(BaseModel):
     detail: str = ""
 
 
-# --- Helper ký HMAC-SHA256 cho Policy ---
+# --- Helper tên hiển thị thiết bị, tạm nghỉ & ký HMAC-SHA256 cho Policy ---
+def _effective_device_name(device_name: str | None, display_name: str | None, fallback: str = "") -> str:
+    disp = str(display_name or "").strip()
+    if disp:
+        return disp
+    host = str(device_name or "").strip()
+    return host or fallback
+
+
+def _active_pause_until(raw_pause_until: int | None, now: int | None = None) -> int:
+    ts_now = int(time.time()) if now is None else int(now)
+    val = int(raw_pause_until or 0)
+    return val if val > ts_now else 0
+
+
+def _create_child_record(
+    conn: Any,
+    *,
+    parent_id: int,
+    actor_role: str,
+    name: str,
+    age_group: str,
+    client_ip: str,
+    now: int,
+) -> dict[str, Any]:
+    clean_name = name.strip()
+    if not clean_name or len(clean_name) > 100:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "INVALID_CHILD_NAME", "message": "Tên bé phải từ 1 đến 100 ký tự"},
+        )
+    default_policy = build_default_policy()
+    cur = conn.execute(
+        """
+        INSERT INTO children (parent_id, name, age_group, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (int(parent_id), clean_name, age_group, now),
+    )
+    new_child_id = int(cur.lastrowid)
+    conn.execute(
+        """
+        INSERT INTO policies (child_id, policy_version, policy_json, updated_at)
+        VALUES (?, 1, ?, ?)
+        """,
+        (new_child_id, json.dumps(default_policy, ensure_ascii=False), now),
+    )
+    conn.execute(
+        """
+        INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+        VALUES (?, ?, ?, 'CREATE_CHILD', ?, NULL, ?, ?)
+        """,
+        (
+            int(parent_id),
+            actor_role,
+            new_child_id,
+            client_ip,
+            json.dumps({"name": clean_name, "age_group": age_group}, ensure_ascii=False),
+            now,
+        ),
+    )
+    return {
+        "child_id": new_child_id,
+        "parent_id": int(parent_id),
+        "name": clean_name,
+        "age_group": age_group,
+        "created_at": now,
+    }
+
+
+def _generate_enroll_code_str() -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    part1 = "".join(secrets.choice(alphabet) for _ in range(4))
+    part2 = "".join(secrets.choice(alphabet) for _ in range(4))
+    return f"{part1}-{part2}"
+
+
 def sign_policy(policy_obj: dict[str, Any], policy_secret: str) -> str:
     canonical = json.dumps(
         policy_obj,
@@ -386,21 +462,28 @@ async def enroll(body: EnrollRequest) -> dict[str, Any]:
             )
 
         child_id = int(code_row["child_id"])
+        preset_display_name = str(code_row["device_display_name"] or "").strip() or None
+        child_row = conn.execute(
+            "SELECT name FROM children WHERE child_id = ?",
+            (child_id,),
+        ).fetchone()
+        child_name = str(child_row["name"]) if child_row is not None else ""
         policy_secret = create_policy_secret()
         temp_id = f"pending-{uuid.uuid4()}"
 
         cursor = conn.execute(
             """
             INSERT INTO devices (
-                device_id, child_id, device_fingerprint, device_name,
-                os_version, agent_version, policy_secret, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+                device_id, child_id, device_fingerprint, device_name, display_name,
+                os_version, agent_version, policy_secret, status, pause_until, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 0, ?)
             """,
             (
                 temp_id,
                 child_id,
                 body.device_fingerprint,
                 body.device_name,
+                preset_display_name,
                 body.os_version,
                 body.agent_version,
                 policy_secret,
@@ -422,16 +505,20 @@ async def enroll(body: EnrollRequest) -> dict[str, Any]:
             (hash_token(refresh_token), device_id, refresh_expires_at),
         )
 
+    eff_name = _effective_device_name(body.device_name, preset_display_name, device_id)
     await push_parent_event(
         event="device_enrolled",
         category="activity",
         child_id=child_id,
         device_id=device_id,
         title="Thiết bị mới vừa ghép đôi",
-        message=f"Thiết bị {body.device_name} đã ghép đôi thành công.",
+        message=f"Thiết bị {eff_name} ({child_name or f'Hồ sơ #{child_id}'}) đã ghép đôi thành công.",
         data={
             "device_id": device_id,
-            "device_name": body.device_name,
+            "device_name": eff_name,
+            "display_name": eff_name,
+            "hostname": body.device_name,
+            "child_name": child_name,
             "os_version": body.os_version,
         },
         ts=now,
@@ -440,6 +527,8 @@ async def enroll(body: EnrollRequest) -> dict[str, Any]:
     return {
         "device_id": device_id,
         "child_id": child_id,
+        "child_name": child_name,
+        "display_name": eff_name,
         "access_token": access_token,
         "access_expires_at": access_expires_at,
         "refresh_token": refresh_token,
@@ -503,7 +592,13 @@ async def heartbeat(
 
     with get_connection() as conn:
         prev_dev = conn.execute(
-            "SELECT last_heartbeat_at, last_agent_status, device_name FROM devices WHERE device_id = ?",
+            """
+            SELECT d.last_heartbeat_at, d.last_agent_status, d.device_name, d.display_name, d.pause_until,
+                   c.name AS child_name
+            FROM devices d
+            LEFT JOIN children c ON d.child_id = c.child_id
+            WHERE d.device_id = ?
+            """,
             (body.device_id,),
         ).fetchone()
         was_offline = (
@@ -511,7 +606,15 @@ async def heartbeat(
             or prev_dev["last_heartbeat_at"] is None
             or (now - int(prev_dev["last_heartbeat_at"])) > 180
         )
-        dev_name = str(prev_dev["device_name"]) if prev_dev is not None else body.device_id
+        dev_name = (
+            _effective_device_name(prev_dev["device_name"], prev_dev["display_name"], body.device_id)
+            if prev_dev is not None
+            else body.device_id
+        )
+        child_name = str(prev_dev["child_name"] or "") if prev_dev is not None else ""
+        pause_until = _active_pause_until(prev_dev["pause_until"] if prev_dev is not None else 0, now)
+        if prev_dev is not None and int(prev_dev["pause_until"] or 0) > 0 and pause_until == 0:
+            conn.execute("UPDATE devices SET pause_until = 0 WHERE device_id = ?", (body.device_id,))
         if clock_skew_flag:
             client_ip = request.client.host if request.client else "unknown"
             conn.execute(
@@ -610,12 +713,16 @@ async def heartbeat(
     return {
         "server_time": now,
         "latest_policy_version": latest_policy_version,
+        "child_name": child_name,
+        "device_display_name": dev_name,
+        "pause_until": pause_until,
         "pending_commands": pending_commands,
     }
 
 
 @app.get("/api/v1/policy")
 async def get_policy(current_device: dict[str, Any] = Depends(get_current_device)) -> dict[str, Any]:
+    now = int(time.time())
     with get_connection() as conn:
         row = conn.execute(
             """
@@ -626,6 +733,15 @@ async def get_policy(current_device: dict[str, Any] = Depends(get_current_device
             """,
             (current_device["child_id"],),
         ).fetchone()
+        meta_row = conn.execute(
+            """
+            SELECT c.name AS child_name, d.device_name, d.display_name, d.pause_until
+            FROM devices d
+            LEFT JOIN children c ON d.child_id = c.child_id
+            WHERE d.device_id = ?
+            """,
+            (current_device["device_id"],),
+        ).fetchone()
 
     if row is None:
         raise HTTPException(
@@ -633,10 +749,20 @@ async def get_policy(current_device: dict[str, Any] = Depends(get_current_device
             detail={"error_code": "POLICY_NOT_FOUND", "message": "No policy configured for child"},
         )
 
+    child_name = str(meta_row["child_name"] or "") if meta_row is not None else ""
+    device_display_name = (
+        _effective_device_name(meta_row["device_name"], meta_row["display_name"], current_device["device_id"])
+        if meta_row is not None
+        else str(current_device["device_id"])
+    )
+    pause_until = _active_pause_until(meta_row["pause_until"] if meta_row is not None else 0, now)
     policy_body = json.loads(row["policy_json"])
     policy_obj = {
         "policy_id": int(row["policy_id"]),
         "child_id": int(row["child_id"]),
+        "child_name": child_name,
+        "device_display_name": device_display_name,
+        "pause_until": pause_until,
         "policy_version": int(row["policy_version"]),
         "updated_at": int(row["updated_at"]),
         **policy_body,
@@ -854,7 +980,7 @@ async def device_verify_parent(
     with get_connection() as conn:
         row = conn.execute(
             """
-            SELECT p.parent_id, p.password_hash, p.full_name, d.device_name
+            SELECT p.parent_id, p.password_hash, p.full_name, d.device_name, d.display_name
             FROM children c
             JOIN parents p ON c.parent_id = p.parent_id
             LEFT JOIN devices d ON d.device_id = ?
@@ -870,7 +996,7 @@ async def device_verify_parent(
         )
 
     parent_id = int(row["parent_id"])
-    dev_name = str(row["device_name"] or device_id)
+    dev_name = _effective_device_name(row["device_name"], row["display_name"], device_id)
     now = int(time.time())
 
     if not verify_password_scrypt(body.password, row["password_hash"]):
@@ -1018,13 +1144,40 @@ class WebPolicyUpdateRequest(BaseModel):
 
 
 class WebCommandRequest(BaseModel):
-    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA"]
+    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME"]
     payload: dict[str, Any] = {}
 
 
 class WebCreateChildRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     age_group: Literal["6-11", "12-15", "16-18"] = "6-11"
+
+
+class WebUpdateChildRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+
+
+class WebCreateEnrollCodeRequest(BaseModel):
+    child_id: int | None = None
+    child_name: str | None = Field(default=None, min_length=1, max_length=100)
+    device_display_name: str | None = Field(default=None, max_length=100)
+
+
+class WebChildEnrollCodeOptions(BaseModel):
+    device_display_name: str | None = Field(default=None, max_length=100)
+
+
+class WebUpdateDeviceRequest(BaseModel):
+    display_name: str = Field(default="", max_length=100)
+
+
+class WebPauseDeviceRequest(BaseModel):
+    duration_min: int = Field(default=120, ge=1, le=240)
+
+
+class WebCreateTaskRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    reward_min: int = Field(..., ge=1, le=180)
 
 
 class WebChangePasswordRequest(BaseModel):
@@ -1034,7 +1187,8 @@ class WebChangePasswordRequest(BaseModel):
 
 class WebUnlockDecisionRequest(BaseModel):
     approve: bool
-    minutes: int = Field(default=15, ge=1, le=180)
+    minutes: int | None = Field(default=None, ge=1, le=180)
+    granted_minutes: int | None = Field(default=None, ge=0, le=180)
     note: str = Field(default="", max_length=200)
 
 
@@ -1162,24 +1316,34 @@ async def web_list_children(current_parent: dict[str, Any] = Depends(get_current
     with get_connection() as conn:
         if current_parent["role"] == "admin":
             rows = conn.execute(
-                "SELECT child_id, parent_id, name, age_group, created_at FROM children ORDER BY child_id ASC"
+                """
+                SELECT c.child_id, c.parent_id, c.name, c.age_group, c.created_at,
+                       (SELECT COUNT(*) FROM devices d WHERE d.child_id = c.child_id) AS device_count,
+                       (SELECT COUNT(*) FROM devices d WHERE d.child_id = c.child_id AND d.status = 'ACTIVE') AS active_device_count
+                FROM children c
+                ORDER BY c.child_id ASC
+                """
             ).fetchall()
         elif current_parent["role"] == "child-view":
             rows = conn.execute(
                 """
-                SELECT child_id, parent_id, name, age_group, created_at
-                FROM children
-                WHERE child_id = ?
+                SELECT c.child_id, c.parent_id, c.name, c.age_group, c.created_at,
+                       (SELECT COUNT(*) FROM devices d WHERE d.child_id = c.child_id) AS device_count,
+                       (SELECT COUNT(*) FROM devices d WHERE d.child_id = c.child_id AND d.status = 'ACTIVE') AS active_device_count
+                FROM children c
+                WHERE c.child_id = ?
                 """,
                 (current_parent.get("linked_child_id"),),
             ).fetchall()
         else:
             rows = conn.execute(
                 """
-                SELECT child_id, parent_id, name, age_group, created_at
-                FROM children
-                WHERE parent_id = ?
-                ORDER BY child_id ASC
+                SELECT c.child_id, c.parent_id, c.name, c.age_group, c.created_at,
+                       (SELECT COUNT(*) FROM devices d WHERE d.child_id = c.child_id) AS device_count,
+                       (SELECT COUNT(*) FROM devices d WHERE d.child_id = c.child_id AND d.status = 'ACTIVE') AS active_device_count
+                FROM children c
+                WHERE c.parent_id = ?
+                ORDER BY c.child_id ASC
                 """,
                 (int(current_parent["parent_id"]),),
             ).fetchall()
@@ -1192,71 +1356,305 @@ async def web_create_child(
     request: Request,
     current_parent: dict[str, Any] = Depends(get_current_parent),
 ) -> dict[str, Any]:
-    """Thêm hồ sơ trẻ mới (mô hình 1 phụ huynh : n trẻ : m thiết bị — mục F4)."""
+    """Thêm hồ sơ trẻ mới (chỉ cần tên bé; mô hình 1 phụ huynh : n trẻ : m thiết bị — mục F4)."""
     require_parent_or_admin(current_parent)
     now = int(time.time())
     client_ip = request.client.host if request.client else "unknown"
-    weekday_row = [0] * 14 + [1] * 28 + [0] * 6
-    weekend_row = [0] * 14 + [1] * 30 + [0] * 4
-    default_policy = {
-        "offline_fail_open_days": 4,
-        "clock_skew_threshold_sec": 120,
-        "daily_quota_min": {"weekday": 90, "weekend": 150},
-        "weekly_schedule": [weekday_row] * 5 + [weekend_row] * 2,
-        "app_control": {"mode": "BLOCKLIST", "blocked_apps": [], "allowed_apps": [], "group_budgets": []},
-        "dns_control": {
-            "enforce_safesearch": True,
-            "blocked_categories": ["social_media", "inappropriate"],
-            "blocked_domains": [],
-            "allowed_domains": [],
-            "category_domains": {
-                "education": [],
-                "entertainment": [],
-                "social_media": [],
-                "games": [],
-                "inappropriate": [],
-                "uncategorized": [],
-            },
-        },
-    }
-
     with get_connection() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO children (parent_id, name, age_group, created_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (int(current_parent["parent_id"]), body.name.strip(), body.age_group, now),
+        created = _create_child_record(
+            conn,
+            parent_id=int(current_parent["parent_id"]),
+            actor_role=str(current_parent["role"]),
+            name=body.name,
+            age_group=body.age_group,
+            client_ip=client_ip,
+            now=now,
         )
-        new_child_id = int(cur.lastrowid)
-        conn.execute(
-            """
-            INSERT INTO policies (child_id, policy_version, policy_json, updated_at)
-            VALUES (?, 1, ?, ?)
-            """,
-            (new_child_id, json.dumps(default_policy, ensure_ascii=False), now),
+
+    await push_parent_event(
+        event="child_created",
+        category="activity",
+        parent_id=int(current_parent["parent_id"]),
+        child_id=int(created["child_id"]),
+        title="Đã thêm hồ sơ trẻ mới",
+        message=f"Hồ sơ {created['name']} đã được tạo.",
+        data={"child_id": created["child_id"], "name": created["name"]},
+        ts=now,
+    )
+    return created
+
+
+@app.patch("/api/v1/web/children/{child_id}")
+@app.put("/api/v1/web/children/{child_id}")
+async def web_update_child(
+    child_id: int,
+    body: WebUpdateChildRequest,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Đổi tên hồ sơ trẻ, chống IDOR, ghi audit_logs, đẩy SYNC_POLICY và thông báo WebSocket."""
+    require_parent_or_admin(current_parent)
+    verify_child_ownership(child_id, current_parent)
+    new_name = body.name.strip()
+    if not new_name or len(new_name) > 100:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "INVALID_CHILD_NAME", "message": "Tên bé phải từ 1 đến 100 ký tự"},
         )
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT child_id, parent_id, name, age_group, created_at FROM children WHERE child_id = ?",
+            (child_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "CHILD_NOT_FOUND", "message": "Không tìm thấy hồ sơ trẻ"},
+            )
+        old_name = str(row["name"])
+        conn.execute("UPDATE children SET name = ? WHERE child_id = ?", (new_name, child_id))
         conn.execute(
             """
             INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
-            VALUES (?, ?, ?, 'CREATE_CHILD', ?, NULL, ?, ?)
+            VALUES (?, ?, ?, 'UPDATE_CHILD', ?, ?, ?, ?)
             """,
             (
                 int(current_parent["parent_id"]),
                 current_parent["role"],
-                new_child_id,
+                child_id,
                 client_ip,
-                json.dumps({"name": body.name.strip(), "age_group": body.age_group}, ensure_ascii=False),
+                json.dumps({"name": old_name}, ensure_ascii=False),
+                json.dumps({"name": new_name}, ensure_ascii=False),
+                now,
+            ),
+        )
+        pol_row = conn.execute(
+            "SELECT policy_version FROM policies WHERE child_id = ? ORDER BY policy_version DESC LIMIT 1",
+            (child_id,),
+        ).fetchone()
+        latest_ver = int(pol_row["policy_version"]) if pol_row else 1
+        active_devices = [
+            r["device_id"]
+            for r in conn.execute(
+                "SELECT device_id FROM devices WHERE child_id = ? AND status = 'ACTIVE'",
+                (child_id,),
+            ).fetchall()
+        ]
+
+    for did in active_devices:
+        await dispatch_command(did, "SYNC_POLICY", {"latest_policy_version": latest_ver, "child_name": new_name})
+
+    await push_parent_event(
+        event="child_updated",
+        category="activity",
+        parent_id=int(row["parent_id"]),
+        child_id=child_id,
+        title="Đã đổi tên hồ sơ trẻ",
+        message=f"Hồ sơ \"{old_name}\" đã đổi tên thành \"{new_name}\".",
+        data={"child_id": child_id, "old_name": old_name, "name": new_name},
+        ts=now,
+    )
+    return {
+        "child_id": int(row["child_id"]),
+        "parent_id": int(row["parent_id"]),
+        "name": new_name,
+        "age_group": row["age_group"],
+        "created_at": int(row["created_at"]),
+    }
+
+
+@app.delete("/api/v1/web/children/{child_id}")
+async def web_delete_child(
+    child_id: int,
+    request: Request,
+    force: bool = False,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Xóa hồ sơ trẻ: cảnh báo 409 nếu còn thiết bị ACTIVE (trừ khi force=true), thu hồi & dọn sạch toàn bộ dữ liệu liên quan."""
+    require_parent_or_admin(current_parent)
+    verify_child_ownership(child_id, current_parent)
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT child_id, parent_id, name FROM children WHERE child_id = ?",
+            (child_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "CHILD_NOT_FOUND", "message": "Không tìm thấy hồ sơ trẻ"},
+            )
+        dev_rows = conn.execute(
+            "SELECT device_id, status FROM devices WHERE child_id = ?",
+            (child_id,),
+        ).fetchall()
+        all_device_ids = [str(r["device_id"]) for r in dev_rows]
+        active_device_ids = [str(r["device_id"]) for r in dev_rows if r["status"] == "ACTIVE"]
+
+        if active_device_ids and not force:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error_code": "CHILD_HAS_ACTIVE_DEVICES",
+                    "message": f"Hồ sơ \"{row['name']}\" đang còn {len(active_device_ids)} thiết bị hoạt động. Xác nhận xóa kèm thu hồi thiết bị?",
+                    "active_device_count": len(active_device_ids),
+                },
+            )
+
+        child_name = str(row["name"])
+        owner_parent_id = int(row["parent_id"])
+        conn.execute("UPDATE parents SET linked_child_id = NULL WHERE linked_child_id = ?", (child_id,))
+        conn.execute("DELETE FROM unlock_request_decisions WHERE child_id = ?", (child_id,))
+        conn.execute("DELETE FROM events WHERE child_id = ?", (child_id,))
+        for did in all_device_ids:
+            conn.execute("DELETE FROM event_batches WHERE device_id = ?", (did,))
+            conn.execute("DELETE FROM refresh_tokens WHERE device_id = ?", (did,))
+            conn.execute("DELETE FROM commands WHERE device_id = ?", (did,))
+        conn.execute("DELETE FROM reward_tasks WHERE child_id = ?", (child_id,))
+        conn.execute("DELETE FROM enroll_codes WHERE child_id = ?", (child_id,))
+        conn.execute("DELETE FROM policies WHERE child_id = ?", (child_id,))
+        conn.execute("DELETE FROM devices WHERE child_id = ?", (child_id,))
+        conn.execute("DELETE FROM children WHERE child_id = ?", (child_id,))
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'DELETE_CHILD', ?, ?, NULL, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                child_id,
+                client_ip,
+                json.dumps({"name": child_name, "removed_devices": all_device_ids}, ensure_ascii=False),
                 now,
             ),
         )
 
+    for did in active_device_ids:
+        await ws_manager.close_device(did, code=4003)
+
+    await push_parent_event(
+        event="child_deleted",
+        category="activity",
+        parent_id=owner_parent_id,
+        child_id=child_id,
+        title="Đã xóa hồ sơ trẻ",
+        message=f"Hồ sơ \"{child_name}\" và {len(all_device_ids)} thiết bị liên quan đã được xóa.",
+        data={"child_id": child_id, "name": child_name, "removed_devices": all_device_ids},
+        ts=now,
+    )
     return {
-        "child_id": new_child_id,
-        "parent_id": int(current_parent["parent_id"]),
-        "name": body.name.strip(),
-        "age_group": body.age_group,
-        "created_at": now,
+        "ok": True,
+        "child_id": child_id,
+        "name": child_name,
+        "removed_devices": len(all_device_ids),
+    }
+
+
+@app.post("/api/v1/web/enroll-code")
+async def web_create_enroll_code_flexible(
+    body: WebCreateEnrollCodeRequest,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Sinh mã ghép đôi 8 ký tự cho trẻ đã có (child_id) hoặc tạo hồ sơ trẻ mới ngay lập tức (child_name)."""
+    require_parent_or_admin(current_parent)
+    now = int(time.time())
+    expires_at = now + 600
+    client_ip = request.client.host if request.client else "unknown"
+    disp_name = str(body.device_display_name or "").strip() or None
+    created_child = False
+
+    if body.child_id is not None:
+        child_id = int(body.child_id)
+        verify_child_ownership(child_id, current_parent)
+        with get_connection() as conn:
+            crow = conn.execute("SELECT name FROM children WHERE child_id = ?", (child_id,)).fetchone()
+            if crow is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"error_code": "CHILD_NOT_FOUND", "message": "Không tìm thấy hồ sơ trẻ"},
+                )
+            child_name = str(crow["name"])
+            code = _generate_enroll_code_str()
+            conn.execute(
+                "INSERT INTO enroll_codes (code, child_id, expires_at, used, device_display_name) VALUES (?, ?, ?, 0, ?)",
+                (code, child_id, expires_at, disp_name),
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+                VALUES (?, ?, ?, 'CREATE_ENROLL_CODE', ?, NULL, ?, ?)
+                """,
+                (
+                    int(current_parent["parent_id"]),
+                    current_parent["role"],
+                    child_id,
+                    client_ip,
+                    json.dumps({"code": code, "expires_at": expires_at, "device_display_name": disp_name}, ensure_ascii=False),
+                    now,
+                ),
+            )
+    elif body.child_name and body.child_name.strip():
+        created_child = True
+        with get_connection() as conn:
+            created = _create_child_record(
+                conn,
+                parent_id=int(current_parent["parent_id"]),
+                actor_role=str(current_parent["role"]),
+                name=body.child_name,
+                age_group="6-11",
+                client_ip=client_ip,
+                now=now,
+            )
+            child_id = int(created["child_id"])
+            child_name = str(created["name"])
+            code = _generate_enroll_code_str()
+            conn.execute(
+                "INSERT INTO enroll_codes (code, child_id, expires_at, used, device_display_name) VALUES (?, ?, ?, 0, ?)",
+                (code, child_id, expires_at, disp_name),
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+                VALUES (?, ?, ?, 'CREATE_ENROLL_CODE', ?, NULL, ?, ?)
+                """,
+                (
+                    int(current_parent["parent_id"]),
+                    current_parent["role"],
+                    child_id,
+                    client_ip,
+                    json.dumps({"code": code, "expires_at": expires_at, "device_display_name": disp_name}, ensure_ascii=False),
+                    now,
+                ),
+            )
+        await push_parent_event(
+            event="child_created",
+            category="activity",
+            parent_id=int(current_parent["parent_id"]),
+            child_id=child_id,
+            title="Đã thêm hồ sơ trẻ mới",
+            message=f"Hồ sơ {child_name} đã được tạo kèm mã ghép đôi.",
+            data={"child_id": child_id, "name": child_name},
+            ts=now,
+        )
+    else:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "MISSING_CHILD_TARGET", "message": "Vui lòng chọn hồ sơ trẻ hoặc nhập tên bé mới"},
+        )
+
+    return {
+        "code": code,
+        "child_id": child_id,
+        "child_name": child_name,
+        "created_child": created_child,
+        "device_display_name": disp_name or "",
+        "expires_at": expires_at,
     }
 
 
@@ -1264,22 +1662,21 @@ async def web_create_child(
 async def web_create_enroll_code(
     child_id: int,
     request: Request,
+    body: WebChildEnrollCodeOptions | None = Body(default=None),
     current_parent: dict[str, Any] = Depends(get_current_parent),
 ) -> dict[str, Any]:
     require_parent_or_admin(current_parent)
     verify_child_ownership(child_id, current_parent)
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    part1 = "".join(secrets.choice(alphabet) for _ in range(4))
-    part2 = "".join(secrets.choice(alphabet) for _ in range(4))
-    code = f"{part1}-{part2}"
+    code = _generate_enroll_code_str()
     now = int(time.time())
     expires_at = now + 600  # 10 phút
     client_ip = request.client.host if request.client else "unknown"
+    disp_name = str(body.device_display_name or "").strip() or None if body is not None else None
 
     with get_connection() as conn:
         conn.execute(
-            "INSERT INTO enroll_codes (code, child_id, expires_at, used) VALUES (?, ?, ?, 0)",
-            (code, child_id, expires_at),
+            "INSERT INTO enroll_codes (code, child_id, expires_at, used, device_display_name) VALUES (?, ?, ?, 0, ?)",
+            (code, child_id, expires_at, disp_name),
         )
         conn.execute(
             """
@@ -1291,12 +1688,12 @@ async def web_create_enroll_code(
                 current_parent["role"],
                 child_id,
                 client_ip,
-                json.dumps({"code": code, "expires_at": expires_at}),
+                json.dumps({"code": code, "expires_at": expires_at, "device_display_name": disp_name}, ensure_ascii=False),
                 now,
             ),
         )
 
-    return {"code": code, "child_id": child_id, "expires_at": expires_at}
+    return {"code": code, "child_id": child_id, "device_display_name": disp_name or "", "expires_at": expires_at}
 
 
 @app.get("/api/v1/web/children/{child_id}/devices")
@@ -1305,19 +1702,508 @@ async def web_list_devices(
     current_parent: dict[str, Any] = Depends(get_current_parent),
 ) -> dict[str, Any]:
     verify_child_ownership(child_id, current_parent)
+    now = int(time.time())
     with get_connection() as conn:
+        crow = conn.execute("SELECT name FROM children WHERE child_id = ?", (child_id,)).fetchone()
+        child_name = str(crow["name"]) if crow is not None else ""
         rows = conn.execute(
             """
-            SELECT device_id, child_id, device_name, os_version, agent_version,
+            SELECT device_id, child_id, device_name, display_name, os_version, agent_version,
                    status, last_heartbeat_at, last_agent_status, quota_used_sec,
-                   tray_ui_alive, fail_open_active, created_at
+                   tray_ui_alive, fail_open_active, pause_until, created_at
             FROM devices
             WHERE child_id = ?
             ORDER BY created_at DESC
             """,
             (child_id,),
         ).fetchall()
-    return {"devices": [dict(r) for r in rows]}
+    devices_out = []
+    for r in rows:
+        item = dict(r)
+        hostname = str(item.get("device_name") or "")
+        eff_name = _effective_device_name(hostname, item.get("display_name"), item["device_id"])
+        p_until = _active_pause_until(item.get("pause_until"), now)
+        item["hostname"] = hostname
+        item["display_name"] = eff_name
+        item["device_name"] = eff_name
+        item["child_name"] = child_name
+        item["pause_until"] = p_until
+        item["pause_active"] = p_until > now
+        item["pause_remaining_sec"] = max(0, p_until - now) if p_until > now else 0
+        devices_out.append(item)
+    return {"devices": devices_out}
+
+
+@app.patch("/api/v1/web/devices/{device_id}")
+@app.put("/api/v1/web/devices/{device_id}")
+async def web_update_device(
+    device_id: str,
+    body: WebUpdateDeviceRequest,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Đặt/đổi tên gợi nhớ cho thiết bị (display_name, trống -> fallback hostname), chống IDOR, ghi audit & đẩy SYNC_POLICY/WS."""
+    require_parent_or_admin(current_parent)
+    new_disp = body.display_name.strip() or None
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT d.device_id, d.child_id, d.device_name, d.display_name, d.status, c.parent_id
+            FROM devices d
+            JOIN children c ON d.child_id = c.child_id
+            WHERE d.device_id = ?
+            """,
+            (device_id,),
+        ).fetchone()
+        if row is None or (current_parent["role"] != "admin" and row["parent_id"] != current_parent["parent_id"]):
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
+            )
+        old_eff = _effective_device_name(row["device_name"], row["display_name"], device_id)
+        new_eff = _effective_device_name(row["device_name"], new_disp, device_id)
+        conn.execute("UPDATE devices SET display_name = ? WHERE device_id = ?", (new_disp, device_id))
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'UPDATE_DEVICE', ?, ?, ?, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                int(row["child_id"]),
+                client_ip,
+                json.dumps({"device_id": device_id, "display_name": old_eff}, ensure_ascii=False),
+                json.dumps({"device_id": device_id, "display_name": new_eff}, ensure_ascii=False),
+                now,
+            ),
+        )
+        pol_row = conn.execute(
+            "SELECT policy_version FROM policies WHERE child_id = ? ORDER BY policy_version DESC LIMIT 1",
+            (int(row["child_id"]),),
+        ).fetchone()
+        latest_ver = int(pol_row["policy_version"]) if pol_row else 1
+
+    if row["status"] == "ACTIVE":
+        await dispatch_command(device_id, "SYNC_POLICY", {"latest_policy_version": latest_ver, "device_display_name": new_eff})
+
+    await push_parent_event(
+        event="device_updated",
+        category="activity",
+        parent_id=int(row["parent_id"]),
+        child_id=int(row["child_id"]),
+        device_id=device_id,
+        title="Đã đổi tên thiết bị",
+        message=f"Thiết bị \"{old_eff}\" đã đổi tên thành \"{new_eff}\".",
+        data={"device_id": device_id, "display_name": new_eff, "hostname": row["device_name"]},
+        ts=now,
+    )
+    return {
+        "ok": True,
+        "device_id": device_id,
+        "child_id": int(row["child_id"]),
+        "hostname": row["device_name"],
+        "display_name": new_eff,
+        "device_name": new_eff,
+    }
+
+
+@app.post("/api/v1/web/devices/{device_id}/pause")
+async def web_pause_device(
+    device_id: str,
+    request: Request,
+    body: WebPauseDeviceRequest | None = Body(default=None),
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Bật chế độ Tạm nghỉ (mặc định 2 giờ = 120 phút): lưu pause_until, ghi audit_logs, đẩy lệnh PAUSE xuống Agent."""
+    require_parent_or_admin(current_parent)
+    duration_min = int(body.duration_min) if body is not None else 120
+    now = int(time.time())
+    pause_until = now + (duration_min * 60)
+    client_ip = request.client.host if request.client else "unknown"
+
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT d.device_id, d.child_id, d.device_name, d.display_name, d.status, d.pause_until, c.parent_id
+            FROM devices d
+            JOIN children c ON d.child_id = c.child_id
+            WHERE d.device_id = ?
+            """,
+            (device_id,),
+        ).fetchone()
+        if row is None or (current_parent["role"] != "admin" and row["parent_id"] != current_parent["parent_id"]):
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
+            )
+        if row["status"] == "REVOKED":
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "DEVICE_REVOKED", "message": "Thiết bị đã bị thu hồi"},
+            )
+        eff_name = _effective_device_name(row["device_name"], row["display_name"], device_id)
+        old_pause = _active_pause_until(row["pause_until"], now)
+        conn.execute("UPDATE devices SET pause_until = ? WHERE device_id = ?", (pause_until, device_id))
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'START_PAUSE', ?, ?, ?, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                int(row["child_id"]),
+                client_ip,
+                json.dumps({"device_id": device_id, "pause_until": old_pause}, ensure_ascii=False),
+                json.dumps({"device_id": device_id, "device_name": eff_name, "duration_min": duration_min, "pause_until": pause_until}, ensure_ascii=False),
+                now,
+            ),
+        )
+
+    cmd_res = await dispatch_command(
+        device_id,
+        "PAUSE",
+        {"pause_until": pause_until, "duration_min": duration_min},
+    )
+    await push_parent_event(
+        event="device_paused",
+        category="activity",
+        parent_id=int(row["parent_id"]),
+        child_id=int(row["child_id"]),
+        device_id=device_id,
+        title="Đã bật chế độ tạm nghỉ",
+        message=f"Thiết bị {eff_name} tạm ngưng kiểm soát trong {duration_min} phút.",
+        data={"device_id": device_id, "device_name": eff_name, "duration_min": duration_min, "pause_until": pause_until},
+        ts=now,
+    )
+    return {
+        "ok": True,
+        "device_id": device_id,
+        "duration_min": duration_min,
+        "pause_until": pause_until,
+        "pause_active": True,
+        **cmd_res,
+    }
+
+
+@app.post("/api/v1/web/devices/{device_id}/resume")
+async def web_resume_device(
+    device_id: str,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Kết thúc chế độ Tạm nghỉ sớm: đặt pause_until=0, ghi audit_logs, đẩy lệnh RESUME xuống Agent."""
+    require_parent_or_admin(current_parent)
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT d.device_id, d.child_id, d.device_name, d.display_name, d.status, d.pause_until, c.parent_id
+            FROM devices d
+            JOIN children c ON d.child_id = c.child_id
+            WHERE d.device_id = ?
+            """,
+            (device_id,),
+        ).fetchone()
+        if row is None or (current_parent["role"] != "admin" and row["parent_id"] != current_parent["parent_id"]):
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
+            )
+        eff_name = _effective_device_name(row["device_name"], row["display_name"], device_id)
+        old_pause = int(row["pause_until"] or 0)
+        conn.execute("UPDATE devices SET pause_until = 0 WHERE device_id = ?", (device_id,))
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'END_PAUSE', ?, ?, ?, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                int(row["child_id"]),
+                client_ip,
+                json.dumps({"device_id": device_id, "pause_until": old_pause}, ensure_ascii=False),
+                json.dumps({"device_id": device_id, "device_name": eff_name, "pause_until": 0}, ensure_ascii=False),
+                now,
+            ),
+        )
+
+    cmd_res = await dispatch_command(device_id, "RESUME", {"pause_until": 0})
+    await push_parent_event(
+        event="device_resumed",
+        category="activity",
+        parent_id=int(row["parent_id"]),
+        child_id=int(row["child_id"]),
+        device_id=device_id,
+        title="Đã kết thúc chế độ tạm nghỉ",
+        message=f"Thiết bị {eff_name} đã bật lại toàn bộ kiểm soát.",
+        data={"device_id": device_id, "device_name": eff_name, "pause_until": 0},
+        ts=now,
+    )
+    return {
+        "ok": True,
+        "device_id": device_id,
+        "pause_until": 0,
+        "pause_active": False,
+        **cmd_res,
+    }
+
+
+# --- Nhiệm vụ thưởng giờ (F1 Bonus) ---
+@app.get("/api/v1/web/children/{child_id}/tasks")
+async def web_list_reward_tasks(
+    child_id: int,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    verify_child_ownership(child_id, current_parent)
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT task_id, child_id, title, reward_min, status, created_at, completed_at
+            FROM reward_tasks
+            WHERE child_id = ?
+            ORDER BY CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, created_at DESC, task_id DESC
+            """,
+            (child_id,),
+        ).fetchall()
+    return {"child_id": child_id, "tasks": [dict(r) for r in rows]}
+
+
+@app.post("/api/v1/web/children/{child_id}/tasks")
+async def web_create_reward_task(
+    child_id: int,
+    body: WebCreateTaskRequest,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    require_parent_or_admin(current_parent)
+    verify_child_ownership(child_id, current_parent)
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "INVALID_TASK_TITLE", "message": "Tên nhiệm vụ không được để trống"},
+        )
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO reward_tasks (child_id, title, reward_min, status, created_at, completed_at)
+            VALUES (?, ?, ?, 'PENDING', ?, NULL)
+            """,
+            (child_id, title, int(body.reward_min), now),
+        )
+        task_id = int(cur.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'CREATE_REWARD_TASK', ?, NULL, ?, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                child_id,
+                client_ip,
+                json.dumps({"task_id": task_id, "title": title, "reward_min": int(body.reward_min)}, ensure_ascii=False),
+                now,
+            ),
+        )
+
+    await push_parent_event(
+        event="reward_task_created",
+        category="activity",
+        child_id=child_id,
+        title="Đã tạo nhiệm vụ thưởng giờ",
+        message=f"Nhiệm vụ \"{title}\" (+{int(body.reward_min)} phút).",
+        data={"task_id": task_id, "title": title, "reward_min": int(body.reward_min)},
+        ts=now,
+    )
+    return {
+        "task_id": task_id,
+        "child_id": child_id,
+        "title": title,
+        "reward_min": int(body.reward_min),
+        "status": "PENDING",
+        "created_at": now,
+        "completed_at": None,
+    }
+
+
+@app.post("/api/v1/web/tasks/{task_id}/complete")
+async def web_complete_reward_task(
+    task_id: int,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Đánh dấu hoàn thành nhiệm vụ, tự động phát lệnh ADD_TIME (reward_min) tới mọi thiết bị ACTIVE của trẻ."""
+    require_parent_or_admin(current_parent)
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT t.task_id, t.child_id, t.title, t.reward_min, t.status, c.parent_id, c.name AS child_name
+            FROM reward_tasks t
+            JOIN children c ON t.child_id = c.child_id
+            WHERE t.task_id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "TASK_NOT_FOUND", "message": "Không tìm thấy nhiệm vụ"},
+            )
+        child_id = int(row["child_id"])
+        verify_child_ownership(child_id, current_parent)
+        if row["status"] == "COMPLETED":
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "ALREADY_DONE", "message": "Nhiệm vụ này đã được hoàn thành và thưởng giờ"},
+            )
+        title = str(row["title"])
+        reward_min = int(row["reward_min"])
+        child_name = str(row["child_name"] or "")
+        conn.execute(
+            "UPDATE reward_tasks SET status = 'COMPLETED', completed_at = ? WHERE task_id = ?",
+            (now, task_id),
+        )
+        active_devices = [
+            str(r["device_id"])
+            for r in conn.execute(
+                "SELECT device_id FROM devices WHERE child_id = ? AND status = 'ACTIVE'",
+                (child_id,),
+            ).fetchall()
+        ]
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'COMPLETE_REWARD_TASK', ?, ?, ?, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                child_id,
+                client_ip,
+                json.dumps({"task_id": task_id, "status": "PENDING"}, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "task_id": task_id,
+                        "title": title,
+                        "reward_min": reward_min,
+                        "status": "COMPLETED",
+                        "devices": active_devices,
+                    },
+                    ensure_ascii=False,
+                ),
+                now,
+            ),
+        )
+
+    dispatched: list[dict[str, Any]] = []
+    reward_msg = f"Chúc mừng! Em được thưởng +{reward_min} phút vì hoàn thành nhiệm vụ: {title}"
+    for did in active_devices:
+        res = await dispatch_command(
+            did,
+            "ADD_TIME",
+            {
+                "minutes": reward_min,
+                "reason": "reward_task",
+                "task_id": task_id,
+                "task_title": title,
+                "message": reward_msg,
+            },
+        )
+        dispatched.append({"device_id": did, **res})
+
+    await push_parent_event(
+        event="reward_task_completed",
+        category="activity",
+        parent_id=int(row["parent_id"]),
+        child_id=child_id,
+        title=f"Đã thưởng +{reward_min} phút cho {child_name or 'bé'}",
+        message=f"Hoàn thành nhiệm vụ \"{title}\" — đã cộng +{reward_min} phút.",
+        data={
+            "task_id": task_id,
+            "title": title,
+            "reward_min": reward_min,
+            "dispatched_count": len(dispatched),
+        },
+        ts=now,
+    )
+    return {
+        "task_id": task_id,
+        "child_id": child_id,
+        "title": title,
+        "reward_min": reward_min,
+        "status": "COMPLETED",
+        "completed_at": now,
+        "dispatched_commands": dispatched,
+    }
+
+
+@app.delete("/api/v1/web/tasks/{task_id}")
+async def web_delete_reward_task(
+    task_id: int,
+    request: Request,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    require_parent_or_admin(current_parent)
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT t.task_id, t.child_id, t.title, t.reward_min, t.status, c.parent_id
+            FROM reward_tasks t
+            JOIN children c ON t.child_id = c.child_id
+            WHERE t.task_id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "TASK_NOT_FOUND", "message": "Không tìm thấy nhiệm vụ"},
+            )
+        child_id = int(row["child_id"])
+        verify_child_ownership(child_id, current_parent)
+        conn.execute("DELETE FROM reward_tasks WHERE task_id = ?", (task_id,))
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, ?, ?, 'DELETE_REWARD_TASK', ?, ?, NULL, ?)
+            """,
+            (
+                int(current_parent["parent_id"]),
+                current_parent["role"],
+                child_id,
+                client_ip,
+                json.dumps({"task_id": task_id, "title": row["title"], "reward_min": int(row["reward_min"]), "status": row["status"]}, ensure_ascii=False),
+                now,
+            ),
+        )
+
+    await push_parent_event(
+        event="reward_task_deleted",
+        category="activity",
+        parent_id=int(row["parent_id"]),
+        child_id=child_id,
+        title="Đã xóa nhiệm vụ thưởng giờ",
+        message=f"Đã xóa nhiệm vụ \"{row['title']}\".",
+        data={"task_id": task_id},
+        ts=now,
+    )
+    return {"ok": True, "task_id": task_id}
 
 
 @app.post("/api/v1/web/devices/{device_id}/revoke")
@@ -1557,8 +2443,21 @@ async def web_dispatch_command(
             detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
         )
 
-    result = await dispatch_command(device_id, body.type, body.payload)
     now = int(time.time())
+    cmd_payload = dict(body.payload)
+    if body.type == "PAUSE":
+        dur = max(1, min(240, int(cmd_payload.get("duration_min") or 120)))
+        p_until = int(cmd_payload.get("pause_until") or (now + dur * 60))
+        cmd_payload["duration_min"] = dur
+        cmd_payload["pause_until"] = p_until
+        with get_connection() as conn:
+            conn.execute("UPDATE devices SET pause_until = ? WHERE device_id = ?", (p_until, device_id))
+    elif body.type == "RESUME":
+        cmd_payload["pause_until"] = 0
+        with get_connection() as conn:
+            conn.execute("UPDATE devices SET pause_until = 0 WHERE device_id = ?", (device_id,))
+
+    result = await dispatch_command(device_id, body.type, cmd_payload)
     client_ip = request.client.host if request.client else "unknown"
     with get_connection() as conn:
         conn.execute(
@@ -1571,7 +2470,7 @@ async def web_dispatch_command(
                 current_parent["role"],
                 int(row["child_id"]),
                 client_ip,
-                json.dumps({"device_id": device_id, "type": body.type, "payload": body.payload}, ensure_ascii=False),
+                json.dumps({"device_id": device_id, "type": body.type, "payload": cmd_payload}, ensure_ascii=False),
                 now,
             ),
         )
@@ -1649,13 +2548,17 @@ async def web_list_unlock_requests(
     verify_child_ownership(child_id, current_parent)
     limit = max(1, min(limit, 200))
     with get_connection() as conn:
+        crow = conn.execute("SELECT name FROM children WHERE child_id = ?", (child_id,)).fetchone()
+        child_name = str(crow["name"]) if crow is not None else ""
         rows = conn.execute(
             """
             SELECT e.id AS request_id, e.ts, e.device_id, e.subject, e.duration_sec, e.policy_id,
                    d.status AS decision_status, d.granted_minutes, d.decided_by, d.decided_at,
-                   d.command_id, d.note
+                   d.command_id, d.note,
+                   dev.device_name AS raw_device_name, dev.display_name AS raw_display_name
             FROM events e
             LEFT JOIN unlock_request_decisions d ON e.id = d.event_id
+            LEFT JOIN devices dev ON e.device_id = dev.device_id
             WHERE e.child_id = ? AND e.type = 'unlock_request'
             ORDER BY e.ts DESC, e.id DESC
             LIMIT ?
@@ -1666,11 +2569,15 @@ async def web_list_unlock_requests(
     items = []
     for r in rows:
         client_req_id, req_minutes, reason = _parse_unlock_request_subject(r["subject"], int(r["duration_sec"]))
+        eff_dev_name = _effective_device_name(r["raw_device_name"], r["raw_display_name"], r["device_id"])
         items.append(
             {
                 "request_id": int(r["request_id"]),
                 "client_request_id": client_req_id,
                 "device_id": r["device_id"],
+                "device_name": eff_dev_name,
+                "display_name": eff_dev_name,
+                "child_name": child_name,
                 "ts": int(r["ts"]),
                 "requested_minutes": req_minutes,
                 "reason": reason,
@@ -1682,7 +2589,7 @@ async def web_list_unlock_requests(
                 "note": r["note"] or "",
             }
         )
-    return {"child_id": child_id, "unlock_requests": items}
+    return {"child_id": child_id, "child_name": child_name, "unlock_requests": items}
 
 
 @app.post("/api/v1/web/unlock-requests/{request_id}/decision")
@@ -1723,7 +2630,8 @@ async def web_decide_unlock_request(
 
         now = int(time.time())
         status = "APPROVED" if body.approve else "REJECTED"
-        granted_minutes = body.minutes if body.approve else 0
+        req_minutes_val = body.minutes if body.minutes is not None else (body.granted_minutes if body.granted_minutes is not None and body.granted_minutes > 0 else 15)
+        granted_minutes = int(req_minutes_val) if body.approve else 0
         conn.execute(
             """
             INSERT INTO unlock_request_decisions (
@@ -1885,12 +2793,25 @@ async def web_child_reports(
             (child_id, since_ts),
         ).fetchall()
 
+        crow = conn.execute("SELECT name FROM children WHERE child_id = ?", (child_id,)).fetchone()
+        child_name = str(crow["name"]) if crow is not None else ""
+        dev_name_rows = conn.execute(
+            "SELECT device_id, device_name, display_name FROM devices WHERE child_id = ?",
+            (child_id,),
+        ).fetchall()
+        device_names = {
+            str(r["device_id"]): _effective_device_name(r["device_name"], r["display_name"], str(r["device_id"]))
+            for r in dev_name_rows
+        }
+
         unlock_rows = conn.execute(
             """
-            SELECT id AS event_id, ts, device_id, subject, duration_sec, policy_id
-            FROM events
-            WHERE child_id = ? AND type = 'unlock_request'
-            ORDER BY ts DESC
+            SELECT e.id AS event_id, e.ts, e.device_id, e.subject, e.duration_sec, e.policy_id,
+                   dev.device_name AS raw_device_name, dev.display_name AS raw_display_name
+            FROM events e
+            LEFT JOIN devices dev ON e.device_id = dev.device_id
+            WHERE e.child_id = ? AND e.type = 'unlock_request'
+            ORDER BY e.ts DESC
             LIMIT 50
             """,
             (child_id,),
@@ -1901,9 +2822,18 @@ async def web_child_reports(
     blocked_domain = blocked_map.get("blocked_domain", 0)
     daily_usage = [dict(r) for r in daily_rows]
     week_duration_sec = sum(int(r["total_duration_sec"]) for r in daily_usage)
+    unlock_out = []
+    for r in unlock_rows:
+        u = dict(r)
+        eff = _effective_device_name(u.pop("raw_device_name", None), u.pop("raw_display_name", None), u["device_id"])
+        u["device_name"] = eff
+        u["display_name"] = eff
+        unlock_out.append(u)
 
     return {
         "child_id": child_id,
+        "child_name": child_name,
+        "device_names": device_names,
         "days": days,
         "today_duration_sec": int(today_row["total_sec"]) if today_row else 0,
         "period_duration_sec": week_duration_sec,
@@ -1915,7 +2845,7 @@ async def web_child_reports(
             "blocked_domain": blocked_domain,
             "total_blocked": blocked_app + blocked_domain,
         },
-        "unlock_requests": [dict(r) for r in unlock_rows],
+        "unlock_requests": unlock_out,
     }
 
 
@@ -1967,6 +2897,8 @@ async def web_child_audit_logs(
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
     with get_connection() as conn:
+        crow = conn.execute("SELECT name FROM children WHERE child_id = ?", (child_id,)).fetchone()
+        child_name = str(crow["name"]) if crow is not None else ""
         rows = conn.execute(
             """
             SELECT audit_id, actor_id, actor_role, child_id, action,
@@ -1978,7 +2910,7 @@ async def web_child_audit_logs(
             """,
             (child_id, limit, offset),
         ).fetchall()
-    return {"audit_logs": [dict(r) for r in rows], "limit": limit, "offset": offset}
+    return {"child_id": child_id, "child_name": child_name, "audit_logs": [dict(r) for r in rows], "limit": limit, "offset": offset}
 
 
 @app.delete("/api/v1/web/children/{child_id}/data")
@@ -2043,7 +2975,7 @@ async def web_wipe_child_data(
 # --- Admin Endpoint: Dispatch lệnh khẩn (đã gắn xác thực Phụ huynh/Admin & chống CSRF/IDOR) ---
 class AdminDispatchRequest(BaseModel):
     device_id: str
-    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA"]
+    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME"]
     payload: dict[str, Any] = {}
 
 

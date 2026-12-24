@@ -270,3 +270,91 @@ def test_05_f5_anti_hidden_tray_watchdog_stops_cleanly(tmp_path: Path) -> None:
         assert daemon.stop_reason == "anti_hidden_missing_tray"
     finally:
         daemon.stop()
+
+
+def test_06_pause_resume_reward_add_time_and_child_name_ipc(tmp_path: Path) -> None:
+    """CommandDispatcher handles PAUSE/RESUME/ADD_TIME (reward_task) and IPC get_status exposes child_name & pause."""
+    from agent.enforcer.screentime import ScreenTimeEnforcer
+    from agent.network.command_dispatcher import CommandDispatcher
+
+    storage = LocalStorage(tmp_path / "ipc_phase4.db")
+    storage.init_db()
+    storage.save_device_config("dev-p4", 10, "rt", "ps")
+    storage.update_sync_state(child_name="Bé An", device_display_name="Laptop Học Tập")
+
+    st = ScreenTimeEnforcer(storage=storage, dry_run=True)
+    ipc = IpcPipeServer(storage=storage, screentime=st, tcp_address=("127.0.0.1", 0))
+    dispatcher = CommandDispatcher(
+        storage=storage,
+        screentime=st,
+        pipe_server=ipc,
+        safe_mode=True,
+    )
+    ipc.start()
+    try:
+        port = ipc.tcp_bound_port
+        assert port is not None
+
+        # Open persistent listener to capture IPC push events
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.settimeout(3.0)
+            sock.sendall((json.dumps({"kind": "request", "id": "p0", "action": "ping", "payload": {}}) + "\n").encode())
+            assert '"alive"' in sock.recv(4096).decode("utf-8")
+
+            # 1. Dispatch PAUSE for 120 minutes
+            future_ts = int(time.time()) + 7200
+            res_pause = dispatcher.dispatch(
+                {"command_id": 101, "type": "PAUSE", "payload": {"duration_min": 120, "pause_until": future_ts}}
+            )
+            assert res_pause.status == "EXECUTED"
+            assert st.is_paused() is True
+
+            status_paused = _send_tcp_ndjson(
+                port,
+                {"kind": "request", "id": "st-1", "action": "get_status", "payload": {}},
+            )["payload"]
+            assert status_paused["child_name"] == "Bé An"
+            assert status_paused["device_display_name"] == "Laptop Học Tập"
+            assert status_paused["pause_active"] is True
+            assert status_paused["pause_until"] == future_ts
+            assert status_paused["pause_remaining_sec"] > 7000
+
+            # 2. Dispatch ADD_TIME from reward_task
+            res_add = dispatcher.dispatch(
+                {
+                    "command_id": 102,
+                    "type": "ADD_TIME",
+                    "payload": {
+                        "minutes": 15,
+                        "reason": "reward_task",
+                        "task_title": "Hoàn thành bài tập Toán",
+                    },
+                }
+            )
+            assert res_add.status == "EXECUTED"
+
+            # 3. Dispatch RESUME
+            res_resume = dispatcher.dispatch({"command_id": 103, "type": "RESUME", "payload": {}})
+            assert res_resume.status == "EXECUTED"
+            assert st.is_paused() is False
+
+            status_resumed = _send_tcp_ndjson(
+                port,
+                {"kind": "request", "id": "st-2", "action": "get_status", "payload": {}},
+            )["payload"]
+            assert status_resumed["pause_active"] is False
+            assert status_resumed["pause_until"] == 0
+
+            # Verify pause_updated & extra_time_result events arrived on IPC stream
+            received = ""
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and (
+                '"pause_updated"' not in received or '"extra_time_result"' not in received
+            ):
+                received += sock.recv(4096).decode("utf-8")
+            assert '"pause_updated"' in received
+            assert '"extra_time_result"' in received
+            assert "Hoàn thành bài tập Toán" in received
+    finally:
+        ipc.stop()
+        storage.close()

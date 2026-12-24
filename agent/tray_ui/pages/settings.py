@@ -37,6 +37,7 @@ class SettingsPage(QWidget):
             y = 55 + 62 * (index // 2)
             label(device, title, "detail", x, y, 294, 20)
             fields.append(label(device, value, "rowTitle", x, y + 20, 294, 24))
+        self.device_field = fields[0]
         self.connection, self.last_sync, self.policy_field = fields[3:6]
 
         self.sync_button = QPushButton("Đồng bộ ngay", device)
@@ -100,6 +101,9 @@ class SettingsPage(QWidget):
 
     def refresh(self):
         connected = self.client.connected
+        self.device_field.setText(
+            str(getattr(self.client, "device_display_name", "") or self.client.sample.device)
+        )
         self.connection.setText("●  Đã kết nối" if connected else "●  Mất kết nối")
         self.connection.setStyleSheet("color: #15803d;" if connected else "color: #c2410c;")
         self.last_sync.setText(self.client.last_sync.strftime("%d/%m/%Y · %H:%M:%S"))

@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -555,3 +556,101 @@ def test_11_f2_domain_categories_catalog_validation() -> None:
         assert dom.endswith((".example", ".test")), f"Unsafe inappropriate domain: {dom}"
     assert len(data.get("doh_endpoints", [])) >= 5
     assert "use-application-dns.net" in data.get("doh_canary_domains", [])
+
+
+def test_12_f4_pause_mode_2_hours_suspends_all_enforcers_and_auto_resumes(tmp_path: Path) -> None:
+    """2-hour pause mode suspends ScreenTime counting/locking, AppController blocking, and DNS blocking; auto-resumes on expiry."""
+    storage = _make_storage(tmp_path)
+    wall = [datetime(2026, 12, 14, 10, 0, 0, tzinfo=TZ_UTC7)]
+    mono = [7000.0]
+    locks: list[str] = []
+
+    policy = _base_policy(daily_quota_min={"weekday": 1, "weekend": 1}, grace_period_sec=5)
+    policy["app_control"]["blocked_apps"] = [{"name": "blockedgame.exe"}]
+
+    screentime = ScreenTimeEnforcer(
+        storage=storage,
+        policy_dict=policy,
+        dry_run=False,
+        monotonic_fn=lambda: mono[0],
+        wall_time_fn=lambda: wall[0],
+        idle_sec_fn=lambda: 0.0,
+        is_locked_fn=lambda: False,
+        lock_workstation_fn=lambda: (locks.append("locked") or True),
+    )
+
+    fake_proc = _FakeProcess(3001, "blockedgame.exe", str(tmp_path / "blockedgame.exe"))
+    app_ctrl = AppController(
+        storage=storage,
+        policy_dict=policy,
+        scan_interval_sec=0.0,
+        dry_run=False,
+        process_iter_fn=lambda: [fake_proc],
+        wait_procs_fn=lambda ps, _t: (ps, []),
+        monotonic_fn=lambda: mono[0],
+        wall_time_fn=lambda: wall[0],
+    )
+
+    dns_proxy = LocalDnsProxy(
+        storage=storage,
+        policy=policy,
+        port=0,
+        upstream_resolver=_fake_upstream_resolver,
+    )
+
+    # Activate 2-hour pause mode
+    now_ts = int(wall[0].timestamp())
+    pause_until = now_ts + 7200
+    screentime.set_pause_until(pause_until)
+    app_ctrl.set_pause_until(pause_until)
+    dns_proxy.set_pause_until(int(time.time()) + 7200)
+
+    # 1. ScreenTime must NOT count and must NOT lock during pause
+    for _ in range(15):
+        mono[0] += 5.0
+        wall[0] += timedelta(seconds=5)
+        snap = screentime.tick()
+    assert snap["status"] == "PAUSED"
+    assert snap["pause_active"] is True
+    assert screentime.quota_used_sec == 0.0
+    assert screentime.lock_active is False
+    assert len(locks) == 0
+
+    # 2. AppController must NOT terminate blocked app during pause
+    app_ctrl.tick(
+        delta=5.0,
+        now_mono=mono[0],
+        is_counting=False,
+        lock_active=False,
+        fail_open=True,  # coordinator passes fail_open or pause_active
+        today_str="2026-12-14",
+    )
+    assert fake_proc.terminated is False
+
+    # 3. DNS Proxy allows previously blocked domain during pause
+    paused_dns = DNSRecord.parse(dns_proxy.handle_raw_query(DNSRecord.question("tiktok.com", "A").pack()))
+    assert paused_dns.header.rcode == RCODE.NOERROR
+
+    # 4. After pause expires -> all 3 enforcers auto-resume enforcement
+    wall[0] = datetime.fromtimestamp(pause_until + 5, tz=TZ_UTC7)
+    mono[0] += 5.0
+    snap_after = screentime.tick()
+    assert snap_after["pause_active"] is False
+    assert screentime.pause_until == 0
+    assert screentime.quota_used_sec > 0.0
+
+    app_ctrl.set_pause_until(0)
+    app_ctrl.tick(
+        delta=5.0,
+        now_mono=mono[0] + 5.0,
+        is_counting=True,
+        lock_active=False,
+        fail_open=False,
+        today_str="2026-12-14",
+    )
+    assert fake_proc.terminated is True
+
+    dns_proxy.set_pause_until(int(time.time()) - 5)
+    resumed_dns = DNSRecord.parse(dns_proxy.handle_raw_query(DNSRecord.question("tiktok.com", "A").pack()))
+    assert resumed_dns.header.rcode == RCODE.NXDOMAIN
+    storage.close()

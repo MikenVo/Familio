@@ -36,8 +36,43 @@ def get_connection() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def build_default_policy() -> dict:
+    """Tạo chính sách mặc định hợp lệ khi khởi tạo hồ sơ trẻ mới."""
+    weekday_row = [0] * 14 + [1] * 28 + [0] * 6
+    weekend_row = [0] * 14 + [1] * 30 + [0] * 4
+    return {
+        "offline_fail_open_days": 4,
+        "clock_skew_threshold_sec": 120,
+        "daily_quota_min": {"weekday": 90, "weekend": 150},
+        "weekly_schedule": [list(weekday_row) for _ in range(5)] + [list(weekend_row) for _ in range(2)],
+        "app_control": {
+            "mode": "BLOCKLIST",
+            "blocked_apps": [],
+            "allowed_apps": [],
+            "group_budgets": [
+                {"group_id": "study", "daily_limit_min": None, "apps": []},
+                {"group_id": "games", "daily_limit_min": 45, "apps": []},
+            ],
+        },
+        "dns_control": {
+            "enforce_safesearch": True,
+            "blocked_categories": ["social_media", "inappropriate"],
+            "blocked_domains": [],
+            "allowed_domains": ["khanacademy.org"],
+            "category_domains": {
+                "education": ["khanacademy.org"],
+                "entertainment": ["youtubekids.com"],
+                "social_media": ["tiktok.com"],
+                "games": ["roblox.com"],
+                "inappropriate": ["test-inappropriate.example"],
+                "uncategorized": [],
+            },
+        },
+    }
+
+
 def init_db() -> None:
-    """Khởi tạo toàn bộ bảng dữ liệu và seed dữ liệu mẫu nếu DB chưa có."""
+    """Khởi tạo toàn bộ bảng dữ liệu và thực hiện migration an toàn nếu DB cũ đã tồn tại."""
     with get_connection() as conn:
         conn.executescript(
             """
@@ -45,7 +80,8 @@ def init_db() -> None:
                 code TEXT PRIMARY KEY,
                 child_id INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0
+                used INTEGER NOT NULL DEFAULT 0,
+                device_display_name TEXT
             );
 
             CREATE TABLE IF NOT EXISTS devices (
@@ -54,6 +90,7 @@ def init_db() -> None:
                 child_id INTEGER NOT NULL,
                 device_fingerprint TEXT NOT NULL,
                 device_name TEXT NOT NULL,
+                display_name TEXT,
                 os_version TEXT NOT NULL,
                 agent_version TEXT NOT NULL,
                 policy_secret TEXT NOT NULL,
@@ -63,6 +100,7 @@ def init_db() -> None:
                 quota_used_sec INTEGER DEFAULT 0,
                 tray_ui_alive INTEGER DEFAULT 0,
                 fail_open_active INTEGER DEFAULT 0,
+                pause_until INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
 
@@ -174,87 +212,34 @@ def init_db() -> None:
                 note TEXT,
                 FOREIGN KEY (event_id) REFERENCES events(id)
             );
+
+            CREATE TABLE IF NOT EXISTS reward_tasks (
+                task_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                child_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                reward_min INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                created_at INTEGER NOT NULL,
+                completed_at INTEGER,
+                FOREIGN KEY (child_id) REFERENCES children(child_id) ON DELETE CASCADE
+            );
             """
         )
 
-        # Migration an toàn cho DB cũ: bổ sung cột linked_child_id nếu chưa có
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(parents)").fetchall()}
-        if "linked_child_id" not in cols:
+        # Migration an toàn cho DB cũ
+        parent_cols = {r["name"] for r in conn.execute("PRAGMA table_info(parents)").fetchall()}
+        if "linked_child_id" not in parent_cols:
             conn.execute("ALTER TABLE parents ADD COLUMN linked_child_id INTEGER")
 
-        # Seed mã enroll mẫu & policy mặc định cho child_id = 3 nếu bảng policies đang trống
-        row = conn.execute("SELECT COUNT(*) AS cnt FROM policies").fetchone()
-        if row["cnt"] == 0:
-            now = int(time.time())
-            weekday_row = [0] * 14 + [1] * 28 + [0] * 6
-            weekend_row = [0] * 14 + [1] * 30 + [0] * 4
-            default_policy = {
-                "offline_fail_open_days": 4,
-                "clock_skew_threshold_sec": 120,
-                "daily_quota_min": {"weekday": 90, "weekend": 150},
-                "weekly_schedule": [weekday_row] * 5 + [weekend_row] * 2,
-                "app_control": {
-                    "mode": "BLOCKLIST",
-                    "blocked_apps": [
-                        {
-                            "name": "game_x.exe",
-                            "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
-                            "reason": "Trò chơi bị hạn chế",
-                        }
-                    ],
-                    "allowed_apps": [],
-                    "group_budgets": [
-                        {
-                            "group_id": "study",
-                            "daily_limit_min": None,
-                            "apps": [
-                                {
-                                    "name": "winword.exe",
-                                    "sha256": "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3",
-                                }
-                            ],
-                        },
-                        {
-                            "group_id": "games",
-                            "daily_limit_min": 45,
-                            "apps": [
-                                {
-                                    "name": "robloxplayerbeta.exe",
-                                    "sha256": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
-                                }
-                            ],
-                        },
-                    ],
-                },
-                "dns_control": {
-                    "enforce_safesearch": True,
-                    "blocked_categories": ["social_media", "inappropriate"],
-                    "blocked_domains": ["example-social.com", "example-blocked.test"],
-                    "allowed_domains": ["khanacademy.org"],
-                    "category_domains": {
-                        "education": ["khanacademy.org"],
-                        "entertainment": ["youtubekids.com"],
-                        "social_media": ["tiktok.com"],
-                        "games": ["roblox.com"],
-                        "inappropriate": ["test-inappropriate.example"],
-                        "uncategorized": [],
-                    },
-                },
-            }
-            conn.execute(
-                """
-                INSERT INTO policies (policy_id, child_id, policy_version, policy_json, updated_at)
-                VALUES (105, 3, 5, ?, ?)
-                """,
-                (json.dumps(default_policy, ensure_ascii=False), now),
-            )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO enroll_codes (code, child_id, expires_at, used)
-                VALUES ('A7K9-M2P4', 3, ?, 0)
-                """,
-                (now + 86400,),
-            )
+        dev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
+        if "display_name" not in dev_cols:
+            conn.execute("ALTER TABLE devices ADD COLUMN display_name TEXT")
+        if "pause_until" not in dev_cols:
+            conn.execute("ALTER TABLE devices ADD COLUMN pause_until INTEGER NOT NULL DEFAULT 0")
+
+        code_cols = {r["name"] for r in conn.execute("PRAGMA table_info(enroll_codes)").fetchall()}
+        if "device_display_name" not in code_cols:
+            conn.execute("ALTER TABLE enroll_codes ADD COLUMN device_display_name TEXT")
 
 
 if __name__ == "__main__":

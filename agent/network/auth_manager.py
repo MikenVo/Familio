@@ -1058,6 +1058,8 @@ class AuthManager:
         return {
             "device_id": device_id,
             "child_id": child_id,
+            "child_name": str(data.get("child_name") or "").strip(),
+            "display_name": str(data.get("display_name") or "").strip(),
             "access_expires_at": access_expires_at,
             "refresh_expires_at": refresh_expires_at,
             "server_time": server_time,

@@ -156,7 +156,10 @@ class LocalStorage:
                             lock_remaining_sec REAL NOT NULL DEFAULT 0.0,
                             lock_reason TEXT NOT NULL DEFAULT '',
                             was_muted_before_lock INTEGER NOT NULL DEFAULT 0,
-                            bonus_quota_sec INTEGER NOT NULL DEFAULT 0
+                            bonus_quota_sec INTEGER NOT NULL DEFAULT 0,
+                            child_name TEXT NOT NULL DEFAULT '',
+                            device_display_name TEXT NOT NULL DEFAULT '',
+                            pause_until INTEGER NOT NULL DEFAULT 0
                         );
                         """
                     )
@@ -198,6 +201,18 @@ class LocalStorage:
                         conn.execute(
                             "ALTER TABLE sync_state ADD COLUMN bonus_quota_sec INTEGER NOT NULL DEFAULT 0;"
                         )
+                    if "child_name" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE sync_state ADD COLUMN child_name TEXT NOT NULL DEFAULT '';"
+                        )
+                    if "device_display_name" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE sync_state ADD COLUMN device_display_name TEXT NOT NULL DEFAULT '';"
+                        )
+                    if "pause_until" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE sync_state ADD COLUMN pause_until INTEGER NOT NULL DEFAULT 0;"
+                        )
 
                     conn.execute(
                         """
@@ -212,8 +227,11 @@ class LocalStorage:
                             lock_remaining_sec,
                             lock_reason,
                             was_muted_before_lock,
-                            bonus_quota_sec
-                        ) VALUES (1, 0, ?, 0, '{}', 0, 0, 0.0, '', 0, 0);
+                            bonus_quota_sec,
+                            child_name,
+                            device_display_name,
+                            pause_until
+                        ) VALUES (1, 0, ?, 0, '{}', 0, 0, 0.0, '', 0, 0, '', '', 0);
                         """,
                         (_current_quota_date_utc7(),),
                     )
@@ -653,6 +671,9 @@ class LocalStorage:
                 "lock_reason": "",
                 "was_muted_before_lock": False,
                 "bonus_quota_sec": 0,
+                "child_name": "",
+                "device_display_name": "",
+                "pause_until": 0,
             }
 
         raw_group_json = row["group_used_json"] or "{}"
@@ -666,6 +687,17 @@ class LocalStorage:
         bonus_sec = (
             max(0, int(row["bonus_quota_sec"] or 0))
             if "bonus_quota_sec" in row_keys
+            else 0
+        )
+        child_name = str(row["child_name"] or "") if "child_name" in row_keys else ""
+        device_display_name = (
+            str(row["device_display_name"] or "")
+            if "device_display_name" in row_keys
+            else ""
+        )
+        pause_until = (
+            max(0, int(row["pause_until"] or 0))
+            if "pause_until" in row_keys
             else 0
         )
 
@@ -682,6 +714,9 @@ class LocalStorage:
             "lock_reason": str(row["lock_reason"] or ""),
             "was_muted_before_lock": bool(row["was_muted_before_lock"]),
             "bonus_quota_sec": bonus_sec,
+            "child_name": child_name,
+            "device_display_name": device_display_name,
+            "pause_until": pause_until,
         }
 
     def get_sync_state(self) -> dict[str, Any]:
@@ -694,7 +729,8 @@ class LocalStorage:
                     SELECT last_server_contact_ts, quota_date, quota_used_sec,
                            group_used_json, fail_open_active,
                            lock_active, lock_remaining_sec, lock_reason,
-                           was_muted_before_lock, bonus_quota_sec
+                           was_muted_before_lock, bonus_quota_sec,
+                           child_name, device_display_name, pause_until
                     FROM sync_state
                     WHERE id = 1;
                     """
@@ -720,6 +756,9 @@ class LocalStorage:
         last_sync_success: int | None = None,
         group_used_sec: dict[str, int] | None = None,
         group_used_json: str | None = None,
+        child_name: str | None = None,
+        device_display_name: str | None = None,
+        pause_until: int | None = None,
     ) -> dict[str, Any]:
         """
         Cập nhật nguyên tử (atomic) một phần hoặc toàn bộ các trường của bảng sync_state (id = 1)
@@ -734,7 +773,8 @@ class LocalStorage:
                         SELECT last_server_contact_ts, quota_date, quota_used_sec,
                                group_used_json, fail_open_active,
                                lock_active, lock_remaining_sec, lock_reason,
-                               was_muted_before_lock, bonus_quota_sec
+                               was_muted_before_lock, bonus_quota_sec,
+                               child_name, device_display_name, pause_until
                         FROM sync_state
                         WHERE id = 1;
                         """
@@ -824,6 +864,21 @@ class LocalStorage:
                         if bonus_quota_sec is not None
                         else max(0, int(current.get("bonus_quota_sec", 0)))
                     )
+                    new_child_name = (
+                        str(child_name).strip()
+                        if child_name is not None
+                        else str(current.get("child_name", ""))
+                    )
+                    new_device_display_name = (
+                        str(device_display_name).strip()
+                        if device_display_name is not None
+                        else str(current.get("device_display_name", ""))
+                    )
+                    new_pause_until = (
+                        max(0, int(pause_until))
+                        if pause_until is not None
+                        else max(0, int(current.get("pause_until", 0)))
+                    )
 
                     conn.execute(
                         """
@@ -838,8 +893,11 @@ class LocalStorage:
                             lock_remaining_sec,
                             lock_reason,
                             was_muted_before_lock,
-                            bonus_quota_sec
-                        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            bonus_quota_sec,
+                            child_name,
+                            device_display_name,
+                            pause_until
+                        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             last_server_contact_ts = excluded.last_server_contact_ts,
                             quota_date = excluded.quota_date,
@@ -850,7 +908,10 @@ class LocalStorage:
                             lock_remaining_sec = excluded.lock_remaining_sec,
                             lock_reason = excluded.lock_reason,
                             was_muted_before_lock = excluded.was_muted_before_lock,
-                            bonus_quota_sec = excluded.bonus_quota_sec;
+                            bonus_quota_sec = excluded.bonus_quota_sec,
+                            child_name = excluded.child_name,
+                            device_display_name = excluded.device_display_name,
+                            pause_until = excluded.pause_until;
                         """,
                         (
                             new_contact_ts,
@@ -863,6 +924,9 @@ class LocalStorage:
                             new_lock_reason,
                             new_was_muted,
                             new_bonus_sec,
+                            new_child_name,
+                            new_device_display_name,
+                            new_pause_until,
                         ),
                     )
                     updated_row = conn.execute(
@@ -870,7 +934,8 @@ class LocalStorage:
                         SELECT last_server_contact_ts, quota_date, quota_used_sec,
                                group_used_json, fail_open_active,
                                lock_active, lock_remaining_sec, lock_reason,
-                               was_muted_before_lock, bonus_quota_sec
+                               was_muted_before_lock, bonus_quota_sec,
+                               child_name, device_display_name, pause_until
                         FROM sync_state
                         WHERE id = 1;
                         """

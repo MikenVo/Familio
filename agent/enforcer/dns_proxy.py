@@ -597,6 +597,13 @@ class LocalDnsProxy:
         else:
             self.fail_open_active = False
 
+        self.pause_until: int = 0
+        if self.storage is not None:
+            try:
+                self.pause_until = max(0, int(self.storage.get_sync_state().get("pause_until") or 0))
+            except Exception:
+                self.pause_until = 0
+
         # Bộ lọc trùng sự kiện: (event_type, sld_subject) -> last_logged_mono
         self._event_dedup: dict[tuple[str, str], float] = {}
 
@@ -726,7 +733,26 @@ class LocalDnsProxy:
                 blocked_cat_map.keys()
             )
 
+            if isinstance(new_policy, dict) and new_policy.get("pause_until") is not None:
+                try:
+                    self.pause_until = max(0, int(new_policy["pause_until"]))
+                except (TypeError, ValueError):
+                    pass
+
             # Xóa trắng bộ nhớ đệm DNS ngay khi nạp chính sách mới
+            self.cache.clear()
+
+    def is_paused(self, now_ts: int | float | None = None) -> bool:
+        """Kiểm tra thiết bị có đang trong chế độ tạm nghỉ hay không (tự hết hạn khi quá pause_until)."""
+        if self.pause_until <= 0:
+            return False
+        curr = time.time() if now_ts is None else float(now_ts)
+        return float(self.pause_until) > curr
+
+    def set_pause_until(self, pause_until_ts: int) -> None:
+        """Cập nhật mốc tạm nghỉ DNS và xóa bộ nhớ đệm DNS ngay lập tức."""
+        with self._lock:
+            self.pause_until = max(0, int(pause_until_ts))
             self.cache.clear()
 
     def set_fail_open(self, active: bool) -> None:
@@ -1066,6 +1092,7 @@ class LocalDnsProxy:
         norm_q = normalize_domain(qname)
         with self._lock:
             fail_open = self.fail_open_active
+            paused = self.is_paused()
             allowed_set = self.allowed_domains
             canary_set = self.doh_canary_domains
             doh_set = self.doh_endpoints
@@ -1083,11 +1110,11 @@ class LocalDnsProxy:
                 matched_category = cat_name
                 break
 
-        if fail_open:
+        if fail_open or paused:
             return {
                 "qname": norm_q,
                 "action": "ALLOW",
-                "reason": "fail_open",
+                "reason": "pause_mode" if paused and not fail_open else "fail_open",
                 "category": matched_category,
                 "rcode": "NOERROR",
                 "target": None,
@@ -1198,6 +1225,7 @@ class LocalDnsProxy:
         with self._lock:
             self._total_queries += 1
             fail_open = self.fail_open_active
+            paused = self.is_paused()
             allowed_set = self.allowed_domains
             canary_set = self.doh_canary_domains
             doh_set = self.doh_endpoints
@@ -1206,8 +1234,8 @@ class LocalDnsProxy:
             blocked_cat_map = self._effective_blocked_category_domains
             enforce_ss = self.enforce_safesearch
 
-        # 1. Kiểm tra Fail-Open (fail_open_active == True)
-        if fail_open:
+        # 1. Kiểm tra Fail-Open hoặc Chế độ tạm nghỉ (pause_until > now)
+        if fail_open or paused:
             resp_wire, is_hit = self._forward_or_cache(
                 request, raw_query, qname, qtype_name
             )
@@ -1215,8 +1243,8 @@ class LocalDnsProxy:
             self._notify_decision(
                 qname=qname,
                 qtype=qtype_name,
-                action="ALLOW_FAIL_OPEN",
-                reason="fail_open",
+                action="ALLOW_PAUSE" if paused and not fail_open else "ALLOW_FAIL_OPEN",
+                reason="pause_mode" if paused and not fail_open else "fail_open",
                 cache_hit=is_hit,
                 client_ip=client_ip,
             )

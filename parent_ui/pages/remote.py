@@ -3,7 +3,7 @@ from math import ceil
 from time import time
 
 from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QSpinBox, QVBoxLayout, QWidget
 
 from parent_ui.api.remote_demo import CommandStatus, RequestStatus
 from parent_ui.components.widgets import Dropdown, button, label
@@ -31,7 +31,7 @@ class RemotePage(QWidget):
         self.family, self.demo, self.section = family, demo, section
         self.dialog = None
         self.status = None
-        self.minutes = 15
+        self.minutes = 120
         self.clock_label = None
         self.order_newest = True
         self.body = QVBoxLayout(self)
@@ -163,6 +163,7 @@ class RemotePage(QWidget):
                 action(buttons, "Từ chối", lambda _,r=req:self.decide(r,False))
                 action(buttons, "Đồng ý", lambda _,r=req:self.decide(r,True), "primary")
             layout.addWidget(card)
+        self._render_reward_tasks(layout)
         if not getattr(self.family.client, "is_live", False):
             devices = self.family.by_child[self.family.child_id]
             if devices:
@@ -173,6 +174,69 @@ class RemotePage(QWidget):
             if pending:
                 action(layout,"Demo · Đã xử lý từ phiên khác",lambda:self.run(lambda:self.demo.decide(pending.id,False,True)))
             self.errors(layout)
+
+    def _render_reward_tasks(self, layout):
+        client = self.family.client
+        cid = self.family.child_id
+        if cid is None or not hasattr(client, "list_tasks"):
+            return
+        card = QFrame(objectName="card")
+        body = QVBoxLayout(card)
+        body.setContentsMargins(16, 14, 16, 14)
+        body.addWidget(label("Nhiệm vụ thưởng giờ (F1)", "section"))
+        body.addWidget(label("Tạo việc cho bé; khi bấm Hoàn thành & Thưởng, hệ thống tự cộng phút xuống máy trẻ.", "note"))
+
+        form_row = QHBoxLayout()
+        title_inp = QLineEdit()
+        title_inp.setPlaceholderText("Ví dụ: Làm xong bài tập Toán, Dọn góc học tập…")
+        title_inp.setMaxLength(120)
+        min_spin = QSpinBox()
+        min_spin.setRange(1, 180)
+        min_spin.setValue(15)
+        min_spin.setSuffix(" phút")
+        form_row.addWidget(title_inp, 1)
+        form_row.addWidget(min_spin)
+        def _add_task():
+            t_txt = title_inp.text().strip()
+            if not t_txt:
+                self.notice.setText("Vui lòng nhập tên nhiệm vụ thưởng giờ.")
+                return
+            self.run(lambda: client.create_task(cid, t_txt, int(min_spin.value())))
+        action(form_row, "+ Thêm", _add_task, "primary")
+        body.addLayout(form_row)
+
+        try:
+            tasks = client.list_tasks(cid)
+        except ApiError:
+            tasks = []
+
+        if not tasks:
+            body.addWidget(label("Chưa có nhiệm vụ thưởng giờ nào cho bé.", "note"))
+        for task in tasks:
+            row = QHBoxLayout()
+            done = task.status == "COMPLETED"
+            badge = f"Đã thưởng +{task.reward_min} phút" if done else f"+{task.reward_min} phút · Chờ hoàn thành"
+            row.addWidget(label(f"{task.title}   ·   {badge}"), 1)
+            if not done:
+                action(
+                    row,
+                    f"Hoàn thành & Thưởng (+{task.reward_min}p)",
+                    lambda _, tid=task.task_id: self.run(lambda: client.complete_task(tid)),
+                    "primary",
+                )
+            action(
+                row,
+                "Xóa",
+                lambda _, tid=task.task_id, ttl=task.title: self.confirm(
+                    "Xóa nhiệm vụ",
+                    f"Xóa nhiệm vụ \"{ttl}\"?",
+                    lambda: client.delete_task(tid),
+                    True,
+                ),
+                "danger",
+            )
+            body.addLayout(row)
+        layout.addWidget(card)
 
     def errors(self, layout):
         modes = [None,"NETWORK","ACCESS_DENIED","SESSION_EXPIRED"]
@@ -260,31 +324,35 @@ class RemotePage(QWidget):
         outer.addWidget(pause_card)
         layout = QVBoxLayout(pause_card)
         layout.setContentsMargins(18,16,18,16)
-        layout.addWidget(label("Chế độ tạm nghỉ", "section"))
+        layout.addWidget(label("Chế độ tạm nghỉ (2 giờ)", "section"))
         pause = self.demo.pauses.get(key)
-        if pause:
+        if pause and pause.expires_at > time():
             layout.addWidget(label(f"Bắt đầu {stamp(pause.started_at)}   ·   Kết thúc {stamp(pause.expires_at)}"))
             self.clock_label = label("", "caption")
             layout.addWidget(self.clock_label)
             self.countdown()
-            action(layout,"Kết thúc tạm nghỉ",lambda:self.confirm("Tiếp tục hạn chế",identity,lambda:self.demo.end_pause(key)))
+            action(layout,"Kết thúc tạm nghỉ",lambda:self.confirm("Kết thúc tạm nghỉ",identity + " · Bật lại toàn bộ kiểm soát ngay?",lambda:self.demo.end_pause(key)))
         else:
             durations = [15,30,60,120]
-            picker = Dropdown([f"{m} phút" for m in durations])
-            picker.choose(durations.index(self.minutes))
+            labels_dur = ["15 phút", "30 phút", "60 phút", "2 giờ (120 phút)"]
+            picker = Dropdown(labels_dur)
+            picker.choose(durations.index(self.minutes) if self.minutes in durations else 3)
             picker.selected.connect(lambda i:setattr(self,"minutes",durations[i]))
             layout.addWidget(picker)
             def start():
                 minutes = self.minutes
                 msg = (
-                    f"{identity} · Cấp thêm {minutes} phút sử dụng cho thiết bị."
+                    f"{identity} · Tạm dừng toàn bộ khóa máy, đếm giờ, chặn ứng dụng và chặn web trong {minutes} phút (tự bật lại khi hết giờ)."
                     if getattr(self.family.client, "is_live", False)
                     else f"{identity} · {minutes} phút trong Demo. Khóa khẩn cấp vẫn có hiệu lực."
                 )
                 self.confirm("Bắt đầu tạm nghỉ", msg, lambda:self.demo.pause(key,minutes))
             start_button = action(layout,"Bắt đầu tạm nghỉ",start,"primary")
             self.quick_buttons["Chế độ tạm nghỉ"] = picker
-            start_button.setEnabled(device.connection == DeviceStatus.ONLINE)
+            if getattr(self.family.client, "is_live", False):
+                start_button.setEnabled(device.connection != DeviceStatus.REVOKED)
+            else:
+                start_button.setEnabled(device.connection == DeviceStatus.ONLINE)
         if not getattr(self.family.client, "is_live", False):
             if device.connection != DeviceStatus.REVOKED:
                 def toggle_online():
@@ -298,8 +366,11 @@ class RemotePage(QWidget):
         if self.clock_label:
             pause = self.demo.pauses.get(self.demo.selected.get(self.family.child_id))
             if pause:
-                seconds = max(0,ceil(pause.expires_at-time()))
-                self.clock_label.setText(f"Còn {seconds//60:02}:{seconds%60:02}")
+                seconds = max(0, ceil(pause.expires_at - time()))
+                h, rem = divmod(seconds, 3600)
+                m, s = divmod(rem, 60)
+                text = f"Còn {h}g {m:02}p {s:02}s" if h else f"Còn {m:02}:{s:02}"
+                self.clock_label.setText(text)
 
     def notifications(self, layout):
         if not self.demo.notifications:
