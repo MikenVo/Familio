@@ -44,6 +44,7 @@ class RewardTask:
     status: str = "PENDING"
     created_at: int = 0
     completed_at: int | None = None
+    child_done_at: int | None = None
 
 
 @dataclass(frozen=True)

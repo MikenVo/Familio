@@ -654,3 +654,53 @@ def test_12_f4_pause_mode_2_hours_suspends_all_enforcers_and_auto_resumes(tmp_pa
     resumed_dns = DNSRecord.parse(dns_proxy.handle_raw_query(DNSRecord.question("tiktok.com", "A").pack()))
     assert resumed_dns.header.rcode == RCODE.NXDOMAIN
     storage.close()
+
+
+def test_13_f2_collect_user_apps_filters_windows_core_and_resolves_friendly_names(tmp_path: Path) -> None:
+    """AppController.collect_user_apps filters Windows core/Familio processes and resolves friendly display names."""
+    storage = _make_storage(tmp_path)
+    procs = [
+        _FakeProcess(4, "System", ""),
+        _FakeProcess(100, "explorer.exe", r"C:\Windows\explorer.exe"),
+        _FakeProcess(101, "svchost.exe", r"C:\Windows\System32\svchost.exe"),
+        _FakeProcess(102, "dwm.exe", r"C:\Windows\System32\dwm.exe"),
+        _FakeProcess(103, "csrss.exe", r"C:\Windows\System32\csrss.exe"),
+        _FakeProcess(104, "RuntimeBroker.exe", r"C:\Windows\System32\RuntimeBroker.exe"),
+        _FakeProcess(105, "Taskmgr.exe", r"C:\Windows\System32\Taskmgr.exe"),
+        _FakeProcess(106, "SearchHost.exe", r"C:\Windows\SystemApps\SearchHost.exe"),
+        _FakeProcess(107, "familio_agent.exe", r"C:\Program Files\Familio\familio_agent.exe"),
+        _FakeProcess(201, "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        _FakeProcess(202, "RobloxPlayerBeta.exe", r"C:\Users\Kid\AppData\Local\Roblox\RobloxPlayerBeta.exe"),
+        _FakeProcess(203, "acs.exe", r"C:\Games\Assetto Corsa\acs.exe"),
+        _FakeProcess(204, "Discord.exe", r"C:\Users\Kid\AppData\Local\Discord\Discord.exe"),
+    ]
+    controller = AppController(
+        storage=storage,
+        policy_dict=_base_policy(),
+        process_iter_fn=lambda: procs,
+    )
+    collected = controller.collect_user_apps(now_ts=1_700_000_000)
+    by_exe = {item["exe_name"]: item for item in collected}
+
+    # Core Windows & Familio processes MUST be excluded
+    for forbidden in (
+        "system",
+        "explorer.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "csrss.exe",
+        "runtimebroker.exe",
+        "taskmgr.exe",
+        "searchhost.exe",
+        "familio_agent.exe",
+    ):
+        assert forbidden not in by_exe
+
+    # User apps present with friendly names
+    assert by_exe["chrome.exe"]["display_name"] == "Google Chrome"
+    assert by_exe["robloxplayerbeta.exe"]["display_name"] == "Roblox"
+    assert by_exe["acs.exe"]["display_name"] == "Assetto Corsa"
+    assert by_exe["discord.exe"]["display_name"] == "Discord"
+    assert all(item["is_running"] is True for item in collected)
+    storage.close()
+

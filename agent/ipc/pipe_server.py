@@ -84,6 +84,8 @@ ALLOWED_ACTIONS: frozenset[str] = frozenset({
     "get_status",
     "get_today_activity",
     "get_audit_logs",
+    "get_reward_tasks",
+    "mark_reward_task_done",
     "request_extra_time",
     "force_sync",
     "ping",
@@ -135,6 +137,7 @@ VALID_IPC_EVENT_TYPES: frozenset[str] = frozenset({
     "device_unlocked",
     "data_wiped",
     "pause_updated",
+    "reward_task_created",
 })
 
 # Các lệnh ủy quyền Agent -> Tray UI (Mục 4.3 Hợp đồng 2)
@@ -1506,6 +1509,10 @@ class IpcPipeServer:
                 return self._handle_get_today_activity(req_id)
             if action_clean == "get_audit_logs":
                 return self._handle_get_audit_logs(req_id, payload)
+            if action_clean == "get_reward_tasks":
+                return self._handle_get_reward_tasks(req_id)
+            if action_clean == "mark_reward_task_done":
+                return self._handle_mark_reward_task_done(req_id, payload)
             if action_clean == "request_extra_time":
                 return self._handle_request_extra_time(req_id, payload)
             if action_clean == "force_sync":
@@ -2360,6 +2367,77 @@ class IpcPipeServer:
                 "display_name": display_name,
                 "server_url": clean_url,
                 "message": "Đã ghép đôi thiết bị thành công và kích hoạt đồng bộ máy chủ.",
+            },
+        )
+
+    def _handle_get_reward_tasks(self, req_id: str) -> dict[str, Any]:
+        """Lấy danh sách nhiệm vụ thưởng giờ hiện tại của trẻ qua SyncClient."""
+        tasks: list[dict[str, Any]] = []
+        if self.sync_client is not None and hasattr(self.sync_client, "fetch_reward_tasks"):
+            try:
+                tasks = self.sync_client.fetch_reward_tasks()
+            except Exception as exc:
+                logger.debug("Không thể tải danh sách nhiệm vụ thưởng giờ qua IPC: %s", exc)
+        return _build_ok_response(req_id, {"tasks": tasks})
+
+    def _handle_mark_reward_task_done(
+        self,
+        req_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Máy trẻ báo đã hoàn thành nhiệm vụ thưởng giờ (`PENDING -> CHILD_DONE`)."""
+        raw_id = payload.get("task_id")
+        if raw_id is None or isinstance(raw_id, bool):
+            return _build_error_response(req_id, ERR_INVALID_JSON, "Thiếu mã nhiệm vụ hợp lệ.")
+        try:
+            task_id = int(raw_id)
+        except (TypeError, ValueError):
+            return _build_error_response(req_id, ERR_INVALID_JSON, "Mã nhiệm vụ không hợp lệ.")
+        if task_id <= 0:
+            return _build_error_response(req_id, ERR_INVALID_JSON, "Mã nhiệm vụ không hợp lệ.")
+        if self.sync_client is None or not hasattr(self.sync_client, "mark_reward_task_done"):
+            return _build_error_response(
+                req_id,
+                ERR_SERVER_UNREACHABLE,
+                "Chưa kết nối tới máy chủ gia đình.",
+            )
+        try:
+            res = self.sync_client.mark_reward_task_done(task_id)
+        except Exception as exc:
+            return _build_error_response(
+                req_id,
+                ERR_SERVER_UNREACHABLE,
+                f"Không thể gửi báo cáo hoàn thành nhiệm vụ: {exc}",
+            )
+        if not res.get("ok"):
+            return _build_error_response(
+                req_id,
+                str(res.get("code") or ERR_INTERNAL_ERROR),
+                str(res.get("message") or "Không thể cập nhật trạng thái nhiệm vụ."),
+            )
+        return _build_ok_response(req_id, res)
+
+    def push_reward_task_created(
+        self,
+        *,
+        task_id: int,
+        title: str,
+        reward_min: int,
+        message: str | None = None,
+    ) -> int:
+        """Đẩy thông báo có nhiệm vụ thưởng giờ mới từ ba mẹ sang Child Tray UI."""
+        msg = (
+            message
+            if message is not None
+            else f"Ba mẹ vừa giao nhiệm vụ mới: \"{title}\" (+{int(reward_min)} phút thưởng)."
+        )
+        return self.broadcast_event(
+            "reward_task_created",
+            {
+                "task_id": int(task_id),
+                "title": str(title),
+                "reward_min": int(reward_min),
+                "message": msg,
             },
         )
 

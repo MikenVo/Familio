@@ -7,6 +7,7 @@ from .components.dashboard import Picture, label
 from .components.sidebar import Sidebar
 from .dialogs.child_alert import ChildAlert
 from .dialogs.eye_care_toast import EyeCareToast
+from .dialogs.reward_tasks_dialog import RewardTasksDialog
 from .dialogs.time_warning import TimeWarning
 from .mock_dashboard import DashboardSample, MockAgentClient
 from .pages.activity import ActivityPage
@@ -54,6 +55,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.stack)
         self.home = HomePage(self.client)
         self.alert = ChildAlert(self)
+        self.tasks_dialog = RewardTasksDialog(self.client, self)
+        self.home.tasks_btn.clicked.connect(self.tasks_dialog.open_and_refresh)
         self.eye_care_toast = EyeCareToast()
         self.destroyed.connect(self.eye_care_toast.deleteLater)
         self.warning_popup = TimeWarning(self.client)

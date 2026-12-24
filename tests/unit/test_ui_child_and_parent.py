@@ -806,3 +806,150 @@ def test_13_child_unpaired_empty_state_and_transition_to_paired(qapp) -> None:
     finally:
         win.close()
         client.timer.stop()
+
+
+def test_14_child_reward_tasks_dialog_2way_and_history_no_ip(qapp) -> None:
+    """Child Tray UI shows reward_task_created popup, lets child mark task done via IPC, and hides IP in HistoryPage."""
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    from agent.tray_ui.dashboard_window import MainWindow
+    from agent.tray_ui.dialogs.reward_tasks_dialog import RewardTasksDialog
+    from agent.tray_ui.ipc_dashboard import LiveDashboardClient
+
+    ipc = _FakeIpcClient()
+    client = LiveDashboardClient(ipc)
+    ipc.connection_changed.emit(True)
+
+    win = MainWindow(client)
+    try:
+        # Unpaired -> tasks button hidden
+        assert win.home.tasks_btn.isHidden() is True
+
+        # Pair child -> tasks button visible
+        ipc.response.emit(
+            "get_status",
+            {
+                "ok": True,
+                "payload": {
+                    "paired": True,
+                    "has_policy": True,
+                    "child_name": "Bé Bống",
+                    "daily_quota_sec": 3600,
+                    "quota_used_sec": 300,
+                    "quota_remaining_sec": 3300,
+                    "is_counting": True,
+                },
+            },
+        )
+        assert win.home.tasks_btn.isHidden() is False
+
+        # Incoming reward_task_created event shows popup with title & minutes
+        ipc.event_received.emit(
+            {
+                "kind": "event",
+                "type": "reward_task_created",
+                "payload": {"task_id": 5, "title": "Làm xong bài tập Văn", "reward_min": 20},
+            }
+        )
+        assert "nhiệm vụ" in win.alert.title.text().lower()
+        assert "Làm xong bài tập Văn" in win.alert.body.text()
+        assert "20" in win.alert.body.text()
+
+        # Dialog lists task and allows child to click "Đã hoàn thành"
+        ipc.response.emit(
+            "get_reward_tasks",
+            {
+                "ok": True,
+                "payload": {
+                    "tasks": [
+                        {"task_id": 5, "title": "Làm xong bài tập Văn", "reward_min": 20, "status": "PENDING"},
+                    ]
+                },
+            },
+        )
+        dlg = RewardTasksDialog(client, parent=win)
+        try:
+            done_btns = [b for b in dlg.findChildren(QPushButton) if b.text() == "Đã hoàn thành"]
+            assert len(done_btns) == 1
+            done_btns[0].click()
+            assert any(act == "mark_reward_task_done" and p.get("task_id") == 5 for act, p in ipc.sent)
+
+            # Simulate server/IPC updating status to CHILD_DONE
+            ipc.response.emit(
+                "get_reward_tasks",
+                {
+                    "ok": True,
+                    "payload": {
+                        "tasks": [
+                            {"task_id": 5, "title": "Làm xong bài tập Văn", "reward_min": 20, "status": "CHILD_DONE"},
+                        ]
+                    },
+                },
+            )
+            labels_text = [lbl.text() for lbl in dlg.findChildren(QLabel)]
+            assert any("chờ ba mẹ xác nhận" in t.lower() for t in labels_text)
+        finally:
+            dlg.close()
+
+        # HistoryPage must NOT show "Địa chỉ IP" anywhere
+        hist_texts = [lbl.text() for lbl in win.pages["history"].findChildren(QLabel)]
+        assert not any("địa chỉ ip" in t.lower() for t in hist_texts)
+    finally:
+        win.close()
+        client.timer.stop()
+
+
+def test_15_parent_ui_unified_navigation_export_dropdown_and_no_ip_in_audit(qapp) -> None:
+    """Parentio uses unified 7-tab structure, friendly Apps filter, single Xuất ▾ dropdown, and hides IP & silent SYNC_POLICY acks."""
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    from parent_ui.api.mock_client import MockClient
+    from parent_ui.api.remote_demo import AuditEvent
+    from parent_ui.pages.dashboard import Dashboard, ENTRIES
+    from parent_ui.state.family import FamilyState
+
+    assert [name for name, _ in ENTRIES] == ["Tổng quan", "Lịch", "Lọc", "Yêu cầu", "Báo cáo", "Thông báo", "Cài đặt"]
+
+    mock = MockClient()
+    sess = mock.login("parent@familio.local", "Familio@2026!")
+    family = FamilyState(mock)
+    dash = Dashboard(sess, family)
+    try:
+        # 1. Lọc (index 2) supports Trang web & Ứng dụng sub-tabs with friendly names (no .exe in primary display)
+        dash.navigate(2)
+        dash.categories._set_sub_tab("apps")
+        app_labels = [lbl.text() for lbl in dash.categories.findChildren(QLabel)]
+        assert any("Roblox" in t for t in app_labels)
+        assert any("Google Chrome" in t for t in app_labels)
+        assert not any("robloxplayerbeta.exe" in t.lower() for t in app_labels)
+
+        # 2. Báo cáo (index 4) has single "Xuất ▾" dropdown button with CSV & PDF actions
+        dash.navigate(4)
+        export_btns = [b for b in dash.report_page.findChildren(QPushButton) if b.text() == "Xuất ▾"]
+        assert len(export_btns) == 1
+        menu_texts = [a.text() for a in export_btns[0].menu().actions()]
+        assert any("CSV" in t for t in menu_texts)
+        assert any("PDF" in t for t in menu_texts)
+
+        # 3. Audit detail dialog must NOT leak IP address
+        ev = AuditEvent("parent #1", 1_700_000_000, "1", "POLICY_UPDATE", {}, {}, child_id=1, role="parent", ip="192.168.1.99")
+        dash.report_page.detail(ev)
+        assert dash.report_page.dialog is not None
+        dlg_texts = [lbl.text() for lbl in dash.report_page.dialog.findChildren(QLabel)]
+        assert not any("192.168.1.99" in t or "IP:" in t for t in dlg_texts)
+        dash.report_page.dialog.reject()
+
+        # 4. Silent SYNC_POLICY command_ack WS event must NOT pollute parent notifications
+        before_cnt = len(dash.remote.notifications)
+        dash._on_ws_event(
+            {
+                "event": "command_ack",
+                "title": "Đã cập nhật quy tắc",
+                "message": "SYNC_POLICY → EXECUTED",
+                "data": {"command_type": "SYNC_POLICY", "silent": True},
+            }
+        )
+        assert len(dash.remote.notifications) == before_cnt
+    finally:
+        dash.shutdown()
+        dash.close()

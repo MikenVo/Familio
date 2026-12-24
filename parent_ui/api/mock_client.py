@@ -234,6 +234,46 @@ class MockClient:
                     return {"ok": True, "task_id": task_id}
         raise ApiError("ACCESS_DENIED")
 
+    def list_child_apps(self, child_id):
+        self.devices(child_id)
+        policy = self.get_policy(child_id).to_json()
+        blocked_raw = (policy.get("app_control") or {}).get("blocked_apps", [])
+        blocked = {
+            (a.get("name") if isinstance(a, dict) else str(a)).strip().lower()
+            for a in blocked_raw
+            if a
+        }
+        base = (
+            []
+            if self.demo_family == "empty"
+            else [
+                {"exe_name": "chrome.exe", "display_name": "Google Chrome", "is_running": True},
+                {"exe_name": "robloxplayerbeta.exe", "display_name": "Roblox", "is_running": True},
+                {"exe_name": "winword.exe", "display_name": "Microsoft Word", "is_running": False},
+            ]
+        )
+        out = []
+        seen = set()
+        for item in base:
+            exe = item["exe_name"]
+            seen.add(exe)
+            out.append({**item, "blocked": exe in blocked, "manual": False})
+        for exe in sorted(blocked - seen):
+            out.append(
+                {
+                    "exe_name": exe,
+                    "display_name": exe.removesuffix(".exe").replace("_", " ").title(),
+                    "is_running": False,
+                    "blocked": True,
+                    "manual": True,
+                }
+            )
+        return out
+
+    def refresh_child_apps(self, child_id):
+        self.devices(child_id)
+        return {"ok": True, "child_id": child_id, "dispatched_command_ids": []}
+
     def simulate_pair(self, code):
         _, devices, codes = self.family()
         entry = codes.pop(code, None)

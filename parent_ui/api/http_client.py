@@ -142,7 +142,8 @@ class LiveRemoteBridge:
             accepted_at=float(res.get("issued_at") or time.time()),
             status=status,
         )
-        self.notify(f"Đã gửi lệnh {cmd_type} tới thiết bị {device_id}.")
+        label_vi = "khóa thiết bị" if lock else "mở khóa thiết bị"
+        self.notify(f"Đã gửi yêu cầu {label_vi}.")
 
     def send_extra_command(self, device_id: str, cmd_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         res = self.client.send_command(device_id, cmd_type, payload or {})
@@ -152,7 +153,14 @@ class LiveRemoteBridge:
             accepted_at=float(res.get("issued_at") or time.time()),
             status=CommandStatus.ACCEPTED if res.get("delivered_ws") else CommandStatus.WAITING,
         )
-        self.notify(f"Đã gửi lệnh {cmd_type} tới thiết bị {device_id}.")
+        friendly = {
+            "LOCK": "khóa thiết bị",
+            "UNLOCK": "mở khóa thiết bị",
+            "ADD_TIME": "cộng thêm thời gian",
+            "WIPE_LOCAL_DATA": "xóa lịch sử hoạt động",
+        }.get(str(cmd_type).upper())
+        if friendly:
+            self.notify(f"Đã gửi yêu cầu {friendly}.")
         return res
 
     def refresh_device_commands(self, device_id: str) -> list[dict[str, Any]]:
@@ -583,6 +591,7 @@ class HttpClient:
                 status=str(t.get("status") or "PENDING"),
                 created_at=int(t.get("created_at") or 0),
                 completed_at=int(t["completed_at"]) if t.get("completed_at") is not None else None,
+                child_done_at=int(t["child_done_at"]) if t.get("child_done_at") is not None else None,
             )
             for t in resp.json().get("tasks", [])
         ]
@@ -602,6 +611,7 @@ class HttpClient:
             status=str(t.get("status") or "PENDING"),
             created_at=int(t.get("created_at") or 0),
             completed_at=None,
+            child_done_at=None,
         )
 
     def complete_task(self, task_id: int) -> dict[str, Any]:
@@ -610,6 +620,14 @@ class HttpClient:
 
     def delete_task(self, task_id: int) -> dict[str, Any]:
         resp = self._request("DELETE", f"/api/v1/web/tasks/{int(task_id)}")
+        return resp.json()
+
+    def list_child_apps(self, child_id: int) -> list[dict[str, Any]]:
+        resp = self._request("GET", f"/api/v1/web/children/{int(child_id)}/apps")
+        return list(resp.json().get("apps", []))
+
+    def refresh_child_apps(self, child_id: int) -> dict[str, Any]:
+        resp = self._request("POST", f"/api/v1/web/children/{int(child_id)}/apps/refresh")
         return resp.json()
 
     def revoke(self, device_id: str) -> None:

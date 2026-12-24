@@ -12,9 +12,14 @@ class HomePage(QWidget):
         super().__init__()
         self.client = client
         self.setFixedSize(736, 680)
-        self.welcome = label(self, self._greeting_text(), "welcome", 32, 27, 580, 34)
+        self.welcome = label(self, self._greeting_text(), "welcome", 32, 27, 440, 34)
         self.subtitle = label(self, "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé.",
-                              "subtitle", 32, 61, 600, 22)
+                              "subtitle", 32, 61, 460, 22)
+        self.tasks_btn = QPushButton("★ Nhiệm vụ thưởng giờ", self)
+        self.tasks_btn.setObjectName("request")
+        self.tasks_btn.setGeometry(480, 33, 168, 36)
+        self.tasks_btn.setCursor(Qt.PointingHandCursor)
+        self.tasks_btn.hide()
         self.avatar = Picture(self, "avatar", 660, 30, 44)
 
         grid = QGridLayout(self)
@@ -50,6 +55,8 @@ class HomePage(QWidget):
         self.summary = label(budget, "", "summary", 20, 273, 222, 20)
         client.changed.connect(self.refresh)
         client.state_changed.connect(self.refresh)
+        if hasattr(client, "tasks_changed"):
+            client.tasks_changed.connect(self._refresh_tasks_button)
         self.refresh()
 
         schedule = Card("Lịch sử dụng hôm nay", 672, 190)
@@ -104,6 +111,16 @@ class HomePage(QWidget):
             return f"Chào {raw_name}! 👋"
         return "Chào em! 👋"
 
+    def _refresh_tasks_button(self):
+        unpaired = self._is_unpaired()
+        if unpaired or not getattr(self.client, "is_live", False):
+            self.tasks_btn.hide()
+            return
+        tasks = list(getattr(self.client, "reward_tasks", []) or [])
+        active_cnt = sum(1 for t in tasks if str(t.get("status") or "").upper() in ("PENDING", "CHILD_DONE"))
+        self.tasks_btn.setText(f"★ Nhiệm vụ ({active_cnt})" if active_cnt > 0 else "★ Nhiệm vụ")
+        self.tasks_btn.show()
+
     def _refresh_greeting(self):
         unpaired = self._is_unpaired()
         self.welcome.setText(self._greeting_text())
@@ -113,6 +130,7 @@ class HomePage(QWidget):
             else "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé."
         )
         self.avatar.set_neutral(unpaired)
+        self._refresh_tasks_button()
 
     def refresh(self):
         self._refresh_greeting()

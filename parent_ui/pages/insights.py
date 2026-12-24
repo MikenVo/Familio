@@ -6,7 +6,7 @@ from time import time
 
 from PySide6.QtGui import QTextDocument
 from PySide6.QtPrintSupport import QPrinter
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QPlainTextEdit, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QMenu, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
 from parent_ui.components.dialog import ParentioDialog
 from parent_ui.components.usage_chart import UsageChart
@@ -17,7 +17,7 @@ from parent_ui.pages.policy import action, panel
 from parent_ui.services.overview import duration
 from parent_ui.services.reports import action_name, changes, filtered, sanitized, stamp
 
-TITLES = {6:"Báo cáo tuần",7:"Nhật ký kiểm toán",8:"Sự kiện bảo mật",9:"Bảo mật tài khoản"}
+TITLES = {4: "Báo cáo", 6: "Báo cáo", 7: "Lịch sử thay đổi", 8: "Thông báo", 9: "Cài đặt tài khoản"}
 
 
 class Insights(QWidget):
@@ -60,25 +60,25 @@ class Insights(QWidget):
         self.body.addWidget(self.content)
         layout = QVBoxLayout(self.content)
         layout.setContentsMargins(0,0,0,0)
-        if self.index in (6,7):
+        if self.index in (4, 6, 7):
             profiles = self.family.profiles
             names = [p.name for p in profiles]
             if self.index == 7:
                 names.append("Tài khoản phụ huynh")
             if names:
-                current = next((i for i,p in enumerate(profiles) if p.child_id == self.family.child_id),0)
+                current = next((i for i, p in enumerate(profiles) if p.child_id == self.family.child_id), 0)
                 def choose(i):
                     self.account_scope = i == len(profiles)
                     self.page_num = 0
                     if not self.account_scope:
                         self.family.choose(i)
                     self.render()
-                self.pick(layout,names,len(profiles) if self.account_scope else current,choose)
+                self.pick(layout, names, len(profiles) if self.account_scope else current, choose)
         try:
             if self.error_mode:
                 raise ApiError(self.error_mode)
             self.client.family()
-            if self.index == 6:
+            if self.index in (4, 6):
                 self.statistics(layout)
             elif self.index == 7:
                 self.audit(layout)
@@ -120,77 +120,69 @@ class Insights(QWidget):
                 self.dash.remote.selected[cid] = ids[i]
             self.set_filter("device_filter",bool(i))
         self.pick(layout,["Tất cả thiết bị",*[d.device_name for d in devices]],ids.index(selected),choose)
-        report = self.client.usage(cid,self.previous,selected)
-        period_suffix = "" if is_live else "   ·   Tuần lịch Demo"
-        layout.addWidget(label(f"{report.start:%d/%m/%Y} – {report.start+timedelta(days=6):%d/%m/%Y}   ·   UTC+7{period_suffix}"))
+        report = self.client.usage(cid, self.previous, selected)
+        layout.addWidget(label(f"Kỳ báo cáo: {report.start:%d/%m/%Y} – {report.start + timedelta(days=6):%d/%m/%Y}", "note"))
         measured = report.measured
         cards = QHBoxLayout()
         layout.addLayout(cards)
-        for title,text in (("Tổng thời gian",duration(sum(measured)) if measured else "Chưa đồng bộ"),
-                           ("Trung bình ngày có dữ liệu",duration(round(sum(measured)/len(measured))) if measured else "Chưa có dữ liệu")):
-            panel(cards,title).addWidget(label(text,"value"))
-        body = panel(layout,f"Thời gian theo ngày · {len(measured)}/7 ngày có dữ liệu")
+        for title, text in (
+            ("Tổng 7 ngày", duration(sum(measured)) if measured else "0 phút"),
+            ("Trung bình mỗi ngày", duration(round(sum(measured) / len(measured))) if measured else "0 phút"),
+        ):
+            panel(cards, title).addWidget(label(text, "value"))
+        body = panel(layout, "Thời gian dùng máy theo ngày")
         chart = UsageChart()
         chart.display(report)
         body.addWidget(chart)
-        body.addWidget(label("Đơn vị: phút   ·   Dấu — biểu thị ngày chưa có dữ liệu.","note"))
-        body = panel(layout,"Thời gian theo danh mục")
-        groups = self.dash.policies.get(cid).saved.data["app_control"].get("group_budgets",[])
-        known = {g["group_id"] for g in groups}
-        for key,minutes in sorted(report.groups.items()):
-            name = {"study":"Học tập","games":"Trò chơi"}.get(key,key)
-            text = f"{name} ({key})" if name != key else name
-            body.addWidget(label(text + (" · Lịch sử" if key not in known else "") + " · "+duration(minutes)))
-            bar = QProgressBar()
-            bar.setRange(0,max(1,*report.groups.values()))
-            bar.setValue(minutes)
-            bar.setTextVisible(False)
-            palette = ("#6366F1","#0D9488","#B45309","#7C3AED")
-            color = palette[sha256(key.encode()).digest()[0]%len(palette)]
-            bar.setStyleSheet(f"QProgressBar {{height:6px; border:none; background:#EEF2FF}} QProgressBar::chunk {{background:{color}}}")
-            body.addWidget(bar)
-        if not report.groups:
-            body.addWidget(label("Chưa có số liệu theo danh mục."))
-        body = panel(layout,"Thời gian theo thiết bị")
-        names = {d.device_id:d.device_name for d in devices}
-        for key,minutes in report.devices.items():
-            body.addWidget(label(f"{names.get(key,key)} · {duration(minutes)}"))
-        if not report.devices:
-            body.addWidget(label("Chưa có dữ liệu thiết bị."))
-        body = panel(layout,"Top 10 ứng dụng thường dùng")
-        for (app,key,group),minutes in sorted(report.apps.items(),key=lambda x:-x[1])[:10]:
-            body.addWidget(label(f"{app} · {names.get(key,key)} · {group or 'Chưa xác định nhóm'} · {duration(minutes)}"))
+        body.addWidget(label("Đơn vị: phút", "note"))
+        body = panel(layout, "Ứng dụng dùng nhiều")
+        names = {d.device_id: d.device_name for d in devices}
+        for (app, _key, _group), minutes in sorted(report.apps.items(), key=lambda x: -x[1])[:10]:
+            clean_app = str(app).removesuffix(".exe")
+            body.addWidget(label(f"{clean_app} · {duration(minutes)}"))
         if not report.apps:
-            body.addWidget(label("Chưa có dữ liệu ứng dụng."))
+            body.addWidget(label("Chưa có dữ liệu ứng dụng.", "note"))
 
-        body = panel(layout, "Top 10 tên miền truy cập")
+        body = panel(layout, "Trang web truy cập nhiều")
         for row in (getattr(report, "domains", None) or [])[:10]:
             subj = str(row.get("subject") or "")
             cnt = int(row.get("count") or 0)
-            body.addWidget(label(f"{subj} · {cnt} lượt truy vấn"))
+            body.addWidget(label(f"{subj} · {cnt} lượt"))
         if not getattr(report, "domains", None):
-            body.addWidget(label("Chưa có dữ liệu tên miền."))
+            body.addWidget(label("Chưa có dữ liệu trang web.", "note"))
 
         blk = getattr(report, "blocked_summary", None) or {}
         blk_app = int(blk.get("blocked_app", 0))
         blk_dom = int(blk.get("blocked_domain", 0))
         blk_tot = int(blk.get("total_blocked", blk_app + blk_dom))
-        body = panel(layout, "Thống kê số lần bị chặn")
-        body.addWidget(label(f"Tổng số lần bị chặn: {blk_tot}   ·   Ứng dụng: {blk_app}   ·   Trang web: {blk_dom}", "field"))
+        body = panel(layout, "Lượt đã chặn")
+        body.addWidget(label(f"Tổng: {blk_tot}   ·   Ứng dụng: {blk_app}   ·   Trang web: {blk_dom}", "field"))
 
         reqs = self.dash.remote.for_child(cid) if is_live else list(self.dash.remote.requests.values())
-        body = panel(layout, "Danh sách yêu cầu của trẻ")
-        for req in reqs[:10]:
-            r_txt = f" · Lý do: {req.reason}" if (req.reason or "").strip() else ""
-            body.addWidget(label(f"{stamp(req.created_at)} · +{req.minutes} phút · {req.status.value}{r_txt}"))
-        if not reqs:
-            body.addWidget(label("Chưa có yêu cầu nào của trẻ."))
 
+        # Friendly recent change history (ZERO IP addresses, ZERO raw JSON)
+        try:
+            recent_events = self.client.audit_events(cid)[:12]
+        except ApiError:
+            recent_events = ()
+        hist_panel = panel(layout, "Lịch sử thay đổi gần đây")
+        if not recent_events:
+            hist_panel.addWidget(label("Chưa có thay đổi nào được ghi nhận.", "note"))
+        for ev in recent_events:
+            who = "Máy bé" if getattr(ev, "role", "") in ("child", "device") else "Phụ huynh"
+            hist_panel.addWidget(label(f"{action_name(ev)}   ·   {who}   ·   {stamp(ev.timestamp)}"))
+
+        # Single "Xuất ▾" dropdown button (CSV / PDF)
         tools = QHBoxLayout()
         layout.addLayout(tools)
-        action(tools, "Xuất báo cáo CSV", lambda: self.export_csv(cid))
-        action(tools, "Xuất báo cáo PDF", lambda: self.export_pdf(cid, report, reqs))
-        action(tools, "Xóa toàn bộ dữ liệu trẻ (F3)", lambda: self.wipe_data(cid), "danger")
+        export_btn = QPushButton("Xuất ▾")
+        export_btn.setProperty("variant", "primary")
+        export_menu = QMenu(export_btn)
+        export_menu.addAction("Xuất bảng tính (CSV)", lambda: self.export_csv(cid))
+        export_menu.addAction("Lưu / In PDF", lambda: self.export_pdf(cid, report, reqs))
+        export_btn.setMenu(export_menu)
+        tools.addWidget(export_btn)
+        tools.addStretch()
 
     def export_csv(self, cid):
         try:
@@ -266,9 +258,9 @@ class Insights(QWidget):
         from parent_ui.components.dialog import ConfirmDialog
         if not ConfirmDialog.ask(
             self,
-            "Xóa toàn bộ dữ liệu trẻ (F3)",
-            "Xóa toàn bộ sự kiện hoạt động của trẻ trên máy chủ và gửi lệnh WIPE_LOCAL_DATA xuống thiết bị?",
-            "Xóa dữ liệu",
+            "Xóa lịch sử hoạt động của bé",
+            "Xóa toàn bộ lịch sử hoạt động của bé trên hệ thống và máy trẻ (không làm mất kết nối ghép đôi)?",
+            "Xóa lịch sử",
         ):
             return
         try:
@@ -329,18 +321,17 @@ class Insights(QWidget):
         form.finished.connect(form.deleteLater)
         return form
 
-    def detail(self,event):
-        form = self.form("Chi tiết nhật ký")
-        form.body.addWidget(label(f"{event.action} · {stamp(event.timestamp)} UTC+7\n{event.actor} · {event.role} · {event.target}\nIP: {event.ip or 'Chưa cung cấp'}"))
-        old,new = sanitized(event.old_value),sanitized(event.new_value)
-        sections = (("Thay đổi", "\n".join(changes(old,new)) or "Không có thay đổi hiển thị"),
-                    ("Trước",json.dumps(old,ensure_ascii=False,indent=2)),("Sau",json.dumps(new,ensure_ascii=False,indent=2)))
+    def detail(self, event):
+        form = self.form("Chi tiết thay đổi")
+        who = "Máy bé" if getattr(event, "role", "") in ("child", "device") else "Phụ huynh"
+        form.body.addWidget(label(f"{action_name(event)} · {stamp(event.timestamp)}\nNgười thực hiện: {who}"))
+        old, new = sanitized(event.old_value), sanitized(event.new_value)
+        summary_lines = "\n".join(changes(old, new)) or "Không có thay đổi chi tiết."
         view = QPlainTextEdit(readOnly=True)
-        self.pick(form.body,[name for name,_ in sections],0,lambda i:view.setPlainText(sections[i][1]))
         view.setStyleSheet("QPlainTextEdit { background: #EEF2FF; color: #1E293B; border: 1px solid #E2E8F0; border-radius: 10px; padding: 10px; }")
-        view.setPlainText(sections[0][1])
+        view.setPlainText(summary_lines)
         form.body.addWidget(view)
-        action(form.body,"Đóng",form.accept)
+        action(form.body, "Đóng", form.accept)
         form.open()
 
     def security(self,layout):
@@ -369,18 +360,18 @@ class Insights(QWidget):
 
     def account(self, layout):
         session = self.dash.session
-        body = panel(layout,"Phiên hiện tại")
-        body.addWidget(label(f"{session.full_name} · {session.email}\nVai trò: {session.role}\nHết hạn {stamp(session.expires_at)} UTC+7"))
-        action(body,"Đăng xuất",self.dash.logout.emit)
-        body = panel(layout,"Bảo vệ đăng nhập")
-        body.addWidget(label("Khóa 15 phút sau 5 lần sai. Khi bị khóa, màn hình đăng nhập hiển thị thời gian chờ do client trả về."))
-        if getattr(self.client, "is_live", False):
-            action(body,"Đổi mật khẩu",self.password)
-        elif session.email in self.client.accounts:
-            action(body,"Đổi mật khẩu Demo",self.password)
-        else:
-            body.addWidget(label("Đổi mật khẩu Demo dành cho tài khoản đã tạo qua Thiết lập."))
-        body.addWidget(label("Danh sách các phiên khác và xác thực hai bước chưa có API."))
+        cid = self.family.child_id
+        if cid is not None:
+            priv = panel(layout, "Quyền riêng tư dữ liệu")
+            priv.addWidget(label("Lịch sử hoạt động tự động xóa sau 90 ngày. Bạn có thể xóa ngay lịch sử hoạt động của bé đang chọn.", "note"))
+            action(priv, "Xóa toàn bộ lịch sử của bé", lambda: self.wipe_data(cid), "danger")
+        body = panel(layout, "Tài khoản phụ huynh")
+        body.addWidget(label(f"{session.full_name} · {session.email}"))
+        btn_row = QHBoxLayout()
+        body.addLayout(btn_row)
+        if getattr(self.client, "is_live", False) or session.email in self.client.accounts:
+            action(btn_row, "Đổi mật khẩu", self.password, "primary")
+        action(btn_row, "Đăng xuất", self.dash.logout.emit, "danger")
 
     def password(self):
         form = self.form("Đổi mật khẩu" if getattr(self.client, "is_live", False) else "Đổi mật khẩu Demo")

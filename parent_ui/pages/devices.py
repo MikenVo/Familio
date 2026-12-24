@@ -18,12 +18,10 @@ from parent_ui.models import ApiError, DeviceStatus
 
 
 def details(device):
-    def flag(value):
-        return "Chưa có dữ liệu" if value is None else ("Bật" if value else "Tắt")
-    return (f"{device.os_version}   ·   Agent {device.agent_version}\n"
-            f"{device.connection.value}   ·   Heartbeat {device.heartbeat}\n"
-            f"Đã sử dụng {device.quota_used_sec//60} phút\n"
-            f"Tray UI: {flag(device.tray_ui_alive)}   ·   Fail-open: {flag(device.fail_open_active)}")
+    return (
+        f"{device.connection.value}   ·   Cập nhật gần nhất: {device.heartbeat}\n"
+        f"Đã sử dụng hôm nay: {device.quota_used_sec // 60} phút"
+    )
 
 
 class Devices(QWidget):
@@ -37,8 +35,8 @@ class Devices(QWidget):
         self.dialog = None
         self.compact = True
         body = QVBoxLayout(self)
-        body.addWidget(label("Quản lý thiết bị", "title"))
-        body.addWidget(label("Theo dõi kết nối và chính sách trên thiết bị của các con."))
+        body.addWidget(label("Hồ sơ bé & Thiết bị", "section"))
+        body.addWidget(label("Quản lý hồ sơ con và các thiết bị đã ghép đôi.", "note"))
         self.notice = label("")
         body.addWidget(self.notice)
         self.panel = QVBoxLayout()
@@ -134,7 +132,7 @@ class Devices(QWidget):
             grid = QGridLayout(table)
             grid.setContentsMargins(16, 16, 16, 16)
             grid.setSpacing(12)
-            for col, title in enumerate(("Thiết bị", "Hệ điều hành", "Trạng thái", "Heartbeat", "Thao tác")):
+            for col, title in enumerate(("Thiết bị", "Hệ điều hành", "Trạng thái", "Cập nhật gần nhất", "Thao tác")):
                 grid.addWidget(label(title, "field"), 0, col)
             for row, device in enumerate(devices, start=1):
                 host_note = f"\n({device.hostname})" if getattr(device, "hostname", "") and device.hostname != device.device_name else ""

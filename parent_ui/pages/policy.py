@@ -41,12 +41,12 @@ class PolicyPage(QWidget):
         super().__init__(objectName="page")
         self.family, self.state = family, state
         self.schedule = schedule
-        self.keys = ("weekly_schedule",) if schedule else ("daily_quota_min", "app_control")
+        self.keys = ("daily_quota_min", "weekly_schedule", "app_control") if schedule else ("daily_quota_min", "app_control")
         self.expired, self.on_saved = expired, on_saved
         self.child_id = None
         self.content = None
         self.body = QVBoxLayout(self)
-        self.body.addWidget(label("Lịch sử dụng" if schedule else "Hạn mức thời gian", "title"))
+        self.body.addWidget(label("Lịch" if schedule else "Hạn mức thời gian", "title"))
         self.notice = label("", "caption")
         self.body.addWidget(self.notice)
         self.toast = QTimer(self, interval=6000, singleShot=True)
@@ -94,6 +94,7 @@ class PolicyPage(QWidget):
             self.feedback("Đã giữ bản nháp chưa lưu của hồ sơ trước.")
         self.history = []
         if self.schedule:
+            self.build_limits(layout)
             self.build_schedule(layout)
         else:
             self.build_limits(layout)
@@ -169,8 +170,8 @@ class PolicyPage(QWidget):
         self.changed()
 
     def build_schedule(self, layout):
-        body = panel(layout, "Lịch tuần · UTC+7")
-        body.addWidget(label("Mỗi ô là 30 phút. Xanh: cho phép · Xám: hạn chế. Nhấn hoặc kéo để đổi lịch."))
+        body = panel(layout, "Khung giờ được phép dùng máy")
+        body.addWidget(label("Mỗi ô là 30 phút. Xanh: cho phép · Xám: khóa. Nhấn hoặc kéo để đổi."))
         self.grid = ScheduleGrid(self.draft.values["weekly_schedule"])
         body.addWidget(self.grid)
         self.previous = deepcopy(self.grid.week)
@@ -200,7 +201,7 @@ class PolicyPage(QWidget):
         self.changed()
 
     def fill(self, value, whole=False):
-        if whole and not self.ask("Thay đổi toàn bộ 336 ô trong bản nháp? Hãy lưu chính sách để gửi thay đổi. Máy trẻ chỉ áp dụng sau khi Agent nhận chính sách."):
+        if whole and not self.ask("Áp dụng thay đổi này cho cả 7 ngày trong tuần?"):
             return
         for day in (range(7) if whole else (self.day,)):
             self.grid.week[day][:] = [value]*48
@@ -222,27 +223,30 @@ class PolicyPage(QWidget):
     def changed(self):
         patch = self.draft.changes(self.keys)
         detail = self.diff()
-        is_live = bool(getattr(self.state.client, "is_live", False))
         if patch:
-            header = f"Phiên bản {self.draft.saved.version} · Có thay đổi chưa lưu"
-        elif is_live:
-            header = f"Đã lưu · Phiên bản {self.draft.saved.version}"
+            header = "Có thay đổi chưa lưu"
         else:
-            header = f"Phiên bản {self.draft.saved.version} · Đã lưu trong Demo"
-        self.status.setText(f"{header}\n{detail}")
+            header = "Đã lưu thay đổi"
+        self.status.setText(f"{header}\n{detail}" if detail else header)
         self.save_button.setEnabled(bool(patch) and not self.job.isActive())
 
     def diff(self):
         before, after = self.draft.saved.data, self.draft.values
+        lines = []
+        for k, name in (("weekday", "Ngày thường"), ("weekend", "Cuối tuần")):
+            if before["daily_quota_min"][k] != after["daily_quota_min"][k]:
+                lines.append(f"{name}: {duration(before['daily_quota_min'][k])} → {duration(after['daily_quota_min'][k])}")
         if self.schedule:
             week = after["weekly_schedule"]
-            count = sum(x != y for a,b in zip(before["weekly_schedule"], week) for x,y in zip(a,b))
-            return f"{count} ô thay đổi · Tổng thời gian cho phép {duration(sum(map(sum,week))*30)}"
-        lines = []
-        for k, name in (("weekday","Ngày thường"), ("weekend","Cuối tuần")):
-            lines.append(f"{name}: {duration(before['daily_quota_min'][k])} → {duration(after['daily_quota_min'][k])}")
-        lines.extend(category_diff(before["app_control"].get("group_budgets", []),
-                                   after["app_control"].get("group_budgets", [])))
+            count = sum(x != y for a, b in zip(before["weekly_schedule"], week) for x, y in zip(a, b))
+            if count:
+                lines.append(f"Đổi {count} khung giờ · Tổng cho phép {duration(sum(map(sum, week)) * 30)}")
+        lines.extend(
+            category_diff(
+                before["app_control"].get("group_budgets", []),
+                after["app_control"].get("group_budgets", []),
+            )
+        )
         return "\n".join(lines)
 
     def ask(self, message):
@@ -274,10 +278,7 @@ class PolicyPage(QWidget):
             self.fail(error)
             return
         self.on_saved()
-        if getattr(self.state.client, "is_live", False):
-            self.feedback(f"Đã lưu · Phiên bản {self.draft.saved.version} và đã đẩy lệnh đồng bộ xuống thiết bị.")
-        else:
-            self.feedback("Đã lưu chính sách trong Demo. Chưa có xác nhận từ Agent.")
+        self.feedback("Đã lưu và áp dụng thay đổi mới cho máy bé.")
 
     def reload(self):
         if not self.ask("Tải phiên bản mới và bỏ các thay đổi chưa lưu của hồ sơ này?"):

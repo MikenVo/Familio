@@ -223,8 +223,20 @@ def init_db() -> None:
                 reward_min INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'PENDING',
                 created_at INTEGER NOT NULL,
+                child_done_at INTEGER,
                 completed_at INTEGER,
                 FOREIGN KEY (child_id) REFERENCES children(child_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS device_apps (
+                device_id TEXT NOT NULL,
+                child_id INTEGER NOT NULL,
+                exe_name TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                is_running INTEGER NOT NULL DEFAULT 0,
+                last_seen_at INTEGER NOT NULL,
+                PRIMARY KEY (device_id, exe_name),
+                FOREIGN KEY (device_id) REFERENCES devices(device_id) ON DELETE CASCADE
             );
             """
         )
@@ -243,6 +255,10 @@ def init_db() -> None:
         code_cols = {r["name"] for r in conn.execute("PRAGMA table_info(enroll_codes)").fetchall()}
         if "device_display_name" not in code_cols:
             conn.execute("ALTER TABLE enroll_codes ADD COLUMN device_display_name TEXT")
+
+        task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reward_tasks)").fetchall()}
+        if "child_done_at" not in task_cols:
+            conn.execute("ALTER TABLE reward_tasks ADD COLUMN child_done_at INTEGER")
 
 
 if __name__ == "__main__":

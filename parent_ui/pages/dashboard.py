@@ -1,5 +1,5 @@
 from PySide6.QtCore import QTimer, Signal, Qt
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
 from parent_ui.api.remote_demo import Notification, RequestStatus
 from parent_ui.api.ws_client import ParentWsClient
@@ -17,12 +17,13 @@ from parent_ui.services.overview import summary
 from parent_ui.models import ApiError, DeviceStatus
 
 ENTRIES = [
-    ("Tổng quan", "home_idle"), ("Quản lý thiết bị", "activity"),
-    ("Thời gian sử dụng", "time"), ("Lịch sử dụng", "calendar"),
-    ("Ứng dụng và website", "game"), ("Yêu cầu thêm giờ", "bell"),
-    ("Báo cáo thống kê", "study"), ("Nhật ký kiểm toán", "history"),
-    ("Sự kiện bảo mật", "lock"), ("Cài đặt", "settings"),
-    ("Điều khiển thiết bị", "lock"), ("Thông báo", "bell"),
+    ("Tổng quan", "home_idle"),
+    ("Lịch", "calendar"),
+    ("Lọc", "game"),
+    ("Yêu cầu", "bell"),
+    ("Báo cáo", "study"),
+    ("Thông báo", "bell"),
+    ("Cài đặt", "settings"),
 ]
 
 
@@ -37,16 +38,15 @@ class Dashboard(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.sidebar = Sidebar(ENTRIES, session)
-        self.request_badge = PendingBadge(self.sidebar.buttons[5])
-        self.security_badge = PendingBadge(self.sidebar.buttons[8])
-        self.notice_badge = PendingBadge(self.sidebar.buttons[11])
+        self.request_badge = PendingBadge(self.sidebar.buttons[3])
+        self.notice_badge = PendingBadge(self.sidebar.buttons[5])
         layout.addWidget(self.sidebar)
         content = self.content = QVBoxLayout()
         content.setContentsMargins(24, 24, 24, 24)
         layout.addLayout(content, 1)
         top = QHBoxLayout()
         self._is_live = bool(getattr(family.client, "is_live", False))
-        self.heading = label("KHÔNG GIAN PHỤ HUYNH" if self._is_live else "KHÔNG GIAN PHỤ HUYNH   ·   DEMO")
+        self.heading = label("FAMILIO" if self._is_live else "FAMILIO · DEMO")
         self.heading.setWordWrap(False)
         top.addWidget(self.heading)
         top.addStretch()
@@ -69,47 +69,64 @@ class Dashboard(QWidget):
         self.last_child = family.child_id
         self.remote = family.client.remote_demo()
         self.devices = Devices(family, self.remote)
-        self.remote_pages = {i: RemotePage(family,self.remote,ENTRIES[i][0]) for i in (5,10,11)}
+
+        # Stack index 0: Overview (inserted dynamically by build_overview)
+        self.overview = None
+        # Stack index 1: Lịch (unified Hạn mức + Lịch tuần)
+        self.schedule_page = PolicyPage(family, self.policies, True, self.devices.expired.emit, self.policy_saved)
+        self.editors = [self.schedule_page]
+        # Stack index 2: Lọc (Trang web | Ứng dụng)
+        self.categories = CategoryPage(family, self.policies, self.devices.expired.emit, self.policy_saved)
+        # Stack index 3: Yêu cầu (Xin thêm giờ + Nhiệm vụ thưởng giờ 2 chiều)
+        # Stack index 5: Thông báo (friendly notifications only)
+        self.remote_pages = {
+            3: RemotePage(family, self.remote, "Yêu cầu"),
+            5: RemotePage(family, self.remote, "Thông báo"),
+        }
         for page in self.remote_pages.values():
             page.changed.connect(self.update_remote)
             page.expired.connect(self.devices.expired.emit)
             family.selected.connect(page.render)
             family.changed.connect(page.render)
+
+        # Stack index 4: Báo cáo (with Xuất ▾ dropdown & friendly change history)
+        self.report_page = Insights(self, 4)
+        # Stack index 6: Cài đặt (Hồ sơ bé + Thiết bị + Quyền riêng tư + Đổi mật khẩu & Đăng xuất)
+        self.account_page = Insights(self, 9)
+        self.insights = {4: self.report_page, 6: self.account_page}
+
+        self.settings_container = QWidget(objectName="page")
+        settings_layout = QVBoxLayout(self.settings_container)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setSpacing(14)
+        settings_layout.addWidget(label("Cài đặt", "title"))
+        settings_layout.addWidget(self.devices)
+        settings_layout.addWidget(self.account_page)
+        settings_layout.addStretch()
+
         self.devices.control.connect(self.open_device)
-        self.overview = None
-        self.build_overview()
-        self.stack.addWidget(self.devices)
+
+        # Build stack in exact index order 0..6
+        self.build_overview()                           # 0
+        self.stack.addWidget(self.schedule_page)        # 1
+        self.stack.addWidget(self.categories)           # 2
+        self.stack.addWidget(self.remote_pages[3])      # 3
+        self.stack.addWidget(self.report_page)          # 4
+        self.stack.addWidget(self.remote_pages[5])      # 5
+        self.stack.addWidget(self.settings_container)   # 6
+
         family.changed.connect(self.build_overview)
         family.changed.connect(self.refresh_badges)
         family.selected.connect(self.sync_selection)
-        self.editors = [PolicyPage(family, self.policies, schedule, self.devices.expired.emit, self.policy_saved)
-                        for schedule in (False, True)]
-        for editor in self.editors:
-            self.stack.addWidget(editor)
         family.changed.connect(self.warn_switch)
         family.selected.connect(self.warn_switch)
-        self.categories = CategoryPage(family, self.policies, self.devices.expired.emit, self.policy_saved)
-        self.stack.addWidget(self.categories)
-        self.insights = {i:Insights(self,i) for i in (6,7,8,9)}
         family.selected.connect(self.refresh_insights)
         family.changed.connect(self.refresh_insights)
-        for i,(title, _) in enumerate(ENTRIES[5:],start=5):
-            if i in self.insights:
-                self.stack.addWidget(self.insights[i])
-                continue
-            if i in self.remote_pages:
-                self.stack.addWidget(self.remote_pages[i])
-                continue
-            page = QWidget(objectName="page")
-            body = QVBoxLayout(page)
-            body.addWidget(label(title, "title"))
-            body.addWidget(Card("Chưa triển khai", "Trang này sẽ được bổ sung sau P1."))
-            body.addStretch()
-            self.stack.addWidget(page)
+
         self.sidebar.selected.connect(self.menu.choose)
         self.menu.selected.connect(self.navigate)
         self.refresh_badges()
-        self.clock = QTimer(self,interval=500)
+        self.clock = QTimer(self, interval=500)
         self.clock.timeout.connect(self.tick)
         self.clock.start()
         self.toast = ParentToast(self)
@@ -132,6 +149,73 @@ class Dashboard(QWidget):
             self.fallback_poll.start()
         self.navigate(0)
 
+    def _overview_pause_and_emergency(self, page_layout, child_devices):
+        active_devs = [d for d in child_devices if d.connection != DeviceStatus.REVOKED]
+        if not active_devs:
+            return
+        target = active_devs[0]
+        dev_id = target.device_id
+        paused = dev_id in self.remote.pauses
+
+        # 1) Tạm nghỉ (placed ABOVE emergency controls)
+        pause_card = QFrame(objectName="card")
+        pl = QVBoxLayout(pause_card)
+        pl.setContentsMargins(17, 14, 17, 14)
+        pl.setSpacing(6)
+        pl.addWidget(label("Tạm nghỉ kiểm soát", "section"))
+        pl.addWidget(
+            label(
+                f"{target.device_name} · {self.remote.description(dev_id)}"
+                if paused
+                else "Tạm dừng đếm giờ, khóa máy và bộ lọc trong 2 giờ.",
+                "note",
+            )
+        )
+        pause_btn = button("Kết thúc tạm nghỉ ngay" if paused else "Tạm nghỉ 2 giờ", "outline" if paused else "primary")
+        def _toggle_pause():
+            try:
+                if paused:
+                    self.remote.end_pause(dev_id)
+                else:
+                    self.remote.pause(dev_id, 120)
+                self.update_remote()
+            except ApiError as err:
+                if err.code == "SESSION_EXPIRED":
+                    self.devices.expired.emit()
+        pause_btn.clicked.connect(_toggle_pause)
+        pl.addWidget(pause_btn)
+        page_layout.insertWidget(page_layout.count() - 1, pause_card)
+
+        # 2) Điều khiển khẩn cấp (pushed to the VERY BOTTOM)
+        emerg_card = QFrame(objectName="card")
+        el = QVBoxLayout(emerg_card)
+        el.setContentsMargins(17, 14, 17, 14)
+        el.setSpacing(6)
+        el.addWidget(label("Điều khiển khẩn cấp", "section"))
+        el.addWidget(label("Khóa nhanh, mở khóa hoặc cộng thêm 15 phút ngay lập tức.", "note"))
+        btn_row = QHBoxLayout()
+        el.addLayout(btn_row)
+
+        def _run_emerg(fn):
+            try:
+                fn()
+                self.update_remote()
+            except ApiError as err:
+                if err.code == "SESSION_EXPIRED":
+                    self.devices.expired.emit()
+
+        lock_btn = button("Khóa ngay", "danger")
+        lock_btn.clicked.connect(lambda: _run_emerg(lambda: self.remote.command(dev_id, True)))
+        unlock_btn = button("Mở khóa", "accept")
+        unlock_btn.clicked.connect(lambda: _run_emerg(lambda: self.remote.command(dev_id, False)))
+        btn_row.addWidget(lock_btn)
+        btn_row.addWidget(unlock_btn)
+        if hasattr(self.remote, "send_extra_command"):
+            add_btn = button("+15 phút", "outline")
+            add_btn.clicked.connect(lambda: _run_emerg(lambda: self.remote.send_extra_command(dev_id, "ADD_TIME", {"minutes": 15})))
+            btn_row.addWidget(add_btn)
+        page_layout.insertWidget(page_layout.count() - 1, emerg_card)
+
     def build_overview(self):
         index = self.stack.currentIndex()
         if self.overview:
@@ -141,7 +225,7 @@ class Dashboard(QWidget):
         if rows:
             page = Overview(self.session, rows)
             page.control.connect(self.quick_control)
-            page.decision.connect(self.remote_pages[5].decide)
+            page.decision.connect(self.remote_pages[3].decide)
             page.navigate.connect(self.menu.choose)
             page.selector.selected.connect(self.family.choose)
             page.selector.choose(next((i for i, p in enumerate(self.family.profiles) if p.child_id == self.family.child_id), 0))
@@ -162,30 +246,44 @@ class Dashboard(QWidget):
         devices = [d for group in self.family.by_child.values() for d in group]
         if hasattr(self.remote, "sync_devices_pause"):
             self.remote.sync_devices_pause(devices)
-        online = sum(d.connection == DeviceStatus.ONLINE for d in devices)
-        offline = sum(d.connection == DeviceStatus.OFFLINE for d in devices)
-        stats = label(f"{len(rows)} hồ sơ trẻ   ·   {len(devices)} thiết bị   ·   {online} trực tuyến   ·   {offline} ngoại tuyến")
-        page.layout().insertWidget(2 if rows else 2, stats)
-        if rows:
-            recent = sorted(devices, key=lambda d: d.last_heartbeat_at or 0, reverse=True)[:3]
-            names = {p.child_id: p.name for p in self.family.profiles}
-            items = [f"{d.device_name} · {names.get(d.child_id, '')} · {d.heartbeat} · {self.remote.description(d.device_id)}" for d in recent]
-            page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị gần đây", "\n".join(items) or "Chưa có thiết bị"))
-            history = sorted(self.remote.requests.values(), key=lambda r: r.created_at, reverse=True)[:3]
-            def _req_line(r):
-                reason_part = f" · {r.reason}" if (r.reason or "").strip() else ""
-                return f"{names.get(r.child_id, r.child_id)} · +{r.minutes} phút · {r.status.value}{reason_part}"
-            page.layout().insertWidget(page.layout().count()-1, Card("Yêu cầu gần đây", "\n".join(
-                _req_line(r) for r in history) or "Chưa có yêu cầu"))
-            active = [f"{d.device_name} · {names.get(d.child_id, '')} · {self.remote.description(d.device_id)}" for d in devices
-                      if self.remote.locked.get(d.device_id) or d.device_id in self.remote.pauses]
-            if active:
-                page.layout().insertWidget(page.layout().count()-1, Card("Thiết bị đang khóa hoặc tạm nghỉ", "\n".join(active)))
-        quick = button("Thêm thiết bị", "outline" if rows else "primary")
+        quick = button("+ Thêm thiết bị", "outline" if rows else "primary")
         quick.clicked.connect(self.devices.enroll)
-        page.layout().insertWidget(3 if rows else 3, quick)
+        page.layout().insertWidget(2, quick)
+
+        if rows and self.family.child_id is not None:
+            # Compact Reward Tasks summary card -> jumps to Yêu cầu (index 3)
+            tasks = []
+            if hasattr(self.family.client, "list_tasks"):
+                try:
+                    tasks = self.family.client.list_tasks(self.family.child_id)
+                except ApiError:
+                    tasks = []
+            child_done_cnt = sum(1 for t in tasks if t.status == "CHILD_DONE")
+            pending_cnt = sum(1 for t in tasks if t.status == "PENDING")
+            parts = []
+            if child_done_cnt:
+                parts.append(f"{child_done_cnt} việc con vừa báo xong")
+            if pending_cnt:
+                parts.append(f"{pending_cnt} việc đang làm")
+            task_summary = " · ".join(parts) if parts else "Chưa có nhiệm vụ đang chờ."
+            task_card = QFrame(objectName="card")
+            tl = QHBoxLayout(task_card)
+            tl.setContentsMargins(17, 12, 17, 12)
+            tcol = QVBoxLayout()
+            tcol.addWidget(label("Nhiệm vụ thưởng giờ", "section"))
+            tcol.addWidget(label(task_summary, "note"))
+            tl.addLayout(tcol, 1)
+            jump_btn = button("Xem chi tiết →", "primary" if child_done_cnt else "outline")
+            jump_btn.clicked.connect(lambda: self.menu.choose(3))
+            tl.addWidget(jump_btn)
+            page.layout().insertWidget(page.layout().count() - 1, task_card)
+
+            # Tạm nghỉ (ABOVE) + Điều khiển khẩn cấp (VERY BOTTOM)
+            child_devs = self.family.by_child.get(self.family.child_id, [])
+            self._overview_pause_and_emergency(page.layout(), child_devs)
+
         self.stack.insertWidget(0, page)
-        self.stack.setCurrentIndex(max(0,index))
+        self.stack.setCurrentIndex(max(0, index))
         if rows:
             page.reflow(self.width() < 1040)
 
@@ -207,28 +305,27 @@ class Dashboard(QWidget):
         for editor in self.editors:
             editor.render()
 
-    def quick_control(self, title):
-        self.menu.choose(10)
-        widget = self.remote_pages[10].quick_buttons.get(title)
-        if widget and widget.isEnabled():
-            widget.setFocus()
-            widget.click()
+    def quick_control(self, _title):
+        self.menu.choose(0)
 
     def open_device(self, key):
         self.remote.selected[self.family.child_id] = key
-        self.menu.choose(10)
+        self.menu.choose(0)
 
     def tick(self):
         if self.remote.tick():
             self.update_remote()
-        self.remote_pages[10].countdown()
 
     def refresh_badges(self):
-        pending = sum(r.status == RequestStatus.PENDING for r in self.remote.requests.values())
+        pending_reqs = sum(r.status == RequestStatus.PENDING for r in self.remote.requests.values())
+        child_done_tasks = 0
+        if self.family.child_id is not None and hasattr(self.family.client, "list_tasks"):
+            try:
+                child_done_tasks = sum(1 for t in self.family.client.list_tasks(self.family.child_id) if t.status == "CHILD_DONE")
+            except ApiError:
+                child_done_tasks = 0
         unread_all = sum(not n.read for n in self.remote.notifications)
-        unread_sec = sum(not n.read and n.category == "security" for n in self.remote.notifications)
-        self.request_badge.set_count(pending)
-        self.security_badge.set_count(unread_sec)
+        self.request_badge.set_count(pending_reqs + child_done_tasks)
         self.notice_badge.set_count(unread_all)
 
     def _open_from_toast(self, index: int):
@@ -237,7 +334,8 @@ class Dashboard(QWidget):
             win.showNormal()
             win.raise_()
             win.activateWindow()
-        self.menu.choose(index)
+        if 0 <= index < len(ENTRIES):
+            self.menu.choose(index)
 
     def _on_ws_connection(self, connected: bool):
         self._ws_connected = bool(connected)
@@ -264,18 +362,31 @@ class Dashboard(QWidget):
         if not isinstance(ev, dict):
             return
         ev_type = str(ev.get("event") or "")
+        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+
+        # Suppress silent background sync ACKs and observed app refreshes from parent notifications
+        if (
+            data.get("silent") is True
+            or ev_type == "device_apps_updated"
+            or (ev_type == "command_ack" and str(data.get("command_type") or "").upper() in ("SYNC_POLICY", "REFRESH_APPS", "REWARD_TASK_CREATED"))
+        ):
+            if ev_type == "device_apps_updated" and self.stack.currentIndex() == 2:
+                self.categories.render()
+            return
+
         category = str(ev.get("category") or "activity")
-        title = str(ev.get("title") or "Thông báo từ thiết bị")
-        message = str(ev.get("message") or ev_type)
+        title = str(ev.get("title") or "Thông báo mới")
+        message = str(ev.get("message") or "")
         ts = float(ev.get("ts") or 0) or __import__("time").time()
         device_id = ev.get("device_id")
 
         note_cat = "security" if category == "security" or ev_type in ("clock_tamper", "uninstall_requested", "security_alert") else category
-        self.remote.notifications.insert(0, Notification(f"{title} — {message}", ts, category=note_cat))
+        note_text = f"{title} — {message}" if message else title
+        self.remote.notifications.insert(0, Notification(note_text, ts, category=note_cat))
         if len(self.remote.notifications) > 200:
             del self.remote.notifications[200:]
 
-        target_index = 5 if ev_type == "unlock_request" else (8 if note_cat == "security" else 11)
+        target_index = 3 if ev_type in ("unlock_request", "reward_task_child_done") else 5
         self.toast.show_notification(title, message, category=note_cat, target_index=target_index)
         QApplication.beep()
         self.tray_notify.emit(title, message)
@@ -340,10 +451,13 @@ class Dashboard(QWidget):
             self.insights[index].render()
         if index in self.remote_pages:
             self.remote_pages[index].render()
-        if index == 4:
+        if index == 2:
             self.categories.render()
-        if index in (2, 3):
-            self.editors[index-2].render()
+        if index == 1:
+            self.schedule_page.render()
+        if index == 6:
+            self.devices.render()
+            self.account_page.render()
         self.stack.setCurrentIndex(index)
         self.sidebar.buttons[index].setChecked(True)
 
@@ -351,10 +465,7 @@ class Dashboard(QWidget):
         wide = event.size().width() >= 850
         if isinstance(self.overview, Overview):
             self.overview.reflow(event.size().width() < 1040)
-        if self._is_live:
-            self.heading.setText("KHÔNG GIAN PHỤ HUYNH" if wide else "Parentio")
-        else:
-            self.heading.setText("KHÔNG GIAN PHỤ HUYNH   ·   DEMO" if wide else "Parentio   ·   DEMO")
+        self.heading.setText("FAMILIO" if self._is_live else "FAMILIO · DEMO")
         self.role.setVisible(wide)
         margin = 30 if wide else 16
         self.content.setContentsMargins(margin, 20, margin, 20)

@@ -1029,6 +1029,67 @@ class SyncClient:
         }
 
     # -------------------------------------------------------------------------
+    # Nhiệm vụ thưởng giờ 2 chiều & Báo cáo danh sách ứng dụng thân thiện
+    # -------------------------------------------------------------------------
+
+    def fetch_reward_tasks(self) -> list[dict[str, Any]]:
+        """Lấy danh sách nhiệm vụ thưởng giờ hiện tại của trẻ từ Server."""
+        try:
+            resp = self.auth_manager.request_with_auth("GET", "/api/v1/device/tasks")
+        except Exception as exc:
+            logger.debug("Không thể tải danh sách nhiệm vụ thưởng giờ: %s", exc)
+            return []
+        if resp.status_code == 200:
+            try:
+                body = resp.json()
+                tasks = body.get("tasks") if isinstance(body, dict) else None
+                if isinstance(tasks, list):
+                    return [t for t in tasks if isinstance(t, dict)]
+            except Exception:
+                return []
+        return []
+
+    def mark_reward_task_done(self, task_id: int) -> dict[str, Any]:
+        """Báo lên Server rằng bé đã hoàn thành nhiệm vụ (`PENDING -> CHILD_DONE`)."""
+        resp = self.auth_manager.request_with_auth(
+            "POST",
+            f"/api/v1/device/tasks/{int(task_id)}/child-done",
+        )
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+        if resp.status_code == 200 and isinstance(body, dict):
+            return {"ok": True, **body}
+        err_msg = (
+            str(body.get("message"))
+            if isinstance(body, dict) and body.get("message")
+            else f"Không thể báo hoàn thành nhiệm vụ (HTTP {resp.status_code})."
+        )
+        err_code = str(body.get("error_code") or "HTTP_ERROR") if isinstance(body, dict) else "HTTP_ERROR"
+        return {"ok": False, "code": err_code, "message": err_msg}
+
+    def report_observed_apps(self, apps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Gửi danh sách ứng dụng người dùng đang mở / vừa dùng lên Server (chỉ đọc, không sửa policy)."""
+        if apps is None:
+            if self.app_controller is not None and hasattr(self.app_controller, "collect_user_apps"):
+                apps = self.app_controller.collect_user_apps()
+            else:
+                apps = []
+        try:
+            resp = self.auth_manager.request_with_auth(
+                "POST",
+                "/api/v1/device/apps",
+                json={"apps": apps[:200]},
+            )
+            if resp.status_code == 200:
+                return {"ok": True, "reported": len(apps[:200])}
+            return {"ok": False, "status_code": resp.status_code}
+        except Exception as exc:
+            logger.debug("Không thể gửi danh sách ứng dụng lên Server: %s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    # -------------------------------------------------------------------------
     # Chu kỳ đồng bộ tổng hợp 1 vòng (Heartbeat -> Policy -> Events)
     # -------------------------------------------------------------------------
 
@@ -1092,6 +1153,11 @@ class SyncClient:
             }
 
         ev_res = self.flush_events()
+        try:
+            if self.app_controller is not None:
+                self.report_observed_apps()
+        except Exception as exc:
+            logger.debug("Bỏ qua lỗi gửi danh sách ứng dụng định kỳ: %s", exc)
         result: dict[str, Any] = {
             "heartbeat": hb_res,
             "policy": pol_res,

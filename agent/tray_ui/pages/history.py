@@ -59,8 +59,8 @@ class HistoryPage(RecordPage):
         self.details.setAccessibleName("Chi tiết thay đổi, chỉ xem")
         self.details.setCursor(Qt.ArrowCursor)
         self.fields = []
-        for title, x, y, width in (("Địa chỉ IP", 16, 10, 190), ("Giá trị trước", 216, 10, 200),
-                                   ("Giá trị mới", 426, 10, 190), ("Người thực hiện", 16, 74, 270),
+        for title, x, y, width in (("Loại thay đổi", 16, 10, 190), ("Trước khi đổi", 216, 10, 200),
+                                   ("Sau khi đổi", 426, 10, 190), ("Người thực hiện", 16, 74, 270),
                                    ("Thời điểm", 300, 74, 295)):
             label(self.details, title, "summary", x, y, width, 19)
             self.fields.append(label(self.details, "", "recordValue", x, y + 17, width, 22))
@@ -162,7 +162,7 @@ class HistoryPage(RecordPage):
             arrow[1].setVisible(expanded)
             if expanded:
                 self.details.move(24, y - 5)
-                values = (change.ip, change.before, change.after, change.actor,
+                values = (change.kind, change.before, change.after, change.actor,
                           change.when.strftime("%d/%m/%Y · %H:%M"))
                 for field, value in zip(self.fields, values):
                     field.setText(value)

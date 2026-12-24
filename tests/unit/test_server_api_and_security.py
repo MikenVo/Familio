@@ -25,6 +25,17 @@ import main as srv_main  # noqa: E402
 import seed as srv_seed  # noqa: E402
 
 
+def _reset_rate_limiter() -> None:
+    cur = getattr(srv_main.app, "middleware_stack", None)
+    visited = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        hits = getattr(cur, "_hits", None)
+        if isinstance(hits, dict):
+            hits.clear()
+        cur = getattr(cur, "app", None)
+
+
 @pytest.fixture()
 def server_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = tmp_path / "test_server.db"
@@ -34,7 +45,9 @@ def server_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     srv_db.DB_PATH = db_file
     srv_db.init_db()
     srv_seed.seed_demo_data()
+    _reset_rate_limiter()
     with TestClient(srv_main.app, base_url="https://testserver") as client:
+        _reset_rate_limiter()
         yield client
 
 
@@ -891,4 +904,140 @@ def test_19_seed_demo_mode_has_be_minh_and_demo_accounts(server_client: TestClie
     assert len(be_minh) == 1
     pol = server_client.get(f"/api/v1/web/children/{be_minh[0]['child_id']}/policy")
     assert pol.status_code == 200
+
+
+def test_20_two_way_reward_tasks_lifecycle_and_idor(server_client: TestClient) -> None:
+    """2-way reward tasks: pending -> child_done (IDOR-checked) -> completed + ADD_TIME command + audit logs."""
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+
+    # Create two children and enroll one device for each
+    c1 = _create_child(server_client, csrf, "Bé Bông")
+    c2 = _create_child(server_client, csrf, "Bé Bi")
+    d1 = _enroll_sample_device(server_client, csrf, c1, device_name="LAPTOP-BONG", fingerprint="1" * 64)
+    d2 = _enroll_sample_device(server_client, csrf, c2, device_name="LAPTOP-BI", fingerprint="2" * 64)
+    dev1_id, dev1_jwt = d1["device_id"], d1["access_token"]
+    dev2_jwt = d2["access_token"]
+    dev1_hdr = {"Authorization": f"Bearer {dev1_jwt}"}
+    dev2_hdr = {"Authorization": f"Bearer {dev2_jwt}"}
+
+    # 1. Parent creates task -> server dispatches REWARD_TASK_CREATED command to child's device
+    create_r = server_client.post(
+        f"/api/v1/web/children/{c1}/tasks",
+        json={"title": "Đọc xong 2 chương sách", "reward_min": 20},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert create_r.status_code in (200, 201), create_r.text
+    task_id = create_r.json()["task_id"]
+    assert create_r.json()["status"] == "PENDING"
+
+    cmds_after_create = server_client.get(f"/api/v1/web/devices/{dev1_id}/commands").json()["commands"]
+    assert any(c["type"] == "REWARD_TASK_CREATED" for c in cmds_after_create)
+
+    # 2. Child 1 fetches own tasks
+    dev_tasks = server_client.get("/api/v1/device/tasks", headers=dev1_hdr)
+    assert dev_tasks.status_code == 200
+    assert any(t["task_id"] == task_id and t["status"] == "PENDING" for t in dev_tasks.json()["tasks"])
+
+    # 3. IDOR check: Child 2's device CANNOT mark Child 1's task as child_done
+    idor = server_client.post(f"/api/v1/device/tasks/{task_id}/child-done", headers=dev2_hdr)
+    assert idor.status_code == 403
+
+    # 4. Child 1 marks task as child_done -> PENDING -> CHILD_DONE
+    done_r = server_client.post(f"/api/v1/device/tasks/{task_id}/child-done", headers=dev1_hdr)
+    assert done_r.status_code == 200, done_r.text
+    assert done_r.json()["status"] == "CHILD_DONE"
+    assert done_r.json()["child_done_at"] is not None
+
+    # 5. Parent confirms completion -> CHILD_DONE -> COMPLETED + dispatches ADD_TIME
+    comp_r = server_client.post(f"/api/v1/web/tasks/{task_id}/complete", headers={"X-CSRF-Token": csrf})
+    assert comp_r.status_code == 200, comp_r.text
+    comp_data = comp_r.json()
+    assert (comp_data.get("status") or (comp_data.get("task") or {}).get("status")) == "COMPLETED"
+    cmds_after_complete = server_client.get(f"/api/v1/web/devices/{dev1_id}/commands").json()["commands"]
+    assert any(c["type"] == "ADD_TIME" and c["payload"].get("minutes") == 20 for c in cmds_after_complete)
+
+    # Double completion blocked with 409
+    assert server_client.post(f"/api/v1/web/tasks/{task_id}/complete", headers={"X-CSRF-Token": csrf}).status_code == 409
+
+    # Audit logs contain CHILD_DONE_REWARD_TASK & COMPLETE_REWARD_TASK
+    actions = {a["action"] for a in server_client.get(f"/api/v1/web/children/{c1}/audit-logs").json()["audit_logs"]}
+    assert "CHILD_DONE_REWARD_TASK" in actions
+    assert "COMPLETE_REWARD_TASK" in actions
+
+
+def test_21_friendly_apps_reporting_and_child_cannot_edit_blocklist(server_client: TestClient) -> None:
+    """Device reports observed user apps; parent views/refreshes/blocks them; child/device cannot mutate policy."""
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    cid = _create_child(server_client, csrf, "Bé Sóc")
+    d = _enroll_sample_device(server_client, csrf, cid, device_name="LAPTOP-SOC", fingerprint="3" * 64)
+    dev_id, dev_jwt = d["device_id"], d["access_token"]
+    dev_hdr = {"Authorization": f"Bearer {dev_jwt}"}
+
+    # 1. Device reports observed apps
+    rep = server_client.post(
+        "/api/v1/device/apps",
+        json={
+            "apps": [
+                {"exe_name": "RobloxPlayerBeta.exe", "display_name": "Roblox", "is_running": True},
+                {"exe_name": "chrome.exe", "display_name": "Google Chrome", "is_running": True},
+            ]
+        },
+        headers=dev_hdr,
+    )
+    assert rep.status_code == 200, rep.text
+
+    # 2. Parent lists apps -> friendly names, not yet blocked
+    apps_before = server_client.get(f"/api/v1/web/children/{cid}/apps").json()["apps"]
+    by_exe = {a["exe_name"]: a for a in apps_before}
+    assert by_exe["robloxplayerbeta.exe"]["display_name"] == "Roblox"
+    assert by_exe["robloxplayerbeta.exe"]["blocked"] is False
+
+    # 3. Parent blocks Roblox via policy PUT -> apps endpoint reflects blocked=True
+    pol = server_client.get(f"/api/v1/web/children/{cid}/policy").json()
+    ac = dict(pol["app_control"])
+    ac["blocked_apps"] = ["robloxplayerbeta.exe"]
+    put_r = server_client.put(
+        f"/api/v1/web/children/{cid}/policy",
+        json={"expected_version": pol["policy_version"], "app_control": ac},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert put_r.status_code == 200, put_r.text
+
+    apps_after = server_client.get(f"/api/v1/web/children/{cid}/apps").json()["apps"]
+    by_exe_after = {a["exe_name"]: a for a in apps_after}
+    assert by_exe_after["robloxplayerbeta.exe"]["blocked"] is True
+    assert by_exe_after["chrome.exe"]["blocked"] is False
+
+    # 4. Parent triggers Refresh Apps -> dispatches REFRESH_APPS command
+    ref_r = server_client.post(f"/api/v1/web/children/{cid}/apps/refresh", headers={"X-CSRF-Token": csrf})
+    assert ref_r.status_code == 200
+    cmds = server_client.get(f"/api/v1/web/devices/{dev_id}/commands").json()["commands"]
+    assert any(c["type"] == "REFRESH_APPS" for c in cmds)
+
+    # 5. Security check: Child-view account CANNOT modify blocked_apps policy
+    _, child_csrf = _login(server_client, "child@familio.local", "FamilioChild@2026!")
+    forbid = server_client.put(
+        f"/api/v1/web/children/{cid}/policy",
+        json={"expected_version": put_r.json()["policy_version"], "app_control": {"mode": "BLOCKLIST", "blocked_apps": [], "allowed_apps": [], "group_budgets": []}},
+        headers={"X-CSRF-Token": child_csrf},
+    )
+    assert forbid.status_code == 403
+
+
+def test_22_command_ack_friendly_notifications_no_syn_ack_or_ip() -> None:
+    """Command ACK formatting uses friendly Vietnamese, marks background syncs silent, and never leaks SYN_ACK/SYNC_POLICY/IP."""
+    for bg_cmd in ("SYNC_POLICY", "REFRESH_APPS", "REWARD_TASK_CREATED"):
+        title, msg, silent = srv_main._format_friendly_command_ack(bg_cmd, "Laptop Bé An", "EXECUTED")
+        assert silent is True
+        combined = f"{title} {msg}"
+        for forbidden in ("SYNC_POLICY", "SYN_ACK", "SYN ->", "EXECUTED", "127.0.0.1"):
+            assert forbidden not in combined
+
+    title, msg, silent = srv_main._format_friendly_command_ack("LOCK", "Laptop Bé An", "EXECUTED")
+    assert silent is False
+    assert "Laptop Bé An" in msg
+    assert "khóa" in msg.lower()
+    for forbidden in ("LOCK", "SYN_ACK", "EXECUTED"):
+        assert forbidden not in f"{title} {msg}"
+
 

@@ -1,0 +1,176 @@
+"""Compact 2-way Reward Tasks dialog for Child Tray UI."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+class RewardTasksDialog(QDialog):
+    """Cửa sổ gọn để bé xem danh sách nhiệm vụ thưởng giờ và bấm 'Đã hoàn thành' báo về ba mẹ."""
+
+    def __init__(self, client, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.client = client
+        self.setWindowTitle("Familio · Nhiệm vụ thưởng giờ")
+        self.setMinimumWidth(460)
+        self.setMaximumHeight(540)
+        self.setStyleSheet(
+            """
+            QDialog { background-color: #F8FAFC; }
+            QFrame#taskItem {
+                background-color: #FFFFFF;
+                border: 1px solid #E2E8F0;
+                border-radius: 12px;
+            }
+            QLabel#dlgTitle { font-size: 16px; font-weight: 700; color: #0F172A; }
+            QLabel#dlgSub { font-size: 12.5px; color: #64748B; }
+            QLabel#taskTitle { font-size: 13.5px; font-weight: 600; color: #1E293B; }
+            QLabel#taskMeta { font-size: 12px; color: #6366F1; font-weight: 600; }
+            QLabel#badgeWaiting {
+                background-color: #FEF3C7; color: #B45309;
+                border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+            }
+            QLabel#badgeDone {
+                background-color: #DCFCE7; color: #15803D;
+                border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+            }
+            QPushButton#doneBtn {
+                background-color: #6366F1; color: #FFFFFF; border: none;
+                border-radius: 8px; padding: 6px 14px; font-size: 12.5px; font-weight: 600;
+            }
+            QPushButton#doneBtn:hover { background-color: #4F46E5; }
+            QPushButton#ghostBtn {
+                background-color: #FFFFFF; color: #334155; border: 1px solid #CBD5E1;
+                border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600;
+            }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        head_text = QVBoxLayout()
+        title_lbl = QLabel("Nhiệm vụ thưởng giờ")
+        title_lbl.setObjectName("dlgTitle")
+        sub_lbl = QLabel("Làm xong việc ba mẹ giao rồi bấm Đã hoàn thành để chờ cộng thêm giờ nhé.")
+        sub_lbl.setObjectName("dlgSub")
+        sub_lbl.setWordWrap(True)
+        head_text.addWidget(title_lbl)
+        head_text.addWidget(sub_lbl)
+        head.addLayout(head_text, 1)
+
+        refresh_btn = QPushButton("Làm mới")
+        refresh_btn.setObjectName("ghostBtn")
+        refresh_btn.setCursor(Qt.PointingHandCursor)
+        refresh_btn.clicked.connect(self._on_refresh)
+        head.addWidget(refresh_btn, 0, Qt.AlignTop)
+        root.addLayout(head)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.list_host = QWidget()
+        self.list_layout = QVBoxLayout(self.list_host)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setSpacing(8)
+        self.scroll.setWidget(self.list_host)
+        root.addWidget(self.scroll, 1)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch()
+        close_btn = QPushButton("Đóng")
+        close_btn.setObjectName("ghostBtn")
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.clicked.connect(self.accept)
+        close_row.addWidget(close_btn)
+        root.addLayout(close_row)
+
+        if hasattr(self.client, "tasks_changed"):
+            self.client.tasks_changed.connect(self.render_tasks)
+        self.render_tasks()
+
+    def _on_refresh(self) -> None:
+        if hasattr(self.client, "refresh_reward_tasks"):
+            self.client.refresh_reward_tasks()
+        self.render_tasks()
+
+    def _mark_done(self, task_id: int) -> None:
+        if hasattr(self.client, "mark_task_done"):
+            self.client.mark_task_done(task_id)
+
+    def render_tasks(self) -> None:
+        while self.list_layout.count():
+            item = self.list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+
+        tasks = list(getattr(self.client, "reward_tasks", []) or [])
+        if not tasks:
+            empty = QLabel("Hiện chưa có nhiệm vụ thưởng giờ nào từ ba mẹ.")
+            empty.setObjectName("dlgSub")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setContentsMargins(12, 32, 12, 32)
+            self.list_layout.addWidget(empty)
+            self.list_layout.addStretch()
+            return
+
+        for task in tasks:
+            tid = int(task.get("task_id") or 0)
+            title = str(task.get("title") or "").strip()
+            reward_min = int(task.get("reward_min") or 0)
+            status = str(task.get("status") or "PENDING").upper()
+
+            card = QFrame()
+            card.setObjectName("taskItem")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(14, 12, 14, 12)
+            row.setSpacing(10)
+
+            info = QVBoxLayout()
+            info.setSpacing(3)
+            t_lbl = QLabel(title or "Nhiệm vụ")
+            t_lbl.setObjectName("taskTitle")
+            t_lbl.setWordWrap(True)
+            m_lbl = QLabel(f"Thưởng +{reward_min} phút")
+            m_lbl.setObjectName("taskMeta")
+            info.addWidget(t_lbl)
+            info.addWidget(m_lbl)
+            row.addLayout(info, 1)
+
+            if status == "PENDING":
+                btn = QPushButton("Đã hoàn thành")
+                btn.setObjectName("doneBtn")
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.clicked.connect(lambda _checked=False, x=tid: self._mark_done(x))
+                row.addWidget(btn)
+            elif status == "CHILD_DONE":
+                badge = QLabel("Đang chờ ba mẹ xác nhận")
+                badge.setObjectName("badgeWaiting")
+                row.addWidget(badge)
+            else:
+                badge = QLabel("Đã thưởng giờ")
+                badge.setObjectName("badgeDone")
+                row.addWidget(badge)
+
+            self.list_layout.addWidget(card)
+        self.list_layout.addStretch()
+
+    def open_and_refresh(self) -> None:
+        self._on_refresh()
+        self.show()
+        self.raise_()
+        self.activateWindow()

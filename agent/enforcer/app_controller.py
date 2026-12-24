@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import winreg
@@ -82,6 +83,197 @@ SYSTEM_WHITELIST_EXES: frozenset[str] = frozenset({
 
 # Các PID hệ thống đặc biệt của Windows
 SYSTEM_PROTECTED_PIDS: frozenset[int] = frozenset({0, 4})
+
+# Tập tiến trình hệ thống/nền Windows bổ sung cần lọc khỏi danh sách ứng dụng thân thiện gửi cho phụ huynh
+NON_USER_BACKGROUND_EXES: frozenset[str] = SYSTEM_WHITELIST_EXES | frozenset({
+    "searchapp.exe",
+    "searchindexer.exe",
+    "taskhostw.exe",
+    "msmpeng.exe",
+    "mpdefendercoreservice.exe",
+    "securityhealthservice.exe",
+    "securityhealthsystray.exe",
+    "smartscreen.exe",
+    "lockapp.exe",
+    "logonui.exe",
+    "wmiprvse.exe",
+    "dashost.exe",
+    "lsaiso.exe",
+    "ntoskrnl.exe",
+    "werfault.exe",
+    "wudfhost.exe",
+    "msiexec.exe",
+    "trustedinstaller.exe",
+    "tiworker.exe",
+    "sppsvc.exe",
+    "vmmem",
+    "vmmemwsl",
+    "wslhost.exe",
+    "widgets.exe",
+    "widgetservice.exe",
+    "phoneexperiencehost.exe",
+    "onedrive.exe",
+    "nvcontainer.exe",
+    "nvdisplay.container.exe",
+    "igfxem.exe",
+    "rtkauduservice64.exe",
+    "realtek.exe",
+    "familio.exe",
+    "parentio.exe",
+    "uvicorn.exe",
+})
+
+# Bảng ánh xạ tên hiển thị thân thiện cho các ứng dụng & trò chơi phổ biến
+FRIENDLY_APP_NAMES: dict[str, str] = {
+    "chrome.exe": "Google Chrome",
+    "msedge.exe": "Microsoft Edge",
+    "firefox.exe": "Mozilla Firefox",
+    "brave.exe": "Brave",
+    "opera.exe": "Opera",
+    "coccoc.exe": "Cốc Cốc",
+    "browser.exe": "Cốc Cốc",
+    "robloxplayerbeta.exe": "Roblox",
+    "robloxplayerlauncher.exe": "Roblox",
+    "roblox.exe": "Roblox",
+    "robloxstudiobeta.exe": "Roblox Studio",
+    "minecraft.exe": "Minecraft",
+    "minecraftlauncher.exe": "Minecraft",
+    "javaw.exe": "Minecraft / Java",
+    "acs.exe": "Assetto Corsa",
+    "assettocorsa.exe": "Assetto Corsa",
+    "content manager.exe": "Assetto Corsa",
+    "valorant.exe": "Valorant",
+    "valorant-win64-shipping.exe": "Valorant",
+    "leagueclient.exe": "League of Legends",
+    "league of legends.exe": "League of Legends",
+    "genshinimpact.exe": "Genshin Impact",
+    "cs2.exe": "Counter-Strike 2",
+    "dota2.exe": "Dota 2",
+    "gta5.exe": "Grand Theft Auto V",
+    "steam.exe": "Steam",
+    "epicgameslauncher.exe": "Epic Games",
+    "discord.exe": "Discord",
+    "telegram.exe": "Telegram",
+    "zalo.exe": "Zalo",
+    "messenger.exe": "Messenger",
+    "spotify.exe": "Spotify",
+    "vlc.exe": "VLC Media Player",
+    "obs64.exe": "OBS Studio",
+    "capcut.exe": "CapCut",
+    "zoom.exe": "Zoom",
+    "teams.exe": "Microsoft Teams",
+    "ms-teams.exe": "Microsoft Teams",
+    "winword.exe": "Microsoft Word",
+    "excel.exe": "Microsoft Excel",
+    "powerpnt.exe": "Microsoft PowerPoint",
+    "onenote.exe": "Microsoft OneNote",
+    "notepad.exe": "Notepad",
+    "mspaint.exe": "Paint",
+    "calc.exe": "Calculator",
+    "calculatorapp.exe": "Calculator",
+    "photoshop.exe": "Adobe Photoshop",
+    "premiere.exe": "Adobe Premiere Pro",
+    "blender.exe": "Blender",
+    "anki.exe": "Anki",
+    "scratch.exe": "Scratch",
+}
+
+_SAFE_USER_WINDOWS_APPS: frozenset[str] = frozenset({
+    "mspaint.exe",
+    "notepad.exe",
+    "calc.exe",
+    "wordpad.exe",
+    "snippingtool.exe",
+})
+
+_PE_DESC_CACHE: dict[str, str] = {}
+_GENERIC_PE_NAMES: frozenset[str] = frozenset({
+    "application",
+    "host process",
+    "windows host process",
+    "microsoft® windows® operating system",
+    "windows operating system",
+    "bootstrapper",
+    "launcher",
+})
+
+
+def _read_pe_friendly_name(exe_path: str | None) -> str:
+    """Đọc FileDescription / ProductName từ metadata tệp .exe Windows (có cache an toàn)."""
+    if not exe_path or sys.platform != "win32":
+        return ""
+    norm = str(exe_path).strip()
+    if not norm:
+        return ""
+    if norm in _PE_DESC_CACHE:
+        return _PE_DESC_CACHE[norm]
+    resolved = ""
+    try:
+        import win32api  # type: ignore[import-untyped]
+
+        trans = win32api.GetFileVersionInfo(norm, r"\VarFileInfo\Translation")
+        if trans:
+            lang, cp = trans[0]
+            for field in ("FileDescription", "ProductName"):
+                val = win32api.GetFileVersionInfo(
+                    norm, rf"\StringFileInfo\{lang:04X}{cp:04X}\{field}"
+                )
+                if isinstance(val, str):
+                    clean = val.strip()
+                    if clean and clean.lower() not in _GENERIC_PE_NAMES and len(clean) <= 64:
+                        resolved = clean
+                        break
+    except Exception:
+        resolved = ""
+    _PE_DESC_CACHE[norm] = resolved
+    return resolved
+
+
+def resolve_friendly_app_name(exe_name: str, exe_path: str | None = None) -> str:
+    """Chuyển tên tệp `.exe` thành tên ứng dụng thân thiện (ưu tiên bảng chuẩn -> PE metadata -> chuẩn hóa tên)."""
+    clean_exe = str(exe_name or "").strip().lower()
+    if not clean_exe:
+        return ""
+    if clean_exe in FRIENDLY_APP_NAMES:
+        return FRIENDLY_APP_NAMES[clean_exe]
+    pe_name = _read_pe_friendly_name(exe_path)
+    if pe_name:
+        return pe_name
+    stem = clean_exe[:-4] if clean_exe.endswith(".exe") else clean_exe
+    stem = stem.replace("_", " ").replace("-", " ").strip()
+    return " ".join(w.capitalize() for w in stem.split()) or clean_exe
+
+
+def is_user_reportable_app(
+    *,
+    pid: int | None = None,
+    name: str | None = None,
+    exe_path: str | None = None,
+    agent_pid: int | None = None,
+) -> bool:
+    """
+    Chỉ giữ ứng dụng người dùng thực sự để báo cáo lên danh sách gạt công tắc của phụ huynh;
+    loại bỏ hoàn toàn tiến trình hệ thống Windows, dịch vụ nền và chính tiến trình Familio.
+    """
+    if is_system_whitelisted(pid=pid, name=name, exe_path=exe_path, agent_pid=agent_pid):
+        return False
+    clean_name = str(name or "").strip().lower()
+    if not clean_name or clean_name in NON_USER_BACKGROUND_EXES:
+        return False
+    if "familio" in clean_name or "parentio" in clean_name:
+        return False
+    if exe_path:
+        low_path = str(exe_path).replace("/", "\\").lower()
+        if "\\familio\\" in low_path and (low_path.endswith("python.exe") or low_path.endswith("pythonw.exe")):
+            return False
+        if (
+            "\\windows\\system32\\" in low_path
+            or "\\windows\\syswow64\\" in low_path
+            or "\\windows\\systemapps\\" in low_path
+            or "\\windows\\immersivecontrolpanel\\" in low_path
+        ) and clean_name not in _SAFE_USER_WINDOWS_APPS:
+            return False
+    return True
 
 
 def is_system_whitelisted(
@@ -747,6 +939,9 @@ class AppController:
 
         # Chống spam sự kiện blocked_app: (pid, app_key, reason) -> (last_reported_mono, proc_ref_id)
         self._blocked_spam_guard: dict[tuple[int, str, str], tuple[float, int]] = {}
+        # Cache ứng dụng người dùng vừa chạy gần đây (exe_name -> {exe_name, display_name, is_running, last_seen_at})
+        self._apps_lock = threading.Lock()
+        self._recent_user_apps: dict[str, dict[str, Any]] = {}
         self.scan_count: int = 0
 
         if saved_date != today_str and not clock_rolled_back:
@@ -796,6 +991,62 @@ class AppController:
         curr_mono = float(self.monotonic_fn()) if now_mono is None else float(now_mono)
         elapsed = max(0.0, curr_mono - start_mono)
         return max(0.0, float(g_cfg.grace_period_sec) - elapsed)
+
+    def collect_user_apps(self, now_ts: int | None = None) -> list[dict[str, Any]]:
+        """
+        Thu thập danh sách ứng dụng người dùng đang mở / vừa dùng gần đây (tên thân thiện + exe gốc),
+        tự động lọc bỏ tiến trình hệ thống Windows và chính tiến trình Familio để tránh chặn nhầm.
+        """
+        ts = int(now_ts if now_ts is not None else time.time())
+        cutoff = ts - 86400
+        running_now: dict[str, tuple[str, str | None]] = {}
+        try:
+            raw_iter = self.process_iter_fn()
+        except Exception:
+            raw_iter = []
+
+        for raw_proc in raw_iter:
+            try:
+                info = getattr(raw_proc, "info", None)
+                if isinstance(info, dict):
+                    pid_val = info.get("pid")
+                    p_name = info.get("name")
+                    p_exe = info.get("exe")
+                else:
+                    pid_val = getattr(raw_proc, "pid", None)
+                    p_name = raw_proc.name() if callable(getattr(raw_proc, "name", None)) else None
+                    try:
+                        p_exe = raw_proc.exe() if callable(getattr(raw_proc, "exe", None)) else None
+                    except Exception:
+                        p_exe = None
+                if not p_name:
+                    continue
+                if not is_user_reportable_app(pid=pid_val, name=str(p_name), exe_path=p_exe):
+                    continue
+                exe_low = str(p_name).strip().lower()
+                if exe_low not in running_now or (not running_now[exe_low][1] and p_exe):
+                    running_now[exe_low] = (str(p_name).strip(), str(p_exe) if p_exe else None)
+            except Exception:
+                continue
+
+        with self._apps_lock:
+            for item in self._recent_user_apps.values():
+                item["is_running"] = False
+            for exe_low, (_orig_name, exe_path) in running_now.items():
+                disp = resolve_friendly_app_name(exe_low, exe_path)
+                self._recent_user_apps[exe_low] = {
+                    "exe_name": exe_low,
+                    "display_name": disp,
+                    "is_running": True,
+                    "last_seen_at": ts,
+                }
+            for k in list(self._recent_user_apps.keys()):
+                if not self._recent_user_apps[k]["is_running"] and int(self._recent_user_apps[k].get("last_seen_at") or 0) < cutoff:
+                    self._recent_user_apps.pop(k, None)
+
+            items = [dict(v) for v in self._recent_user_apps.values()]
+        items.sort(key=lambda x: (not x["is_running"], -int(x["last_seen_at"]), x["display_name"].lower()))
+        return items
 
     def reload_policy(self, policy_dict: dict[str, Any] | None = None) -> None:
         """

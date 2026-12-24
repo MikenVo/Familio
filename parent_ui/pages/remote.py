@@ -116,7 +116,7 @@ class RemotePage(QWidget):
             picker.choose(next(i for i,p in enumerate(self.family.profiles) if p.child_id == self.family.child_id))
             picker.selected.connect(self.family.choose)
             layout.addWidget(picker)
-            if self.section == "Yêu cầu thêm giờ":
+            if self.section in ("Yêu cầu", "Yêu cầu thêm giờ"):
                 self.requests(layout)
             else:
                 self.controls(layout)
@@ -183,8 +183,8 @@ class RemotePage(QWidget):
         card = QFrame(objectName="card")
         body = QVBoxLayout(card)
         body.setContentsMargins(16, 14, 16, 14)
-        body.addWidget(label("Nhiệm vụ thưởng giờ (F1)", "section"))
-        body.addWidget(label("Tạo việc cho bé; khi bấm Hoàn thành & Thưởng, hệ thống tự cộng phút xuống máy trẻ.", "note"))
+        body.addWidget(label("Nhiệm vụ thưởng giờ", "section"))
+        body.addWidget(label("Tạo việc cho bé; khi xác nhận hoàn thành sẽ tự cộng phút xuống máy bé.", "note"))
 
         form_row = QHBoxLayout()
         title_inp = QLineEdit()
@@ -215,12 +215,19 @@ class RemotePage(QWidget):
         for task in tasks:
             row = QHBoxLayout()
             done = task.status == "COMPLETED"
-            badge = f"Đã thưởng +{task.reward_min} phút" if done else f"+{task.reward_min} phút · Chờ hoàn thành"
+            child_done = task.status == "CHILD_DONE"
+            if done:
+                badge = f"Đã thưởng +{task.reward_min} phút"
+            elif child_done:
+                badge = f"Con đã báo xong · Chờ xác nhận (+{task.reward_min}p)"
+            else:
+                badge = f"Đang làm · +{task.reward_min} phút"
             row.addWidget(label(f"{task.title}   ·   {badge}"), 1)
             if not done:
+                btn_label = f"Xác nhận & cộng +{task.reward_min}p" if child_done else f"Thưởng ngay (+{task.reward_min}p)"
                 action(
                     row,
-                    f"Hoàn thành & Thưởng (+{task.reward_min}p)",
+                    btn_label,
                     lambda _, tid=task.task_id: self.run(lambda: client.complete_task(tid)),
                     "primary",
                 )
@@ -268,98 +275,87 @@ class RemotePage(QWidget):
         device = self.device_picker(layout, devices)
         key = device.device_id
         outer = layout
-        lock_card = QFrame(objectName="card")
-        outer.addWidget(lock_card)
-        layout = QVBoxLayout(lock_card)
-        layout.setContentsMargins(18,16,18,16)
-        layout.addWidget(label("Khóa khẩn cấp", "section"))
-        layout.addWidget(label(f"{device.connection.value} · {self.demo.description(key)}", "section"))
-        cmd = self.demo.commands.get(key)
-        waiting = cmd and cmd.status in (CommandStatus.ACCEPTED, CommandStatus.WAITING)
-        if cmd:
-            layout.addWidget(label(f"{cmd.kind} · {cmd.status.value}", "caption"))
-        lock = not self.demo.locked.get(key,False)
-        title = "Khóa ngay" if lock else "Mở khóa"
-        identity = self.identity(device.child_id,key)
-        send = action(layout,title,lambda:self.confirm(title,identity+" · Gửi lệnh điều khiển thiết bị?",
-                                                       lambda:self.demo.command(key,lock),lock),"danger" if lock else "primary")
-        send.setEnabled(not waiting and device.connection != DeviceStatus.REVOKED)
-        if lock:
-            self.quick_buttons["Khóa ngay"] = send
-        if device.connection == DeviceStatus.OFFLINE:
-            offline_msg = (
-                "Thiết bị ngoại tuyến. Lệnh sẽ tự động thực thi khi thiết bị kết nối lại."
-                if getattr(self.family.client, "is_live", False)
-                else "Thiết bị ngoại tuyến. Lệnh Demo sẽ chờ thiết bị kết nối lại."
-            )
-            layout.addWidget(label(offline_msg))
-        if waiting and not getattr(self.family.client, "is_live", False):
-            for ok,text in ((True,"Demo · Agent xác nhận"),(False,"Demo · Agent báo lỗi")):
-                action(layout,text,lambda _,success=ok:self.run(lambda:self.demo.ack(key,success)))
-        if hasattr(self.demo, "send_extra_command") and device.connection != DeviceStatus.REVOKED:
-            extra_row = QHBoxLayout()
-            layout.addLayout(extra_row)
-            action(
-                extra_row,
-                "Đồng bộ chính sách ngay",
-                lambda: self.run(lambda: self.demo.send_extra_command(key, "SYNC_POLICY", {})),
-            )
-            action(
-                extra_row,
-                "Xóa dữ liệu cục bộ",
-                lambda: self.confirm(
-                    "Xóa dữ liệu cục bộ",
-                    identity + " · Gửi lệnh WIPE_LOCAL_DATA xóa sự kiện & cache cục bộ?",
-                    lambda: self.demo.send_extra_command(key, "WIPE_LOCAL_DATA", {"wipe_before_ts": int(time())}),
-                    True,
-                ),
-                "danger",
-            )
-            action(
-                extra_row,
-                "Cập nhật trạng thái lệnh",
-                lambda: self.run(lambda: self.demo.refresh_device_commands(key)),
-            )
+        identity = self.identity(device.child_id, key)
+
+        # 1) TẠM NGHỈ (placed ABOVE emergency controls)
         pause_card = QFrame(objectName="card")
         outer.addWidget(pause_card)
-        layout = QVBoxLayout(pause_card)
-        layout.setContentsMargins(18,16,18,16)
-        layout.addWidget(label("Chế độ tạm nghỉ (2 giờ)", "section"))
+        playout = QVBoxLayout(pause_card)
+        playout.setContentsMargins(18, 16, 18, 16)
+        playout.addWidget(label("Tạm nghỉ kiểm soát", "section"))
         pause = self.demo.pauses.get(key)
         if pause and pause.expires_at > time():
-            layout.addWidget(label(f"Bắt đầu {stamp(pause.started_at)}   ·   Kết thúc {stamp(pause.expires_at)}"))
+            playout.addWidget(label(f"Bắt đầu {stamp(pause.started_at)}   ·   Kết thúc {stamp(pause.expires_at)}"))
             self.clock_label = label("", "caption")
-            layout.addWidget(self.clock_label)
+            playout.addWidget(self.clock_label)
             self.countdown()
-            action(layout,"Kết thúc tạm nghỉ",lambda:self.confirm("Kết thúc tạm nghỉ",identity + " · Bật lại toàn bộ kiểm soát ngay?",lambda:self.demo.end_pause(key)))
+            action(
+                playout,
+                "Kết thúc tạm nghỉ",
+                lambda: self.confirm("Kết thúc tạm nghỉ", identity + " · Bật lại kiểm soát ngay?", lambda: self.demo.end_pause(key)),
+            )
         else:
-            durations = [15,30,60,120]
+            durations = [15, 30, 60, 120]
             labels_dur = ["15 phút", "30 phút", "60 phút", "2 giờ (120 phút)"]
             picker = Dropdown(labels_dur)
             picker.choose(durations.index(self.minutes) if self.minutes in durations else 3)
-            picker.selected.connect(lambda i:setattr(self,"minutes",durations[i]))
-            layout.addWidget(picker)
+            picker.selected.connect(lambda i: setattr(self, "minutes", durations[i]))
+            playout.addWidget(picker)
             def start():
                 minutes = self.minutes
-                msg = (
-                    f"{identity} · Tạm dừng toàn bộ khóa máy, đếm giờ, chặn ứng dụng và chặn web trong {minutes} phút (tự bật lại khi hết giờ)."
-                    if getattr(self.family.client, "is_live", False)
-                    else f"{identity} · {minutes} phút trong Demo. Khóa khẩn cấp vẫn có hiệu lực."
-                )
-                self.confirm("Bắt đầu tạm nghỉ", msg, lambda:self.demo.pause(key,minutes))
-            start_button = action(layout,"Bắt đầu tạm nghỉ",start,"primary")
+                msg = f"{identity} · Tạm dừng khóa máy, đếm giờ và bộ lọc trong {minutes} phút (tự bật lại khi hết giờ)."
+                self.confirm("Bắt đầu tạm nghỉ", msg, lambda: self.demo.pause(key, minutes))
+            start_button = action(playout, "Tạm nghỉ", start, "primary")
             self.quick_buttons["Chế độ tạm nghỉ"] = picker
             if getattr(self.family.client, "is_live", False):
                 start_button.setEnabled(device.connection != DeviceStatus.REVOKED)
             else:
                 start_button.setEnabled(device.connection == DeviceStatus.ONLINE)
+
+        # 2) ĐIỀU KHIỂN KHẨN CẤP (placed BELOW Pause Mode)
+        lock_card = QFrame(objectName="card")
+        outer.addWidget(lock_card)
+        llayout = QVBoxLayout(lock_card)
+        llayout.setContentsMargins(18, 16, 18, 16)
+        llayout.addWidget(label("Điều khiển khẩn cấp", "section"))
+        llayout.addWidget(label(f"{device.connection.value} · {self.demo.description(key)}", "note"))
+        cmd = self.demo.commands.get(key)
+        waiting = cmd and cmd.status in (CommandStatus.ACCEPTED, CommandStatus.WAITING)
+        lock = not self.demo.locked.get(key, False)
+        title = "Khóa ngay" if lock else "Mở khóa"
+        btn_row = QHBoxLayout()
+        llayout.addLayout(btn_row)
+        send = action(
+            btn_row,
+            title,
+            lambda: self.confirm(title, identity + f" · Thực hiện \"{title}\" ngay bây giờ?", lambda: self.demo.command(key, lock), lock),
+            "danger" if lock else "primary",
+        )
+        send.setEnabled(not waiting and device.connection != DeviceStatus.REVOKED)
+        if lock:
+            self.quick_buttons["Khóa ngay"] = send
+        if hasattr(self.demo, "send_extra_command") and device.connection != DeviceStatus.REVOKED:
+            action(
+                btn_row,
+                "+15 phút",
+                lambda: self.confirm(
+                    "Cộng thêm 15 phút",
+                    identity + " · Cộng thêm 15 phút sử dụng ngay?",
+                    lambda: self.demo.send_extra_command(key, "ADD_TIME", {"minutes": 15}),
+                ),
+            )
+        if device.connection == DeviceStatus.OFFLINE:
+            llayout.addWidget(label("Thiết bị đang ngoại tuyến. Yêu cầu sẽ tự áp dụng khi thiết bị kết nối lại.", "note"))
         if not getattr(self.family.client, "is_live", False):
             if device.connection != DeviceStatus.REVOKED:
                 def toggle_online():
-                    self.family.client.simulate_connection(device.child_id,key,device.connection == DeviceStatus.OFFLINE)
+                    self.family.client.simulate_connection(device.child_id, key, device.connection == DeviceStatus.OFFLINE)
                     self.family.refresh()
-                action(outer,"Demo · Kết nối lại" if device.connection == DeviceStatus.OFFLINE else "Demo · Ngắt kết nối",
-                       lambda:self.run(toggle_online))
+                action(
+                    outer,
+                    "Demo · Kết nối lại" if device.connection == DeviceStatus.OFFLINE else "Demo · Ngắt kết nối",
+                    lambda: self.run(toggle_online),
+                )
             self.errors(outer)
 
     def countdown(self):

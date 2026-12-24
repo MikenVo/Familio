@@ -1,16 +1,27 @@
-from PySide6.QtWidgets import QCheckBox, QHBoxLayout
+from PySide6.QtWidgets import QCheckBox, QGridLayout, QHBoxLayout
 
 from parent_ui.components.dialog import ParentioDialog
-from parent_ui.components.widgets import Dropdown, Input, label
+from parent_ui.components.widgets import Dropdown, Input, button, label
+from parent_ui.models import ApiError
 from parent_ui.pages.policy import PolicyPage, action, panel, spin
 from parent_ui.services.categories import HASH, add_group, budget, category_diff, conflicts, make_rule, put_rule, title
+
+DNS_CATEGORIES_VI = [
+    ("education", "Giáo dục"),
+    ("entertainment", "Giải trí"),
+    ("social_media", "Mạng xã hội"),
+    ("games", "Trò chơi"),
+    ("inappropriate", "Nội dung người lớn"),
+    ("uncategorized", "Chưa phân loại"),
+]
 
 
 class CategoryPage(PolicyPage):
     def __init__(self, family, state, expired, on_saved):
         super().__init__(family, state, False, expired, on_saved)
         self.keys = ("app_control", "dns_control")
-        self.body.itemAt(0).widget().setText("Ứng dụng và website")
+        self.sub_tab = "web"
+        self.body.itemAt(0).widget().setText("Lọc")
         self.dialog = None
 
     @property
@@ -21,64 +32,226 @@ class CategoryPage(PolicyPage):
         lines = []
         old_groups = self.draft.saved.data["app_control"].get("group_budgets", [])
         lines.extend(category_diff(old_groups, self.groups))
-        if self.draft.values["app_control"].get("mode") != self.draft.saved.data["app_control"].get("mode"):
-            lines.append(f"Chế độ ứng dụng: {self.draft.values['app_control'].get('mode')}")
         if self.draft.values["app_control"].get("blocked_apps") != self.draft.saved.data["app_control"].get("blocked_apps"):
-            lines.append("Cập nhật danh sách chặn ứng dụng")
-        if self.draft.values["app_control"].get("allowed_apps") != self.draft.saved.data["app_control"].get("allowed_apps"):
-            lines.append("Cập nhật danh sách ứng dụng cho phép")
+            lines.append("Cập nhật danh sách ứng dụng bị chặn")
         if self.draft.values.get("dns_control") != self.draft.saved.data.get("dns_control"):
-            lines.append("Cập nhật quy tắc lọc website & SafeSearch")
+            lines.append("Cập nhật lọc trang web")
         return "\n".join(lines)
 
-    def build_limits(self, layout):
-        action(layout, "Thêm danh mục", lambda: self.group_form(), "primary")
-        if not self.groups:
-            layout.addWidget(label("Chưa có danh mục ứng dụng."))
-        for group in self.groups:
-            apps = group.get("apps", [])
-            card = panel(layout, group["group_id"])
-            card.addWidget(label(f"{len(apps)} ứng dụng   ·   {budget(group.get('daily_limit_min'))}"))
-            tools = QHBoxLayout()
-            card.addLayout(tools)
-            action(tools, "Hạn mức", lambda _, g=group: self.group_form(g))
-            action(tools, "Thêm ứng dụng", lambda _, g=group: self.app_form(g))
-            action(tools, "Xóa", lambda _, g=group: self.delete_group(g))
-            for i, rule in enumerate(apps):
-                card.addWidget(label(title(rule), "field"))
-                if isinstance(rule, dict) and rule.get("sha256"):
-                    card.addWidget(label(str(rule["sha256"]), "note"))
-                hits = conflicts(self.groups, rule, group, i)
-                if hits:
-                    card.addWidget(label("Quy tắc chồng lấn với " + ", ".join(hits) +
-                                         ". Hãy sửa hoặc bỏ một quy tắc.", "pending"))
-                buttons = QHBoxLayout()
-                card.addLayout(buttons)
-                action(buttons, "Sửa", lambda _, g=group, n=i: self.app_form(g,n))
-                action(buttons, "Chuyển", lambda _, g=group, n=i: self.move_form(g,n)).setEnabled(len(self.groups)>1)
-                action(buttons, "Bỏ", lambda _, g=group, n=i: self.remove_app(g,n))
+    def _set_sub_tab(self, tab_name: str):
+        self.sub_tab = tab_name
+        self.render()
 
-        # --- Kiểm soát chế độ ứng dụng (BLOCKLIST / ALLOWLIST) & lọc website (dns_control) ---
+    def _blocked_exe_set(self) -> set[str]:
         app_ctrl = self.draft.values["app_control"]
-        mode_card = panel(layout, "Chế độ kiểm soát ứng dụng & danh sách chặn/cho phép")
-        raw_mode = str(app_ctrl.get("mode", "BLOCKLIST")).strip().upper()
-        cur_mode = "BLOCKLIST" if raw_mode == "BLACKLIST" else raw_mode
-        blocked_count = len(app_ctrl.get("blocked_apps", []))
-        allowed_count = len(app_ctrl.get("allowed_apps", []))
-        mode_card.addWidget(label(f"Chế độ hiện tại: {cur_mode} · Chặn: {blocked_count} · Cho phép: {allowed_count}"))
-        action(mode_card, "Cấu hình chặn/cho phép ứng dụng", self.app_policy_form)
+        out: set[str] = set()
+        for item in app_ctrl.get("blocked_apps", []):
+            if isinstance(item, str) and item.strip():
+                out.add(item.strip().lower())
+            elif isinstance(item, dict):
+                nm = str(item.get("name") or item.get("exe_name") or "").strip().lower()
+                if nm:
+                    out.add(nm)
+        return out
 
-        dns_ctrl = self.draft.values.get("dns_control", {})
-        web_card = panel(layout, "Lọc website & SafeSearch (DNS)")
-        ss_text = "Đang bật" if dns_ctrl.get("enforce_safesearch", True) else "Đang tắt"
-        cats = ", ".join(dns_ctrl.get("blocked_categories", [])) or "Không có"
-        b_doms = ", ".join(dns_ctrl.get("blocked_domains", [])) or "Trống"
-        a_doms = ", ".join(dns_ctrl.get("allowed_domains", [])) or "Trống"
-        web_card.addWidget(label(f"SafeSearch / YouTube Restricted: {ss_text}"))
-        web_card.addWidget(label(f"Danh mục chặn: {cats}"))
-        web_card.addWidget(label(f"Tên miền chặn: {b_doms}"))
-        web_card.addWidget(label(f"Tên miền luôn cho phép: {a_doms}"))
-        action(web_card, "Chỉnh sửa lọc website", self.web_filter_form)
+    def _toggle_app_blocked(self, exe_name: str, should_block: bool):
+        target = exe_name.strip().lower()
+        if not target:
+            return
+        app_ctrl = self.draft.values["app_control"]
+        current = list(app_ctrl.get("blocked_apps", []))
+        updated = []
+        found = False
+        for item in current:
+            nm = (
+                item.strip().lower()
+                if isinstance(item, str)
+                else str(item.get("name") or item.get("exe_name") or "").strip().lower()
+            )
+            if nm == target:
+                found = True
+                if should_block:
+                    updated.append(item)
+            elif nm:
+                updated.append(item)
+        if should_block and not found:
+            updated.append({"name": target, "reason": "Ứng dụng bị hạn chế"})
+        app_ctrl["mode"] = "BLOCKLIST"
+        app_ctrl["blocked_apps"] = updated
+        try:
+            self.state.save(self.child_id, ("app_control",))
+            self.on_saved()
+            self.feedback("Đã cập nhật danh sách chặn ứng dụng.")
+        except ApiError as exc:
+            self.fail(exc)
+
+    def _refresh_apps_from_device(self):
+        client = self.family.client
+        if self.child_id is None or not hasattr(client, "refresh_child_apps"):
+            return
+        try:
+            client.refresh_child_apps(self.child_id)
+            self.feedback("Đã yêu cầu máy bé cập nhật danh sách ứng dụng.")
+            self.render()
+        except ApiError as exc:
+            self.fail(exc)
+
+    def _add_label_with_help(self, container, caption: str, help_text: str):
+        row = QHBoxLayout()
+        row.addWidget(label(caption, "field"))
+        help_btn = button("?", "outline")
+        help_btn.setFixedWidth(30)
+        tip = label(help_text, "note")
+        tip.setWordWrap(True)
+        tip.hide()
+        help_btn.clicked.connect(lambda: tip.setVisible(not tip.isVisible()))
+        row.addWidget(help_btn)
+        row.addStretch()
+        container.addLayout(row)
+        container.addWidget(tip)
+
+    def build_limits(self, layout):
+        seg = QHBoxLayout()
+        action(seg, "Trang web", lambda: self._set_sub_tab("web"), "primary" if self.sub_tab == "web" else "outline")
+        action(seg, "Ứng dụng", lambda: self._set_sub_tab("apps"), "primary" if self.sub_tab == "apps" else "outline")
+        layout.addLayout(seg)
+
+        if self.sub_tab == "web":
+            self._build_web_tab(layout)
+        else:
+            self._build_apps_tab(layout)
+
+    def _build_web_tab(self, layout):
+        dns_ctrl = self.draft.values.setdefault("dns_control", {})
+        dns_ctrl.setdefault("blocked_categories", [])
+        dns_ctrl.setdefault("blocked_domains", [])
+        dns_ctrl.setdefault("allowed_domains", [])
+
+        web_card = panel(layout, "Lọc trang web")
+        ss_cb = QCheckBox("Bật tìm kiếm an toàn (Google, Bing, YouTube)")
+        ss_cb.setChecked(bool(dns_ctrl.get("enforce_safesearch", True)))
+        def _on_ss(checked):
+            dns_ctrl["enforce_safesearch"] = bool(checked)
+            self.changed()
+        ss_cb.toggled.connect(_on_ss)
+        web_card.addWidget(ss_cb)
+
+        web_card.addWidget(label("Chọn nhóm trang web cần chặn", "field"))
+        cat_grid = QGridLayout()
+        for idx, (cat_key, cat_label) in enumerate(DNS_CATEGORIES_VI):
+            cb = QCheckBox(cat_label)
+            cb.setChecked(cat_key in dns_ctrl["blocked_categories"])
+            def _on_cat(checked, k=cat_key):
+                cur = set(dns_ctrl.get("blocked_categories", []))
+                if checked:
+                    cur.add(k)
+                else:
+                    cur.discard(k)
+                dns_ctrl["blocked_categories"] = sorted(cur)
+                self.changed()
+            cb.toggled.connect(_on_cat)
+            cat_grid.addWidget(cb, idx // 2, idx % 2)
+        web_card.addLayout(cat_grid)
+
+        self._add_label_with_help(
+            web_card,
+            "Trang web chặn thêm",
+            "Nhập các tên miền cách nhau bởi dấu phẩy, ví dụ: tiktok.com, facebook.com (không cần gõ https://).",
+        )
+        blocked_in = Input("tiktok.com, facebook.com")
+        blocked_in.edit.setText(", ".join(dns_ctrl.get("blocked_domains", [])))
+        def _on_blocked(text):
+            dns_ctrl["blocked_domains"] = [d.strip().lower() for d in text.split(",") if d.strip()]
+            self.changed()
+        blocked_in.edit.textChanged.connect(_on_blocked)
+        web_card.addWidget(blocked_in)
+
+        self._add_label_with_help(
+            web_card,
+            "Trang web luôn cho phép",
+            "Các trang web học tập như khanacademy.org sẽ luôn mở được dù thuộc nhóm đang chặn (không cần gõ https://).",
+        )
+        allowed_in = Input("khanacademy.org, hcmus.edu.vn")
+        allowed_in.edit.setText(", ".join(dns_ctrl.get("allowed_domains", [])))
+        def _on_allowed(text):
+            dns_ctrl["allowed_domains"] = [d.strip().lower() for d in text.split(",") if d.strip()]
+            self.changed()
+        allowed_in.edit.textChanged.connect(_on_allowed)
+        web_card.addWidget(allowed_in)
+
+    def _build_apps_tab(self, layout):
+        card = panel(layout, "Ứng dụng trên máy bé")
+        top_row = QHBoxLayout()
+        hint_lbl = label("Chưa thấy ứng dụng? Mở ứng dụng trên máy con rồi bấm Làm mới.", "note")
+        hint_lbl.setWordWrap(True)
+        top_row.addWidget(hint_lbl, 1)
+        action(top_row, "↻ Làm mới", self._refresh_apps_from_device)
+        card.addLayout(top_row)
+
+        client = self.family.client
+        observed: list[dict] = []
+        if self.child_id is not None and hasattr(client, "list_child_apps"):
+            try:
+                observed = client.list_child_apps(self.child_id)
+            except ApiError:
+                observed = []
+
+        blocked_set = self._blocked_exe_set()
+        apps_map: dict[str, dict] = {}
+        for item in observed:
+            exe = str(item.get("exe_name") or "").strip().lower()
+            if not exe:
+                continue
+            apps_map[exe] = {
+                "exe_name": exe,
+                "display_name": str(item.get("display_name") or exe.removesuffix(".exe")),
+                "is_running": bool(item.get("is_running", False)),
+                "blocked": exe in blocked_set,
+            }
+        for exe in blocked_set:
+            if exe not in apps_map:
+                apps_map[exe] = {
+                    "exe_name": exe,
+                    "display_name": exe.removesuffix(".exe").replace("_", " ").title(),
+                    "is_running": False,
+                    "blocked": True,
+                }
+
+        items = sorted(apps_map.values(), key=lambda x: (not x["blocked"], not x["is_running"], x["display_name"].lower()))
+        if not items:
+            card.addWidget(label("Chưa ghi nhận ứng dụng nào trên máy bé.", "note"))
+        else:
+            for item in items:
+                row = QHBoxLayout()
+                status_note = "Đang chặn" if item["blocked"] else ("Đang mở" if item["is_running"] else "Đã mở gần đây")
+                row.addWidget(label(f"{item['display_name']}  ·  {status_note}", "field"), 1)
+                cb = QCheckBox("Chặn")
+                cb.setChecked(item["blocked"])
+                cb.toggled.connect(lambda checked, e=item["exe_name"]: self._toggle_app_blocked(e, bool(checked)))
+                row.addWidget(cb)
+                card.addLayout(row)
+
+        manual_row = QHBoxLayout()
+        manual_row.addWidget(label("Cần chặn thủ công theo tên tệp?", "note"), 1)
+        action(manual_row, "+ Thêm thủ công", self.manual_add_app_form)
+        card.addLayout(manual_row)
+
+    def manual_add_app_form(self):
+        dialog = self.form("Thêm ứng dụng chặn thủ công")
+        exe_in = Input("Ví dụ: robloxplayerbeta.exe hoặc game.exe")
+        dialog.body.addWidget(label("Tên tệp ứng dụng (.exe)", "field"))
+        dialog.body.addWidget(exe_in)
+        dialog.body.addWidget(label("Chỉ dùng khi ứng dụng chưa hiện trong danh sách tự động.", "note"))
+
+        def update():
+            raw = exe_in.edit.text().strip().lower()
+            if not raw:
+                raise ValueError("Vui lòng nhập tên tệp ứng dụng.")
+            if not raw.endswith(".exe"):
+                raw = f"{raw}.exe"
+            self._toggle_app_blocked(raw, True)
+
+        self.finish_form(dialog, update, "Chặn ứng dụng này")
 
     def form(self, title_text):
         dialog = ParentioDialog(self, title_text)
@@ -132,40 +305,35 @@ class CategoryPage(PolicyPage):
                 add_group(self.draft.values["app_control"].setdefault("group_budgets", []), key.edit.text(), minutes)
             else:
                 group["daily_limit_min"] = minutes
-        self.finish_form(dialog, update, "Ghi vào bản nháp")
+        self.finish_form(dialog, update, "Lưu vào bản nháp")
 
     def app_form(self, group, index=None):
         old = None if index is None else group["apps"][index]
         dialog = self.form("Thêm quy tắc ứng dụng" if old is None else "Sửa quy tắc ứng dụng")
         name, digest = Input("Ví dụ: paint.exe"), Input("64 ký tự hex, nếu có")
-        for caption, field in (("Tên executable Windows", name), ("SHA-256", digest)):
+        for caption, field in (("Tên tệp ứng dụng", name), ("Mã kiểm tra", digest)):
             dialog.body.addWidget(label(caption, "field"))
             dialog.body.addWidget(field)
         if isinstance(old, dict):
-            name.edit.setText(old.get("app_name") or old.get("name") or old.get("label",""))
+            name.edit.setText(old.get("app_name") or old.get("name") or old.get("label", ""))
             raw = old.get("sha256", "")
-            if isinstance(raw,str):
+            if isinstance(raw, str):
                 digest.edit.setText(raw)
-            else:
-                digest.edit.setReadOnly(True)
-                digest.edit.setPlaceholderText("Giữ nguyên danh sách hash hiện có")
         elif isinstance(old, str):
             (digest if HASH.fullmatch(old) else name).edit.setText(old)
         def update():
             rule = make_rule(name.edit.text(), digest.edit.text(), old)
             put_rule(self.groups, group, rule, group if index is not None else None, index)
-        self.finish_form(dialog, update, "Ghi vào bản nháp")
+        self.finish_form(dialog, update, "Lưu vào bản nháp")
 
     def delete_group(self, group):
         key = group["group_id"]
-        count = len(group.get("apps", []))
-        if self.ask(f"Xóa danh mục {key} khỏi bản nháp? Sau khi đồng bộ, {count} ứng dụng sẽ thôi chịu ngân sách "
-                    "của nhóm này. Các hạn chế khác vẫn có hiệu lực. Tạo lại cùng ID trong ngày có thể dùng lại bộ đếm cũ."):
+        if self.ask(f"Xóa nhóm {key}?"):
             self.groups.remove(group)
             self.render()
 
     def remove_app(self, group, index):
-        if self.ask(f"Bỏ {title(group['apps'][index])} khỏi danh mục {group['group_id']} trong bản nháp?"):
+        if self.ask(f"Bỏ {title(group['apps'][index])} khỏi nhóm {group['group_id']}?"):
             group["apps"].pop(index)
             self.render()
 
@@ -173,74 +341,8 @@ class CategoryPage(PolicyPage):
         targets = [g for g in self.groups if g is not source]
         rule = source["apps"][index]
         dialog = self.form("Chuyển ứng dụng")
-        dialog.body.addWidget(label(f"Chuyển {title(rule)} từ {source['group_id']} sang danh mục"))
+        dialog.body.addWidget(label(f"Chuyển {title(rule)} sang nhóm"))
         picker = Dropdown([g["group_id"] for g in targets], text_width=220)
         dialog.body.addWidget(picker)
         self.finish_form(dialog, lambda: put_rule(self.groups, targets[picker.current_index], rule, source, index),
                          "Xác nhận chuyển")
-
-    def app_policy_form(self):
-        app_ctrl = self.draft.values["app_control"]
-        dialog = self.form("Chế độ ứng dụng (BLOCKLIST / ALLOWLIST)")
-        modes = ["BLOCKLIST", "ALLOWLIST"]
-        raw_mode = str(app_ctrl.get("mode", "BLOCKLIST")).strip().upper()
-        cur_mode = "BLOCKLIST" if raw_mode == "BLACKLIST" else raw_mode
-        picker = Dropdown(modes, text_width=220)
-        picker.choose(modes.index(cur_mode) if cur_mode in modes else 0)
-        dialog.body.addWidget(label("Chế độ áp dụng", "field"))
-        dialog.body.addWidget(picker)
-        blocked_in = Input("game_x.exe, steam.exe")
-        blocked_in.edit.setText(", ".join(
-            a.get("name", "") if isinstance(a, dict) else str(a) for a in app_ctrl.get("blocked_apps", []) if a
-        ))
-        allowed_in = Input("winword.exe, chrome.exe")
-        allowed_in.edit.setText(", ".join(
-            a.get("name", "") if isinstance(a, dict) else str(a) for a in app_ctrl.get("allowed_apps", []) if a
-        ))
-        dialog.body.addWidget(label("Ứng dụng bị chặn (phân tách dấu phẩy)", "field"))
-        dialog.body.addWidget(blocked_in)
-        dialog.body.addWidget(label("Ứng dụng được phép trong ALLOWLIST (phân tách dấu phẩy)", "field"))
-        dialog.body.addWidget(allowed_in)
-
-        def update():
-            app_ctrl["mode"] = modes[picker.current_index]
-            app_ctrl["blocked_apps"] = [
-                {"name": item.strip(), "reason": "Ứng dụng bị hạn chế"}
-                for item in blocked_in.edit.text().split(",")
-                if item.strip()
-            ]
-            app_ctrl["allowed_apps"] = [
-                {"name": item.strip()}
-                for item in allowed_in.edit.text().split(",")
-                if item.strip()
-            ]
-
-        self.finish_form(dialog, update, "Ghi vào bản nháp")
-
-    def web_filter_form(self):
-        dns_ctrl = self.draft.values.setdefault("dns_control", {})
-        dialog = self.form("Lọc website & SafeSearch")
-        ss_cb = QCheckBox("Bật cưỡng chế SafeSearch & YouTube Restricted Mode")
-        ss_cb.setChecked(bool(dns_ctrl.get("enforce_safesearch", True)))
-        dialog.body.addWidget(ss_cb)
-        cats_in = Input("social_media, inappropriate, games")
-        cats_in.edit.setText(", ".join(dns_ctrl.get("blocked_categories", [])))
-        blocked_in = Input("tiktok.com, example-blocked.test")
-        blocked_in.edit.setText(", ".join(dns_ctrl.get("blocked_domains", [])))
-        allowed_in = Input("khanacademy.org, olm.vn")
-        allowed_in.edit.setText(", ".join(dns_ctrl.get("allowed_domains", [])))
-        for cap, fld in (
-            ("Danh mục web bị chặn", cats_in),
-            ("Tên miền bị chặn riêng", blocked_in),
-            ("Tên miền luôn cho phép (ngoại lệ)", allowed_in),
-        ):
-            dialog.body.addWidget(label(cap, "field"))
-            dialog.body.addWidget(fld)
-
-        def update():
-            dns_ctrl["enforce_safesearch"] = ss_cb.isChecked()
-            dns_ctrl["blocked_categories"] = [c.strip().lower() for c in cats_in.edit.text().split(",") if c.strip()]
-            dns_ctrl["blocked_domains"] = [d.strip().lower() for d in blocked_in.edit.text().split(",") if d.strip()]
-            dns_ctrl["allowed_domains"] = [d.strip().lower() for d in allowed_in.edit.text().split(",") if d.strip()]
-
-        self.finish_form(dialog, update, "Ghi vào bản nháp")

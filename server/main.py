@@ -909,6 +909,34 @@ async def events_batch(
     return {"accepted": len(body.events), "duplicate": False}
 
 
+_FRIENDLY_CMD_LABELS: dict[str, tuple[str, str, bool]] = {
+    "LOCK": ("Đã khóa thiết bị", "đã khóa màn hình.", False),
+    "UNLOCK": ("Đã mở khóa thiết bị", "đã được mở khóa.", False),
+    "ADD_TIME": ("Đã cộng thêm thời gian", "đã nhận thêm thời gian sử dụng.", False),
+    "PAUSE": ("Đã bật tạm nghỉ", "đang trong chế độ tạm nghỉ.", False),
+    "RESUME": ("Đã kết thúc tạm nghỉ", "đã bật lại quy tắc bảo vệ.", False),
+    "SYNC_POLICY": ("Đã cập nhật cài đặt", "đã áp dụng cài đặt mới.", True),
+    "WIPE_LOCAL_DATA": ("Đã xóa lịch sử hoạt động", "đã xóa lịch sử cục bộ.", False),
+    "REWARD_TASK_CREATED": ("Đã gửi nhiệm vụ mới", "đã nhận nhiệm vụ thưởng giờ mới.", True),
+    "REFRESH_APPS": ("Đã cập nhật ứng dụng", "đã gửi danh sách ứng dụng mới nhất.", True),
+}
+
+
+def _format_friendly_command_ack(cmd_type: str, dev_name: str, ack_status: str) -> tuple[str, str, bool]:
+    """Chuyển trạng thái xác nhận lệnh sang tiếng Việt đời thường, ẩn hoàn toàn mã kỹ thuật (SYNC_POLICY/EXECUTED/SYN)."""
+    code = str(cmd_type or "").strip().upper()
+    if str(ack_status or "").upper() != "EXECUTED":
+        return (
+            "Chưa thực hiện được",
+            f"{dev_name} chưa thể thực hiện thao tác vừa gửi. Vui lòng thử lại.",
+            False,
+        )
+    title, tail, silent = _FRIENDLY_CMD_LABELS.get(
+        code, ("Đã cập nhật thiết bị", "đã thực hiện yêu cầu từ phụ huynh.", True)
+    )
+    return title, f"{dev_name} {tail}", silent
+
+
 @app.post("/api/v1/commands/{command_id}/ack")
 async def command_ack(
     command_id: int,
@@ -936,18 +964,19 @@ async def command_ack(
         if row is not None:
             cmd_type = str(row["type"] or "")
     _, _, dev_name = resolve_owner_for_device(current_device["device_id"])
+    ack_title, ack_msg, is_silent = _format_friendly_command_ack(cmd_type, dev_name, body.status)
     await push_parent_event(
         event="command_ack",
         category="activity",
         child_id=int(current_device["child_id"]),
         device_id=current_device["device_id"],
-        title=f"Thiết bị đã xác nhận lệnh {cmd_type or f'#{command_id}'}",
-        message=f"{dev_name}: lệnh {cmd_type or command_id} → {body.status}" + (f" ({body.detail})" if body.detail else ""),
+        title=ack_title,
+        message=ack_msg,
         data={
             "command_id": command_id,
             "command_type": cmd_type,
             "status": body.status,
-            "detail": body.detail,
+            "silent": is_silent,
             "executed_at": body.executed_at,
         },
         ts=body.executed_at,
@@ -1143,8 +1172,200 @@ class WebPolicyUpdateRequest(BaseModel):
     expected_version: int | None = None
 
 
+class DeviceObservedAppItem(BaseModel):
+    exe_name: str = Field(..., min_length=1, max_length=180)
+    display_name: str = Field(..., min_length=1, max_length=180)
+    is_running: bool = True
+    last_seen_at: int | None = None
+
+
+class DeviceAppsReportRequest(BaseModel):
+    apps: list[DeviceObservedAppItem] = Field(default_factory=list, max_length=200)
+
+
+@app.get("/api/v1/device/tasks")
+async def device_list_reward_tasks(
+    current_device: dict[str, Any] = Depends(get_current_device),
+) -> dict[str, Any]:
+    """Máy trẻ lấy danh sách nhiệm vụ thưởng giờ của chính trẻ sở hữu thiết bị (chống IDOR)."""
+    child_id = int(current_device["child_id"])
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT task_id, child_id, title, reward_min, status, created_at, child_done_at, completed_at
+            FROM reward_tasks
+            WHERE child_id = ?
+            ORDER BY CASE
+                WHEN status = 'PENDING' THEN 0
+                WHEN status = 'CHILD_DONE' THEN 1
+                ELSE 2
+            END, created_at DESC, task_id DESC
+            LIMIT 50
+            """,
+            (child_id,),
+        ).fetchall()
+    return {"child_id": child_id, "tasks": [dict(r) for r in rows]}
+
+
+@app.post("/api/v1/device/tasks/{task_id}/child-done")
+async def device_mark_reward_task_done(
+    task_id: int,
+    request: Request,
+    current_device: dict[str, Any] = Depends(get_current_device),
+) -> dict[str, Any]:
+    """Máy trẻ báo đã hoàn thành nhiệm vụ (PENDING -> CHILD_DONE), chống IDOR và báo ngay phụ huynh qua WS."""
+    device_id = str(current_device["device_id"])
+    child_id = int(current_device["child_id"])
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT t.task_id, t.child_id, t.title, t.reward_min, t.status, t.created_at, t.child_done_at, t.completed_at,
+                   c.parent_id, c.name AS child_name
+            FROM reward_tasks t
+            JOIN children c ON t.child_id = c.child_id
+            WHERE t.task_id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if row is None or int(row["child_id"]) != child_id:
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "TASK_ACCESS_DENIED", "message": "Không tìm thấy nhiệm vụ thuộc hồ sơ này"},
+            )
+        cur_status = str(row["status"] or "").upper()
+        if cur_status == "COMPLETED":
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "ALREADY_DONE", "message": "Nhiệm vụ này đã được phụ huynh duyệt thưởng"},
+            )
+        if cur_status == "CHILD_DONE":
+            return {
+                "task_id": task_id,
+                "child_id": child_id,
+                "title": str(row["title"]),
+                "reward_min": int(row["reward_min"]),
+                "status": "CHILD_DONE",
+                "child_done_at": int(row["child_done_at"] or now),
+                "already_reported": True,
+            }
+
+        title = str(row["title"])
+        reward_min = int(row["reward_min"])
+        child_name = str(row["child_name"] or "")
+        parent_id = int(row["parent_id"])
+        conn.execute(
+            "UPDATE reward_tasks SET status = 'CHILD_DONE', child_done_at = ? WHERE task_id = ?",
+            (now, task_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
+            VALUES (?, 'child', ?, 'CHILD_DONE_REWARD_TASK', ?, ?, ?, ?)
+            """,
+            (
+                child_id,
+                child_id,
+                client_ip,
+                json.dumps({"task_id": task_id, "status": "PENDING"}, ensure_ascii=False),
+                json.dumps({"task_id": task_id, "title": title, "reward_min": reward_min, "status": "CHILD_DONE", "device_id": device_id}, ensure_ascii=False),
+                now,
+            ),
+        )
+
+    await push_parent_event(
+        event="reward_task_child_done",
+        category="request",
+        parent_id=parent_id,
+        child_id=child_id,
+        device_id=device_id,
+        title=f"{child_name or 'Con'} đã báo hoàn thành nhiệm vụ",
+        message=f"\"{title}\" (+{reward_min} phút) đang chờ ba mẹ xác nhận.",
+        data={
+            "task_id": task_id,
+            "title": title,
+            "reward_min": reward_min,
+            "child_name": child_name,
+            "status": "CHILD_DONE",
+        },
+        ts=now,
+    )
+    return {
+        "task_id": task_id,
+        "child_id": child_id,
+        "title": title,
+        "reward_min": reward_min,
+        "status": "CHILD_DONE",
+        "child_done_at": now,
+        "already_reported": False,
+    }
+
+
+@app.post("/api/v1/device/apps")
+async def device_report_observed_apps(
+    body: DeviceAppsReportRequest,
+    current_device: dict[str, Any] = Depends(get_current_device),
+) -> dict[str, Any]:
+    """
+    Máy trẻ CHỈ báo cáo danh sách ứng dụng đang mở/vừa dùng (tên thân thiện + exe gốc).
+    Tuyệt đối KHÔNG thay đổi chính sách hay danh sách chặn (chỉ phụ huynh mới được sửa).
+    """
+    device_id = str(current_device["device_id"])
+    child_id = int(current_device["child_id"])
+    now = int(time.time())
+    cutoff = now - 86400
+
+    seen_exes: set[str] = set()
+    clean_items: list[tuple[str, str, int, int]] = []
+    for item in body.apps:
+        exe = item.exe_name.strip().lower()
+        if not exe or exe in seen_exes:
+            continue
+        seen_exes.add(exe)
+        disp = item.display_name.strip() or exe
+        seen_ts = int(item.last_seen_at) if item.last_seen_at else now
+        clean_items.append((exe, disp, 1 if item.is_running else 0, seen_ts))
+
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE device_apps SET is_running = 0 WHERE device_id = ?",
+            (device_id,),
+        )
+        for exe, disp, running_int, seen_ts in clean_items:
+            conn.execute(
+                """
+                INSERT INTO device_apps (device_id, child_id, exe_name, display_name, is_running, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, exe_name) DO UPDATE SET
+                    child_id = excluded.child_id,
+                    display_name = excluded.display_name,
+                    is_running = excluded.is_running,
+                    last_seen_at = MAX(device_apps.last_seen_at, excluded.last_seen_at)
+                """,
+                (device_id, child_id, exe, disp, running_int, seen_ts),
+            )
+        conn.execute(
+            "DELETE FROM device_apps WHERE device_id = ? AND is_running = 0 AND last_seen_at < ?",
+            (device_id, cutoff),
+        )
+
+    await push_parent_event(
+        event="device_apps_updated",
+        category="activity",
+        child_id=child_id,
+        device_id=device_id,
+        title="Đã cập nhật danh sách ứng dụng",
+        message="Danh sách ứng dụng trên máy con đã được làm mới.",
+        data={"device_id": device_id, "count": len(clean_items), "silent": True},
+        ts=now,
+    )
+    return {"ok": True, "reported": len(clean_items)}
+
+
 class WebCommandRequest(BaseModel):
-    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME"]
+    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME", "REWARD_TASK_CREATED", "REFRESH_APPS"]
     payload: dict[str, Any] = {}
 
 
@@ -2057,7 +2278,7 @@ async def web_resume_device(
     }
 
 
-# --- Nhiệm vụ thưởng giờ (F1 Bonus) ---
+# --- Nhiệm vụ thưởng giờ 2 chiều (F1 Bonus) ---
 @app.get("/api/v1/web/children/{child_id}/tasks")
 async def web_list_reward_tasks(
     child_id: int,
@@ -2067,10 +2288,14 @@ async def web_list_reward_tasks(
     with get_connection() as conn:
         rows = conn.execute(
             """
-            SELECT task_id, child_id, title, reward_min, status, created_at, completed_at
+            SELECT task_id, child_id, title, reward_min, status, created_at, child_done_at, completed_at
             FROM reward_tasks
             WHERE child_id = ?
-            ORDER BY CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, created_at DESC, task_id DESC
+            ORDER BY CASE
+                WHEN status = 'CHILD_DONE' THEN 0
+                WHEN status = 'PENDING' THEN 1
+                ELSE 2
+            END, created_at DESC, task_id DESC
             """,
             (child_id,),
         ).fetchall()
@@ -2097,12 +2322,19 @@ async def web_create_reward_task(
     with get_connection() as conn:
         cur = conn.execute(
             """
-            INSERT INTO reward_tasks (child_id, title, reward_min, status, created_at, completed_at)
-            VALUES (?, ?, ?, 'PENDING', ?, NULL)
+            INSERT INTO reward_tasks (child_id, title, reward_min, status, created_at, child_done_at, completed_at)
+            VALUES (?, ?, ?, 'PENDING', ?, NULL, NULL)
             """,
             (child_id, title, int(body.reward_min), now),
         )
         task_id = int(cur.lastrowid)
+        active_devices = [
+            str(r["device_id"])
+            for r in conn.execute(
+                "SELECT device_id FROM devices WHERE child_id = ? AND status = 'ACTIVE'",
+                (child_id,),
+            ).fetchall()
+        ]
         conn.execute(
             """
             INSERT INTO audit_logs (actor_id, actor_role, child_id, action, ip_address, old_value_json, new_value_json, created_at)
@@ -2118,13 +2350,28 @@ async def web_create_reward_task(
             ),
         )
 
+    # Đẩy ngay thông báo nhiệm vụ mới xuống các thiết bị ACTIVE của bé qua WS/Heartbeat
+    task_msg = f"Ba mẹ vừa giao nhiệm vụ mới: \"{title}\" (+{int(body.reward_min)} phút thưởng)."
+    for did in active_devices:
+        await dispatch_command(
+            did,
+            "REWARD_TASK_CREATED",
+            {
+                "task_id": task_id,
+                "title": title,
+                "reward_min": int(body.reward_min),
+                "status": "PENDING",
+                "message": task_msg,
+            },
+        )
+
     await push_parent_event(
         event="reward_task_created",
         category="activity",
         child_id=child_id,
         title="Đã tạo nhiệm vụ thưởng giờ",
         message=f"Nhiệm vụ \"{title}\" (+{int(body.reward_min)} phút).",
-        data={"task_id": task_id, "title": title, "reward_min": int(body.reward_min)},
+        data={"task_id": task_id, "title": title, "reward_min": int(body.reward_min), "silent": True},
         ts=now,
     )
     return {
@@ -2134,6 +2381,7 @@ async def web_create_reward_task(
         "reward_min": int(body.reward_min),
         "status": "PENDING",
         "created_at": now,
+        "child_done_at": None,
         "completed_at": None,
     }
 
@@ -2144,7 +2392,7 @@ async def web_complete_reward_task(
     request: Request,
     current_parent: dict[str, Any] = Depends(get_current_parent),
 ) -> dict[str, Any]:
-    """Đánh dấu hoàn thành nhiệm vụ, tự động phát lệnh ADD_TIME (reward_min) tới mọi thiết bị ACTIVE của trẻ."""
+    """Đánh dấu hoàn thành nhiệm vụ (từ PENDING hoặc CHILD_DONE), tự động phát ADD_TIME tới mọi thiết bị ACTIVE."""
     require_parent_or_admin(current_parent)
     now = int(time.time())
     client_ip = request.client.host if request.client else "unknown"
@@ -2166,7 +2414,8 @@ async def web_complete_reward_task(
             )
         child_id = int(row["child_id"])
         verify_child_ownership(child_id, current_parent)
-        if row["status"] == "COMPLETED":
+        old_status = str(row["status"] or "PENDING").upper()
+        if old_status == "COMPLETED":
             raise HTTPException(
                 status_code=409,
                 detail={"error_code": "ALREADY_DONE", "message": "Nhiệm vụ này đã được hoàn thành và thưởng giờ"},
@@ -2195,7 +2444,7 @@ async def web_complete_reward_task(
                 current_parent["role"],
                 child_id,
                 client_ip,
-                json.dumps({"task_id": task_id, "status": "PENDING"}, ensure_ascii=False),
+                json.dumps({"task_id": task_id, "status": old_status}, ensure_ascii=False),
                 json.dumps(
                     {
                         "task_id": task_id,
@@ -2250,6 +2499,109 @@ async def web_complete_reward_task(
         "completed_at": now,
         "dispatched_commands": dispatched,
     }
+
+
+@app.get("/api/v1/web/children/{child_id}/apps")
+async def web_list_child_apps(
+    child_id: int,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Lấy danh sách ứng dụng thân thiện đang mở / vừa dùng trên máy con kèm trạng thái đang bị chặn."""
+    verify_child_ownership(child_id, current_parent)
+    with get_connection() as conn:
+        pol_row = conn.execute(
+            "SELECT policy_json FROM policies WHERE child_id = ? ORDER BY policy_version DESC LIMIT 1",
+            (child_id,),
+        ).fetchone()
+        app_rows = conn.execute(
+            """
+            SELECT a.exe_name, a.display_name, a.is_running, a.last_seen_at, a.device_id
+            FROM device_apps a
+            JOIN devices d ON a.device_id = d.device_id
+            WHERE a.child_id = ? AND d.status = 'ACTIVE'
+            ORDER BY a.is_running DESC, a.last_seen_at DESC
+            """,
+            (child_id,),
+        ).fetchall()
+
+    blocked_names: set[str] = set()
+    blocked_display_map: dict[str, str] = {}
+    if pol_row is not None:
+        try:
+            pol_data = json.loads(pol_row["policy_json"])
+            for item in (pol_data.get("app_control") or {}).get("blocked_apps") or []:
+                if isinstance(item, dict):
+                    nm = str(item.get("name") or item.get("exe_name") or "").strip().lower()
+                    if nm:
+                        blocked_names.add(nm)
+                        if item.get("display_name"):
+                            blocked_display_map[nm] = str(item["display_name"]).strip()
+                elif isinstance(item, str) and item.strip():
+                    blocked_names.add(item.strip().lower())
+        except Exception:
+            pass
+
+    merged: dict[str, dict[str, Any]] = {}
+    for r in app_rows:
+        exe = str(r["exe_name"]).strip().lower()
+        if not exe:
+            continue
+        existing = merged.get(exe)
+        if existing is None:
+            merged[exe] = {
+                "exe_name": exe,
+                "display_name": str(r["display_name"] or exe).strip(),
+                "is_running": bool(r["is_running"]),
+                "last_seen_at": int(r["last_seen_at"] or 0),
+                "blocked": exe in blocked_names,
+                "manual": False,
+            }
+        else:
+            existing["is_running"] = existing["is_running"] or bool(r["is_running"])
+            existing["last_seen_at"] = max(existing["last_seen_at"], int(r["last_seen_at"] or 0))
+
+    for exe in sorted(blocked_names):
+        if exe not in merged:
+            friendly_fallback = blocked_display_map.get(exe) or (
+                exe[:-4] if exe.endswith(".exe") else exe
+            ).replace("_", " ").replace("-", " ").title()
+            merged[exe] = {
+                "exe_name": exe,
+                "display_name": friendly_fallback,
+                "is_running": False,
+                "last_seen_at": 0,
+                "blocked": True,
+                "manual": True,
+            }
+
+    apps_list = sorted(
+        merged.values(),
+        key=lambda x: (not x["is_running"], not x["blocked"], -x["last_seen_at"], x["display_name"].lower()),
+    )
+    return {"child_id": child_id, "apps": apps_list}
+
+
+@app.post("/api/v1/web/children/{child_id}/apps/refresh")
+async def web_refresh_child_apps(
+    child_id: int,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """Phụ huynh yêu cầu máy con gửi ngay danh sách ứng dụng đang chạy mới nhất."""
+    require_parent_or_admin(current_parent)
+    verify_child_ownership(child_id, current_parent)
+    with get_connection() as conn:
+        active_devices = [
+            str(r["device_id"])
+            for r in conn.execute(
+                "SELECT device_id FROM devices WHERE child_id = ? AND status = 'ACTIVE'",
+                (child_id,),
+            ).fetchall()
+        ]
+    dispatched = []
+    for did in active_devices:
+        res = await dispatch_command(did, "REFRESH_APPS", {})
+        dispatched.append({"device_id": did, **res})
+    return {"ok": True, "dispatched_count": len(dispatched), "dispatched_commands": dispatched}
 
 
 @app.delete("/api/v1/web/tasks/{task_id}")
@@ -3076,7 +3428,7 @@ async def web_wipe_child_data(
 # --- Admin Endpoint: Dispatch lệnh khẩn (đã gắn xác thực Phụ huynh/Admin & chống CSRF/IDOR) ---
 class AdminDispatchRequest(BaseModel):
     device_id: str
-    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME"]
+    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME", "REWARD_TASK_CREATED", "REFRESH_APPS"]
     payload: dict[str, Any] = {}
 
 
@@ -3185,18 +3537,19 @@ async def ws_agent(websocket: WebSocket) -> None:
                             ).fetchone()
                             if crow is not None:
                                 cmd_type = str(crow["type"] or "")
+                        ack_title, ack_msg, is_silent = _format_friendly_command_ack(cmd_type, dev_name, ack_status)
                         await push_parent_event(
                             event="command_ack",
                             category="activity",
                             child_id=child_id,
                             device_id=device_id,
-                            title=f"Thiết bị đã xác nhận lệnh {cmd_type or f'#{cmd_id}'}",
-                            message=f"{dev_name}: lệnh {cmd_type or cmd_id} → {ack_status}" + (f" ({detail_txt})" if detail_txt else ""),
+                            title=ack_title,
+                            message=ack_msg,
                             data={
                                 "command_id": cmd_id,
                                 "command_type": cmd_type,
                                 "status": ack_status,
-                                "detail": detail_txt,
+                                "silent": is_silent,
                                 "executed_at": exec_at,
                             },
                             ts=exec_at,

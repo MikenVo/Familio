@@ -982,6 +982,7 @@ class FamilioAgentDaemon:
         self.command_dispatcher.set_sync_policy_callback(
             self.sync_client.sync_policy_if_needed
         )
+        self.command_dispatcher.on_refresh_apps = self.sync_client.report_observed_apps
 
         # Đấu dây đồng hồ tin cậy chống chỉnh giờ (M6) từ SyncClient vào ScreenTimeEnforcer
         if (

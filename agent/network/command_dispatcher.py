@@ -41,6 +41,8 @@ VALID_COMMAND_TYPES: frozenset[str] = frozenset({
     "WIPE_LOCAL_DATA",
     "PAUSE",
     "RESUME",
+    "REWARD_TASK_CREATED",
+    "REFRESH_APPS",
 })
 
 
@@ -109,6 +111,7 @@ class CommandDispatcher:
         now_fn: Callable[[], int | float] | None = None,
         pipe_server: Any = None,
         on_add_time: Callable[[dict[str, Any]], None] | None = None,
+        on_refresh_apps: Callable[[], Any] | None = None,
     ) -> None:
         self.storage: LocalStorage = storage
         self.dns_proxy: Any = dns_proxy
@@ -120,6 +123,7 @@ class CommandDispatcher:
         self._now_fn: Callable[[], int | float] = now_fn or time.time
         self.pipe_server: Any = pipe_server
         self.on_add_time: Callable[[dict[str, Any]], None] | None = on_add_time
+        self.on_refresh_apps: Callable[[], Any] | None = on_refresh_apps
         self._lock = threading.RLock()
 
         # Thống kê số lần thực thi thực tế (không tính các lần bị chặn do trùng command_id)
@@ -587,6 +591,40 @@ class CommandDispatcher:
                 "EXECUTED",
                 f"Wiped local activity data and caches (deleted_events={deleted_events})",
             )
+
+        if cmd_type == "REWARD_TASK_CREATED":
+            task_id = int(payload.get("task_id") or 0)
+            title = str(payload.get("title") or "").strip()
+            reward_min = max(1, int(payload.get("reward_min") or 5))
+            msg = str(
+                payload.get("message")
+                or f"Ba mẹ vừa giao nhiệm vụ mới: \"{title}\" (+{reward_min} phút thưởng)."
+            )
+            self.execution_counts["REWARD_TASK_CREATED"] = (
+                self.execution_counts.get("REWARD_TASK_CREATED", 0) + 1
+            )
+            if self.pipe_server is not None and hasattr(self.pipe_server, "push_reward_task_created"):
+                try:
+                    self.pipe_server.push_reward_task_created(
+                        task_id=task_id,
+                        title=title,
+                        reward_min=reward_min,
+                        message=msg,
+                    )
+                except Exception as exc:
+                    logger.debug("Không thể đẩy reward_task_created sang Tray UI: %s", exc)
+            return "EXECUTED", f"Notified reward task #{task_id}"
+
+        if cmd_type == "REFRESH_APPS":
+            self.execution_counts["REFRESH_APPS"] = (
+                self.execution_counts.get("REFRESH_APPS", 0) + 1
+            )
+            if callable(self.on_refresh_apps):
+                try:
+                    self.on_refresh_apps()
+                except Exception as exc:
+                    logger.debug("Lỗi khi chạy callback on_refresh_apps: %s", exc)
+            return "EXECUTED", "Refreshed user app list"
 
         raise ValueError(f"Loại lệnh khẩn không được hỗ trợ: {cmd_type!r}")
 

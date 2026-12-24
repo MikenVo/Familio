@@ -61,6 +61,7 @@ _AUDIT_ACTION_LABELS: dict[str, tuple[str, str]] = {
     "START_PAUSE": ("Tạm nghỉ", "Bật chế độ tạm nghỉ"),
     "END_PAUSE": ("Tạm nghỉ", "Kết thúc chế độ tạm nghỉ"),
     "CREATE_REWARD_TASK": ("Thưởng giờ", "Tạo nhiệm vụ thưởng giờ"),
+    "CHILD_DONE_REWARD_TASK": ("Thưởng giờ", "Con báo đã hoàn thành nhiệm vụ"),
     "COMPLETE_REWARD_TASK": ("Thưởng giờ", "Hoàn thành nhiệm vụ & thưởng giờ"),
     "DELETE_REWARD_TASK": ("Thưởng giờ", "Xóa nhiệm vụ thưởng giờ"),
 }
@@ -290,6 +291,7 @@ class LiveDashboardClient(QObject):
     notify_tray = Signal(str, str)
     eye_care_reminder = Signal()
     eye_care_dismiss = Signal()
+    tasks_changed = Signal()
 
     def __init__(self, ipc_client, parent=None, now=datetime.now):
         super().__init__(parent)
@@ -311,6 +313,7 @@ class LiveDashboardClient(QObject):
         )
         self.paired: bool = False
         self.has_policy: bool = False
+        self.reward_tasks: list[dict[str, Any]] = []
         self.policy_version = "—"
         self.quota = 0
         self.weekday_quota_sec = 0
@@ -444,6 +447,22 @@ class LiveDashboardClient(QObject):
         self._last_records_poll_mono = monotonic()
         self.ipc.request("get_today_activity", {})
         self.ipc.request("get_audit_logs", {"limit": 50})
+        if self.paired:
+            self.ipc.request("get_reward_tasks", {})
+
+    def refresh_reward_tasks(self):
+        if self._ipc_connected and self.paired:
+            self.ipc.request("get_reward_tasks", {})
+
+    def mark_task_done(self, task_id: int) -> bool:
+        if not (self._ipc_connected and self.paired):
+            return False
+        tid = int(task_id)
+        for item in self.reward_tasks:
+            if int(item.get("task_id") or 0) == tid and str(item.get("status") or "").upper() == "PENDING":
+                item["status"] = "CHILD_DONE"
+        self.tasks_changed.emit()
+        return self.ipc.request("mark_reward_task_done", {"task_id": tid})
 
     def set_state(self, state: str):
         if state == "ready" and not self._ipc_connected:
@@ -523,13 +542,32 @@ class LiveDashboardClient(QObject):
                         actor = str(item.get("actor_name") or item.get("actor_role") or "Phụ huynh")
                         ts_val = int(item.get("created_at") or 0)
                         when = datetime.fromtimestamp(ts_val) if ts_val > 0 else self._now()
-                        ip_str = str(item.get("ip_address") or "—")
                         before = _summarize_json_field(item.get("old_value_json"))
                         after = _summarize_json_field(item.get("new_value_json"))
-                        parsed.append(Change(kind, act_label, actor, when, ip_str, before, after))
+                        parsed.append(Change(kind, act_label, actor, when, "—", before, after))
                     self._server_changes = tuple(parsed)
                     self._rebuild_changes()
                     self.state_changed.emit()
+            return
+
+        if action == "get_reward_tasks":
+            if ok:
+                raw_tasks = body.get("tasks")
+                if isinstance(raw_tasks, list):
+                    self.reward_tasks = [dict(t) for t in raw_tasks if isinstance(t, dict)]
+                    self.tasks_changed.emit()
+            return
+
+        if action == "mark_reward_task_done":
+            if ok:
+                tid = int(body.get("task_id") or 0)
+                for item in self.reward_tasks:
+                    if int(item.get("task_id") or 0) == tid:
+                        item["status"] = str(body.get("status") or "CHILD_DONE")
+                self.tasks_changed.emit()
+                self.refresh_reward_tasks()
+            else:
+                self.refresh_reward_tasks()
             return
 
         if action == "verify_parent_password":
@@ -913,10 +951,34 @@ class LiveDashboardClient(QObject):
             self.refresh_records()
             return
 
+        if kind == "reward_task_created":
+            t_title = str(data.get("title") or "").strip()
+            r_min = max(1, int(data.get("reward_min") or 5))
+            msg = str(
+                data.get("message")
+                or f"Ba mẹ vừa giao nhiệm vụ mới: \"{t_title}\" (+{r_min} phút thưởng)."
+            )
+            title_txt = f"Nhiệm vụ mới (+{r_min} phút)"
+            self.add_notice(Notice(title_txt, msg, when, "time_active"))
+            self.alert_event.emit(
+                "reward_task_created",
+                {
+                    "task_id": int(data.get("task_id") or 0),
+                    "title": t_title,
+                    "reward_min": r_min,
+                    "message": msg,
+                },
+            )
+            self.notify_tray.emit(title_txt, msg)
+            self.refresh_reward_tasks()
+            return
+
         if kind == "device_revoked":
             self.revoked = True
             self.paired = False
             self.has_policy = False
+            self.reward_tasks = []
+            self.tasks_changed.emit()
             self.quota = 0
             self.used = 0
             self.remaining = 0
