@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QDialog, QFrame, QLineEdit, QPushButton
 
 from ..components.dashboard import label
-from ..resources import stylesheet
+from ..resources import current_theme, stylesheet
 
 _CODE_ALNUM_RE = re.compile(r"^[A-Z0-9]{8}$")
 
@@ -29,7 +29,7 @@ def validate_enroll_inputs(server_url: str, enroll_code: str) -> tuple[str | Non
     """Validate server URL and 8-char enroll code. Returns (error_msg, clean_url, clean_code)."""
     url = (server_url or "").strip().rstrip("/")
     if not url or not (url.startswith("https://") or url.startswith("http://")):
-        return "Địa chỉ máy chủ phải bắt đầu bằng https:// (ví dụ https://192.168.1.10:8443).", url, ""
+        return "Địa chỉ kết nối chưa đúng định dạng (ví dụ https://192.168.1.10:8443).", url, ""
     code = normalize_enroll_code(enroll_code)
     alnum = code.replace("-", "")
     if not _CODE_ALNUM_RE.match(alnum):
@@ -71,7 +71,7 @@ class EnrollmentDialog(QDialog):
         self.setWindowModality(Qt.WindowModal)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedSize(460, 430)
-        self.setStyleSheet(stylesheet("child_alert.qss"))
+        self.apply_theme(current_theme())
         self.setWindowTitle("Familio · Ghép đôi thiết bị")
 
         self.is_demo = is_demo
@@ -99,7 +99,7 @@ class EnrollmentDialog(QDialog):
         self.title = label(panel, "Kích hoạt thiết bị trẻ", "title", 29, 108, 402, 32)
         self.body = label(
             panel,
-            "Nhập địa chỉ máy chủ Familio và mã ghép đôi 8 ký tự do phụ huynh tạo.",
+            "Nhập địa chỉ kết nối Familio và mã ghép đôi 8 ký tự do bố mẹ tạo.",
             "body",
             29,
             144,
@@ -109,7 +109,7 @@ class EnrollmentDialog(QDialog):
         self.body.setWordWrap(True)
         self.body.setAlignment(Qt.AlignTop | Qt.AlignLeft)
 
-        label(panel, "Địa chỉ máy chủ (OGK-Server)", "caption", 29, 188, 402, 20)
+        label(panel, "Địa chỉ kết nối gia đình", "caption", 29, 188, 402, 20)
         self.server_input = QLineEdit(panel)
         self.server_input.setAccessibleName("Địa chỉ máy chủ")
         self.server_input.setPlaceholderText("https://192.168.1.10:8443")
@@ -153,6 +153,13 @@ class EnrollmentDialog(QDialog):
             btn.setCursor(Qt.PointingHandCursor)
         self.code_input.returnPressed.connect(self.submit)
 
+    def apply_theme(self, mode: str | None = None):
+        self.setStyleSheet(stylesheet("child_alert.qss", mode))
+
+    def open(self):
+        self.apply_theme(current_theme())
+        super().open()
+
     def _format_code(self, text: str):
         if self._formatting:
             return
@@ -177,13 +184,12 @@ class EnrollmentDialog(QDialog):
         self.primary.setEnabled(True)
         info = body if isinstance(body, dict) else {}
         if ok:
-            dev_id = info.get("device_id", "—")
-            self._set_feedback(f"Ghép đôi thành công! Mã thiết bị: {dev_id}", "success")
+            self._set_feedback("Ghép đôi thiết bị thành công!", "success")
             self.enrolled.emit(info)
             self.accept()
         else:
-            msg = str(info.get("message") or "Ghép đôi thiết bị thất bại.")
-            self._set_feedback(f"Ghép đôi thất bại: {msg}", "danger")
+            msg = str(info.get("message") or "Không thể ghép đôi thiết bị lúc này. Vui lòng thử lại.")
+            self._set_feedback(msg, "danger")
 
     def submit(self):
         err, clean_url, clean_code = validate_enroll_inputs(
@@ -194,7 +200,7 @@ class EnrollmentDialog(QDialog):
             return
 
         self.primary.setEnabled(False)
-        self._set_feedback("Đang gửi yêu cầu ghép đôi tới Familio Agent…")
+        self._set_feedback("Đang ghép đôi thiết bị…")
 
         # Chế độ live chuẩn: ủy quyền cho tiến trình Agent thực hiện AuthManager.enroll() qua IPC
         # (tránh lệch quyền DPAPI khi Agent chạy dưới SYSTEM/Admin và tự nạp nóng WS/Sync ngay)
@@ -221,7 +227,6 @@ class EnrollmentDialog(QDialog):
             return
 
         self.primary.setEnabled(True)
-        dev_id = result.get("device_id", "—") if isinstance(result, dict) else "—"
-        self._set_feedback(f"Ghép đôi thành công! Mã thiết bị: {dev_id}", "success")
+        self._set_feedback("Ghép đôi thiết bị thành công!", "success")
         self.enrolled.emit(result)
         self.accept()

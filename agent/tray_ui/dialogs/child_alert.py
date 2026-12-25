@@ -21,7 +21,7 @@ MESSAGES = {
                  "Em được thêm 15 phút. Hãy sử dụng khoảng thời gian này thật hợp lý nhé!"),
     "reward_granted": ("THƯỞNG NHIỆM VỤ", "Chúc mừng em được thưởng giờ!",
                        "Bố mẹ vừa thưởng thêm thời gian sử dụng cho em vì đã hoàn thành nhiệm vụ."),
-    "reward_task_created": ("NHIỆM VỤ MỚI", "Ba mẹ vừa giao nhiệm vụ thưởng giờ!",
+    "reward_task_created": ("NHIỆM VỤ MỚI", "Bố mẹ vừa giao nhiệm vụ thưởng giờ!",
                             "Hoàn thành nhiệm vụ rồi bấm Đã hoàn thành để nhận thêm thời gian nhé."),
     "rejected": ("CHƯA ĐƯỢC DUYỆT", "Lần này chưa được rồi",
                  "Bố mẹ chưa thể đồng ý yêu cầu này. Em có thể trao đổi thêm với bố mẹ nhé."),
@@ -42,13 +42,13 @@ MESSAGES = {
     "lock_countdown": ("MÁY SẮP KHÓA", "Hãy lưu lại bài làm ngay",
                        "Máy tính sẽ tự động khóa sau ít giây nữa."),
     "device_unlocked": ("ĐÃ MỞ KHÓA", "Thiết bị đã được mở khóa",
-                        "Phụ huynh đã mở khóa thiết bị. Em có thể tiếp tục sử dụng nhé!"),
+                        "Bố mẹ đã mở khóa thiết bị. Em có thể tiếp tục sử dụng nhé!"),
     "data_wiped": ("DỮ LIỆU HOẠT ĐỘNG", "Đã xóa lịch sử hoạt động",
-                   "Phụ huynh đã xóa dữ liệu hoạt động cục bộ trên thiết bị này."),
-    "policy_updated": ("CẬP NHẬT CHÍNH SÁCH", "Chính sách vừa được cập nhật",
-                       "Phụ huynh vừa thay đổi quy tắc sử dụng cho thiết bị của em."),
-    "device_revoked": ("MẤT GHÉP ĐÔI", "Thiết bị đã bị thu hồi",
-                       "Phụ huynh đã thu hồi thiết bị khỏi tài khoản gia đình. Vào Cài đặt để ghép đôi lại bằng mã mới."),
+                   "Bố mẹ đã xóa lịch sử hoạt động trên thiết bị này."),
+    "policy_updated": ("CẬP NHẬT CÀI ĐẶT", "Cài đặt vừa được cập nhật",
+                       "Bố mẹ vừa thay đổi cài đặt sử dụng cho thiết bị của em."),
+    "device_revoked": ("NGỪNG LIÊN KẾT", "Thiết bị đã ngừng liên kết",
+                       "Bố mẹ đã gỡ thiết bị này khỏi gia đình. Vào Cài đặt để ghép đôi lại bằng mã mới."),
 }
 
 
@@ -196,9 +196,9 @@ class ChildAlert(QDialog):
             t_title = str(self._event_data.get("title") or "").strip()
             title = f"Nhiệm vụ mới · +{r_mins} phút"
             default_t_body = (
-                f"Ba mẹ vừa giao nhiệm vụ \"{t_title}\". Làm xong em nhớ bấm Đã hoàn thành nhé!"
+                f"Bố mẹ vừa giao nhiệm vụ \"{t_title}\". Làm xong em nhớ bấm Đã hoàn thành nhé!"
                 if t_title
-                else f"Ba mẹ vừa giao một nhiệm vụ thưởng +{r_mins} phút."
+                else f"Bố mẹ vừa giao một nhiệm vụ thưởng +{r_mins} phút."
             )
             body = str(self._event_data.get("message") or default_t_body)
         elif mode == "error" and getattr(self.client, "last_error_message", ""):

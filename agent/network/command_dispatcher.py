@@ -614,7 +614,7 @@ class CommandDispatcher:
             reward_min = max(1, int(payload.get("reward_min") or 5))
             msg = str(
                 payload.get("message")
-                or f"Ba mẹ vừa giao nhiệm vụ mới: \"{title}\" (+{reward_min} phút thưởng)."
+                or f"Bố mẹ vừa giao nhiệm vụ mới: \"{title}\" (+{reward_min} phút thưởng)."
             )
             self.execution_counts["REWARD_TASK_CREATED"] = (
                 self.execution_counts.get("REWARD_TASK_CREATED", 0) + 1

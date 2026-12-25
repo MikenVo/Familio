@@ -126,14 +126,14 @@ class Overview(QWidget):
         pending = bool(waiting)
         self.current_request = waiting[0] if waiting else None
         pairs = [(f"{len(row.devices)} thiết bị", "Trong hồ sơ"),
-                 (duration(used) if used is not None else "Chưa đồng bộ", "Trong hôm nay"),
+                 (duration(used) if used is not None else "Chưa có dữ liệu", "Trong hôm nay"),
                  (duration(max(0, row.quota - used)) if used is not None else "Chưa có dữ liệu", "Trong hạn mức " + duration(row.quota)),
                  (f"{len(waiting)} yêu cầu", "Cần phản hồi" if pending else "Đã xử lý hết")]
         for (_, value, note), (text, detail) in zip(self.values, pairs):
             value.setText(text)
             note.setText(detail)
         self.usage_chart.display(row.report)
-        self.today.setText("Hôm nay · " + (duration(used) if used is not None else "Chưa đồng bộ"))
+        self.today.setText("Hôm nay · " + (duration(used) if used is not None else "Chưa có dữ liệu"))
         self.pending.setVisible(pending)
         self.pending.setText(f"{len(waiting)} đang chờ")
         self.request_title.setText(

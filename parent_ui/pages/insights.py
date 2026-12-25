@@ -191,21 +191,21 @@ class Insights(QWidget):
             if error.code == "SESSION_EXPIRED":
                 self.dash.devices.expired.emit()
             return
-        form = self.form("Báo cáo CSV (UTF-8)")
+        form = self.form("Báo cáo bảng tính")
         view = QPlainTextEdit(readOnly=True)
         view.setPlainText(csv_text)
         form.body.addWidget(view)
         def save_csv():
             path, _ = QFileDialog.getSaveFileName(
                 form,
-                "Lưu báo cáo CSV",
+                "Lưu báo cáo bảng tính",
                 f"familio_report_child_{cid}.csv",
                 "CSV Files (*.csv)",
             )
             if path:
                 with open(path, "w", encoding="utf-8-sig", newline="") as fh:
                     fh.write(csv_text.lstrip("\ufeff"))
-        action(form.body, "Lưu tệp CSV…", save_csv, "primary")
+        action(form.body, "Lưu bảng tính…", save_csv, "primary")
         action(form.body, "Đóng", form.accept)
         form.open()
 
@@ -236,8 +236,8 @@ class Insights(QWidget):
         html = f"""
         <html><body style="font-family: 'Be Vietnam Pro', Arial, sans-serif; color: #1E293B;">
         <h2>Báo cáo hoạt động Familio — {escape(child_name)}</h2>
-        <p>Kỳ báo cáo: {report.start:%d/%m/%Y} – {report.start + timedelta(days=6):%d/%m/%Y} (UTC+7)</p>
-        <p><b>Tổng thời gian:</b> {duration(sum(measured)) if measured else 'Chưa đồng bộ'} |
+        <p>Kỳ báo cáo: {report.start:%d/%m/%Y} – {report.start + timedelta(days=6):%d/%m/%Y}</p>
+        <p><b>Tổng thời gian:</b> {duration(sum(measured)) if measured else 'Chưa có dữ liệu'} |
            <b>Số lần bị chặn:</b> {int(blk.get('total_blocked', 0))} (Ứng dụng: {int(blk.get('blocked_app', 0))}, Trang web: {int(blk.get('blocked_domain', 0))})</p>
         <h3>Top 10 ứng dụng</h3>
         <table border="1" cellspacing="0" cellpadding="6" width="100%"><tr><th>Ứng dụng</th><th>Thời lượng</th></tr>{apps_rows}</table>
@@ -275,9 +275,9 @@ class Insights(QWidget):
         cid = None if self.account_scope or not self.family.profiles else self.family.child_id
         events = self.client.audit_events(cid)
         audit_hint = (
-            "Bộ lọc áp dụng trên nhật ký kiểm toán đã tải của phạm vi đang chọn."
+            "Lọc trong lịch sử thay đổi gần đây."
             if getattr(self.client, "is_live", False)
-            else "Bộ lọc áp dụng trên nhật ký Demo đã tải của phạm vi đang chọn."
+            else "Lọc trong lịch sử mẫu gần đây."
         )
         layout.addWidget(label(audit_hint))
         search = QLineEdit(placeholderText="Tìm người thực hiện, hành động, đối tượng · nhấn Enter")
@@ -328,7 +328,6 @@ class Insights(QWidget):
         old, new = sanitized(event.old_value), sanitized(event.new_value)
         summary_lines = "\n".join(changes(old, new)) or "Không có thay đổi chi tiết."
         view = QPlainTextEdit(readOnly=True)
-        view.setStyleSheet("QPlainTextEdit { background: #EEF2FF; color: #1E293B; border: 1px solid #E2E8F0; border-radius: 10px; padding: 10px; }")
         view.setPlainText(summary_lines)
         form.body.addWidget(view)
         action(form.body, "Đóng", form.accept)
@@ -340,16 +339,16 @@ class Insights(QWidget):
             layout.addWidget(label("Chưa có sự kiện bảo mật nào."))
         for note in notes:
             body = panel(layout,note.text)
-            body.addWidget(label(stamp(note.timestamp)+" UTC+7 · "+("Đã đọc" if note.read else "Chưa đọc")))
+            body.addWidget(label(stamp(note.timestamp)+" · "+("Đã đọc" if note.read else "Chưa đọc")))
             if not note.read:
                 def _mark_read(_, n=note):
                     n.read = True
                     self.dash.refresh_badges()
                     self.render()
                 action(body, "Đánh dấu đã đọc", _mark_read)
-        action(layout,"Mở trung tâm thông báo",lambda:self.dash.menu.choose(11))
+        action(layout,"Mở trung tâm thông báo",lambda:self.dash.menu.choose(5))
         if not getattr(self.client, "is_live", False):
-            options = ["Đăng nhập từ thiết bị mới","Đăng nhập bất thường","Vượt giới hạn thiết bị phụ huynh","Agent bị gỡ cài đặt"]
+            options = ["Đăng nhập từ thiết bị mới","Đăng nhập bất thường","Vượt giới hạn thiết bị phụ huynh","Familio bị gỡ cài đặt"]
             picker = Dropdown(options,text_width=240)
             layout.addWidget(picker)
             def simulate():

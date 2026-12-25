@@ -1,4 +1,8 @@
+import logging
+
 from PySide6.QtCore import QTimer, Signal, Qt
+
+logger = logging.getLogger(__name__)
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
 from parent_ui.api.remote_demo import Notification, RequestStatus
@@ -355,8 +359,8 @@ class Dashboard(QWidget):
         except ApiError as err:
             if err.code == "SESSION_EXPIRED":
                 self.devices.expired.emit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Lỗi cập nhật nền trên Parentio: %s", exc)
 
     def _on_ws_event(self, ev: dict):
         if not isinstance(ev, dict):
@@ -419,7 +423,8 @@ class Dashboard(QWidget):
         except ApiError as err:
             if err.code == "SESSION_EXPIRED":
                 self.devices.expired.emit()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Lỗi xử lý sự kiện thời gian thực trên Parentio: %s", exc)
             self.refresh_badges()
 
     def update_remote(self):

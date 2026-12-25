@@ -110,7 +110,7 @@ class RewardTasksDialog(QDialog):
         head_text = QVBoxLayout()
         title_lbl = QLabel("Nhiệm vụ thưởng giờ")
         title_lbl.setObjectName("dlgTitle")
-        sub_lbl = QLabel("Làm xong việc ba mẹ giao rồi bấm Đã hoàn thành để chờ cộng thêm giờ nhé.")
+        sub_lbl = QLabel("Làm xong việc bố mẹ giao rồi bấm Đã hoàn thành để chờ cộng thêm giờ nhé.")
         sub_lbl.setObjectName("dlgSub")
         sub_lbl.setWordWrap(True)
         head_text.addWidget(title_lbl)
@@ -162,9 +162,9 @@ class RewardTasksDialog(QDialog):
         try:
             if hasattr(self.client, "refresh_reward_tasks"):
                 self.client.refresh_reward_tasks()
-        except Exception as exc:
+        except Exception:
             LOG.exception("Không thể làm mới danh sách nhiệm vụ thưởng giờ")
-            self._local_error = f"Không thể tải danh sách nhiệm vụ: {exc}"
+            self._local_error = "Không thể kết nối lúc này. Vui lòng thử lại sau."
         self.render_tasks()
 
     def _mark_done(self, task_id: int) -> None:
@@ -172,9 +172,9 @@ class RewardTasksDialog(QDialog):
         try:
             if hasattr(self.client, "mark_task_done"):
                 self.client.mark_task_done(task_id)
-        except Exception as exc:
+        except Exception:
             LOG.exception("Không thể gửi trạng thái hoàn thành nhiệm vụ #%s", task_id)
-            self._local_error = f"Không thể gửi trạng thái hoàn thành nhiệm vụ: {exc}"
+            self._local_error = "Không thể kết nối lúc này. Vui lòng thử lại sau."
             self.render_tasks()
 
     def render_tasks(self) -> None:
@@ -235,7 +235,7 @@ class RewardTasksDialog(QDialog):
                 btn.clicked.connect(lambda _checked=False, x=tid: self._mark_done(x))
                 row.addWidget(btn)
             elif status == "CHILD_DONE":
-                badge = QLabel("Đang chờ ba mẹ xác nhận")
+                badge = QLabel("Đang chờ bố mẹ xác nhận")
                 badge.setObjectName("badgeWaiting")
                 row.addWidget(badge)
             else:

@@ -13,10 +13,10 @@ class RequestStatus(Enum):
 
 
 class CommandStatus(Enum):
-    ACCEPTED = "Server Demo đã tiếp nhận"
-    WAITING = "Đang chờ Agent Demo"
-    APPLIED = "Agent Demo đã xác nhận"
-    FAILED = "Lệnh thất bại"
+    ACCEPTED = "Đã tiếp nhận yêu cầu"
+    WAITING = "Đang chờ thiết bị phản hồi"
+    APPLIED = "Thiết bị đã thực hiện"
+    FAILED = "Yêu cầu thất bại"
 
 
 @dataclass
@@ -139,7 +139,7 @@ class RemoteDemo:
         kind = "LOCK" if lock else "UNLOCK"
         self.commands[device_id] = RemoteCommand(device_id, kind, time())
         self.record(device_id, kind, self.locked.get(device_id, False), "ACCEPTED")
-        self.notify(f"{device.device_name} · Server Demo đã tiếp nhận {kind}.")
+        self.notify(f"{device.device_name} · Đã tiếp nhận yêu cầu.")
 
     def ack(self, device_id, ok):
         device = self.device(device_id)

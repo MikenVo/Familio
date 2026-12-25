@@ -18,8 +18,8 @@ class HistoryPage(RecordPage):
     def __init__(self, client):
         super().__init__(
             client,
-            "Nhật ký thay đổi",
-            "Xem lại các thay đổi do phụ huynh thực hiện.",
+            "Lịch sử thay đổi",
+            "Xem lại các thay đổi từ bố mẹ.",
             "Chưa có thay đổi",
         )
         badge = QPushButton("Chỉ xem")
@@ -80,7 +80,7 @@ class HistoryPage(RecordPage):
         p_lay.addWidget(area, 1)
         self.content_layout.addWidget(self.panel, 1)
 
-        self.content_layout.addWidget(make_label("Nhật ký chỉ để xem và không thể chỉnh sửa.", "summary"))
+        self.content_layout.addWidget(make_label("Lịch sử chỉ để xem và không thể chỉnh sửa.", "summary"))
 
         for key in (Qt.Key_Delete, Qt.Key_F2, Qt.Key_Backspace):
             shortcut = QShortcut(QKeySequence(key), self)

@@ -49,4 +49,8 @@ dist/
 *.meta.json
 *.log
 
+# Chứng chỉ công khai copy tạm ở gốc repo khi ghép đôi tách máy
+/root_ca.crt
+/root_ca_sha256.txt
+
 .env

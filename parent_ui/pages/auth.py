@@ -13,7 +13,7 @@ MESSAGES = {
     "SHORT": "Mật khẩu cần ít nhất 10 ký tự.",
     "MISMATCH": "Mật khẩu xác nhận chưa khớp.",
     "INVALID_CREDENTIALS": "Email hoặc mật khẩu không đúng.",
-    "NETWORK": "Không thể kết nối. Vui lòng thử lại.",
+    "NETWORK": "Không thể kết nối lúc này. Vui lòng thử lại sau.",
     "SESSION_LIMIT": "Đã đạt giới hạn phiên đăng nhập trên các thiết bị.",
     "ACCOUNT_LOCKED": "Tài khoản tạm khóa sau 5 lần đăng nhập sai.",
     "RATE_LIMIT": "Bạn đã gửi quá nhiều yêu cầu.",
@@ -98,7 +98,7 @@ class AuthPage(QWidget):
         self.switch.clicked.connect(lambda: self.set_setup(not self.setup))
         self.demo = Dropdown(scenarios or ["Mặc định"])
         self.demo_label = label("DEMO  ·  Chọn kịch bản, chỉ nhập dữ liệu giả", "caption")
-        self.server_badge = label(f"MÁY CHỦ  ·  {server_url}" if server_url else "", "caption")
+        self.server_badge = label(f"Đang kết nối · {server_url}" if server_url else "", "caption")
         for widget in (self.countdown, self.submit, self.switch, self.demo_label, self.demo, self.server_badge):
             form.addWidget(widget)
         if self.live:

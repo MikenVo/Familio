@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from ..components.dashboard import Card, Countdown, Picture, icon
 from ..formatting import duration
 from ..mock_dashboard import DAYS
+from ..resources import is_dark_theme
 from ..services.prefs import get_local_avatar_path, reset_local_avatar, save_local_avatar
 
 
@@ -189,7 +190,7 @@ class HomePage(QWidget):
         status_col = QVBoxLayout()
         status_col.setSpacing(6)
         status_col.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
-        status_col.addWidget(_mk_label("Dịch vụ Familio", "summary"), 0, Qt.AlignRight)
+        status_col.addWidget(_mk_label("Trạng thái bảo vệ", "summary"), 0, Qt.AlignRight)
         self.badge = _mk_label("", "connected", center=True)
         self.badge.setFixedSize(160, 32)
         self.dot = Picture(self.badge, "dot", 45, 13, 6)
@@ -245,8 +246,16 @@ class HomePage(QWidget):
     def refresh_connection(self):
         offline = self.client.state in ("offline", "error")
         self.dot.setVisible(not offline)
-        self.badge.setText("Mất kết nối" if offline else "    Đã kết nối")
-        self.badge.setStyleSheet("color: #c2410c; background: #fff7ed; border-radius: 10px;" if offline else "")
+        self.badge.setText("Tạm ngắt" if offline else "    Đang bật")
+        if offline:
+            style = (
+                "color: #fdba74; background: #431407; border-radius: 10px;"
+                if is_dark_theme()
+                else "color: #c2410c; background: #fff7ed; border-radius: 10px;"
+            )
+            self.badge.setStyleSheet(style)
+        else:
+            self.badge.setStyleSheet("")
 
     def refresh_schedule(self):
         now = self.client.now
@@ -284,7 +293,7 @@ class HomePage(QWidget):
         unpaired = self._is_unpaired()
         self.welcome.setText(self._greeting_text())
         self.subtitle.setText(
-            "Hãy ghép đôi với phụ huynh để bắt đầu sử dụng."
+            "Hãy ghép đôi với bố mẹ để bắt đầu sử dụng."
             if unpaired
             else "Hôm nay mình cùng sử dụng thiết bị thật cân bằng nhé."
         )

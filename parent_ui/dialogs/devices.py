@@ -9,7 +9,7 @@ from parent_ui.components.dialog import ParentioDialog
 from parent_ui.models import ApiError
 
 ERRORS = {
-    "NETWORK": "Lỗi kết nối. Vui lòng thử lại.",
+    "NETWORK": "Không thể kết nối lúc này. Vui lòng thử lại sau.",
     "ACCESS_DENIED": "Bạn không có quyền thực hiện thao tác này.",
     "INVALID_PROFILE": "Tên bé phải từ 1 đến 100 ký tự.",
     "INVALID_CHILD_NAME": "Tên bé phải từ 1 đến 100 ký tự.",
@@ -131,7 +131,7 @@ class RenameDevice(Form):
         self.name.edit.setText(device.device_name)
         self.body.addWidget(self.name)
         if getattr(device, "hostname", ""):
-            self.body.addWidget(label(f"Tên máy gốc (hostname): {device.hostname} (để trống để khôi phục)", "note"))
+            self.body.addWidget(label(f"Tên máy tính gốc: {device.hostname} (để trống để khôi phục)", "note"))
         self.control("Lưu tên thiết bị", lambda: self.run(self.save), "primary")
         self.control("Hủy", self.reject)
 

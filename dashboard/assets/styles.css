@@ -108,6 +108,24 @@
   color: #CBD5E1;
 }
 
+[data-theme="dark"] .btn-secondary {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+[data-theme="dark"] .btn-danger-soft {
+  border-color: #7F1D1D;
+}
+
+[data-theme="dark"] .btn-warning-soft {
+  border-color: #78350F;
+}
+
+[data-theme="dark"] .slot-btn.allowed,
+[data-theme="dark"] .pair-code {
+  color: #C7D2FE;
+}
+
 *, *::before, *::after {
   box-sizing: border-box;
   -webkit-tap-highlight-color: transparent;

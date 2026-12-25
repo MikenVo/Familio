@@ -2,7 +2,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QFrame, QLineEdit, QPushButton
 
-from ..resources import stylesheet
+from ..resources import current_theme, stylesheet
 from ..components.dashboard import label
 
 
@@ -13,7 +13,7 @@ class ParentAccessDialog(QDialog):
         self.setWindowModality(Qt.WindowModal)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedSize(460, 390)
-        self.setStyleSheet(stylesheet("child_alert.qss"))
+        self.apply_theme(current_theme())
         panel = QFrame(self)
         panel.setObjectName("childAlert")
         panel.setGeometry(self.rect())
@@ -66,9 +66,13 @@ class ParentAccessDialog(QDialog):
         self.password.setEchoMode(QLineEdit.Normal if masked else QLineEdit.Password)
         self.toggle.setText("Ẩn" if masked else "Hiện")
 
+    def apply_theme(self, mode: str | None = None):
+        self.setStyleSheet(stylesheet("child_alert.qss", mode))
+
     def start(self, purpose):
         if self.isVisible():
             return
+        self.apply_theme(current_theme())
         self.access.begin(purpose)
         self.open()
 
@@ -108,15 +112,15 @@ class ParentAccessDialog(QDialog):
         tone, secondary, primary, y = "default", "", "Đóng", 218
         if state == "verifying":
             tag, title, tone = "ĐANG XÁC THỰC", "Đang kiểm tra mật khẩu…", "default"
-            body = custom_msg or "Đang xác thực mật khẩu phụ huynh với máy chủ."
+            body = custom_msg or "Đang kiểm tra mật khẩu của bố mẹ…"
             primary = "Đóng"
         elif form:
             tag = "MẬT KHẨU"
-            title = "Xác thực để gỡ cài đặt" if uninstall else "Xác thực phụ huynh"
+            title = "Xác thực để gỡ cài đặt" if uninstall else "Xác thực bố mẹ"
             body = (
-                "Vui lòng nhập mật khẩu tài khoản phụ huynh để tiếp tục."
+                "Vui lòng nhập mật khẩu của bố mẹ để tiếp tục."
                 if is_live
-                else "Vui lòng nhập mật khẩu thử nghiệm của phụ huynh."
+                else "Vui lòng nhập mật khẩu thử nghiệm."
             )
             secondary, primary, y = "Hủy", "Tiếp tục" if uninstall else "Xác nhận", 277
             if state == "wrong":
@@ -132,24 +136,24 @@ class ParentAccessDialog(QDialog):
         elif state == "authenticated":
             tag, title, tone = "ĐÃ XÁC THỰC", "Xác thực thành công", "success"
             body = (
-                custom_msg or "Đã xác thực tài khoản phụ huynh thành công và ghi nhật ký bảo mật."
+                custom_msg or "Đã xác thực thành công."
                 if is_live
-                else "Đã xác thực phụ huynh trong bản mô phỏng. Các cài đặt bảo vệ vẫn được giữ nguyên."
+                else "Đã xác thực trong chế độ xem thử. Các cài đặt bảo vệ vẫn được giữ nguyên."
             )
         elif state == "confirm":
             tag, title, tone = "XÁC NHẬN", "Gỡ cài đặt Familio?", "warning"
             body = (
-                "Nếu xác nhận gỡ cài đặt, sự kiện sẽ được gửi ngay tới phụ huynh và cấu hình mạng DNS sẽ được khôi phục an toàn."
+                "Nếu xác nhận gỡ cài đặt, thông báo sẽ được gửi tới bố mẹ và cài đặt mạng sẽ được khôi phục về mặc định."
                 if is_live
-                else "Nếu gỡ thật, thiết bị sẽ không còn được Familio quản lý, áp dụng hạn mức và lịch sử dụng. Đây chỉ là mô phỏng."
+                else "Nếu gỡ thật, thiết bị sẽ không còn được Familio quản lý. Đây chỉ là chế độ xem thử."
             )
             secondary, primary, y = "Hủy", "Gỡ cài đặt", 227
         elif state == "success":
-            tag, title, tone = "HOÀN TẤT", ("Đã xác thực gỡ cài đặt" if is_live else "Đã mô phỏng gỡ cài đặt"), "success"
+            tag, title, tone = "HOÀN TẤT", ("Đã xác nhận gỡ cài đặt" if is_live else "Đã mô phỏng gỡ cài đặt"), "success"
             body = (
-                custom_msg or "Đã xác thực gỡ cài đặt, ghi nhật ký máy chủ và khôi phục cấu hình mạng."
+                custom_msg or "Đã xác nhận gỡ cài đặt và khôi phục cài đặt mạng."
                 if is_live
-                else "Mô phỏng thành công. Familio vẫn được cài đặt trên thiết bị này."
+                else "Thao tác hoàn tất. Familio vẫn được cài đặt trên thiết bị này."
             )
         elif state == "cancelled":
             tag, title = "ĐÃ HỦY", "Đã hủy gỡ cài đặt"
@@ -157,14 +161,14 @@ class ParentAccessDialog(QDialog):
         elif state == "failure":
             tag, title, tone = "CÓ LỖI XẢY RA", "Chưa thể gỡ cài đặt", "danger"
             body = (
-                custom_msg or "Không thể hoàn tất yêu cầu gỡ cài đặt. Vui lòng thử lại."
+                custom_msg or "Không thể hoàn tất yêu cầu lúc này. Vui lòng thử lại sau."
                 if is_live
-                else "Mô phỏng gỡ cài đặt thất bại. Vui lòng xác thực lại nếu muốn thử lại."
+                else "Không thể hoàn tất thao tác. Vui lòng thử lại."
             )
             secondary, primary = "Đóng", "Thử lại"
         elif state == "offline":
-            tag, title, tone = "MẤT KẾT NỐI", "Chưa thể xác thực", "danger"
-            body = custom_msg or "Không thể kết nối Agent. Vui lòng kiểm tra kết nối rồi thử lại."
+            tag, title, tone = "TẠM NGẮT KẾT NỐI", "Chưa thể xác thực", "danger"
+            body = custom_msg or "Không thể kết nối lúc này. Vui lòng thử lại sau."
             secondary, primary = "Hủy", "Thử lại"
         else:
             return

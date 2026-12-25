@@ -97,6 +97,26 @@ function Resolve-LanIpv4 {
     return "127.0.0.1"
 }
 
+function Test-TcpPortInUse {
+    param([int]$Port)
+    try {
+        $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        if ($conns) { return $true }
+    } catch {}
+    return $false
+}
+
+function Test-UdpPortInUse {
+    param([int]$Port)
+    try {
+        $eps = Get-NetUDPEndpoint -LocalPort $Port -ErrorAction SilentlyContinue | Where-Object {
+            $_.LocalAddress -in @("0.0.0.0", "127.0.0.1", "::", "::1")
+        }
+        if ($eps) { return $true }
+    } catch {}
+    return $false
+}
+
 function Test-FirewallRuleForPort {
     param([int]$Port)
     try {
@@ -167,6 +187,35 @@ if (-not (Test-Path $VenvPython)) {
     Write-Host "[LỖI] Chưa tìm thấy môi trường .venv tại: $VenvPython" -ForegroundColor Red
     Write-Host "Hãy chạy 1 lệnh cài đặt trước: .\setup.ps1" -ForegroundColor Cyan
     exit 1
+}
+
+$venvPyVer = (& "$VenvPython" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null)
+if (-not $venvPyVer -or $venvPyVer.Trim() -ne "3.11") {
+    Write-Host "[LỖI] Môi trường .venv hiện tại không phải Python 3.11 (phát hiện: '$venvPyVer')." -ForegroundColor Red
+    Write-Host "Hãy dựng lại môi trường chuẩn Python 3.11 bằng lệnh: .\setup.ps1 -Force" -ForegroundColor Cyan
+    exit 1
+}
+
+if ($RunServer -and (Test-TcpPortInUse -Port $ServerPort)) {
+    Write-Host ""
+    Write-Host "[LỖI TRÙNG CỔNG TCP $ServerPort]" -ForegroundColor Red
+    Write-Host "Cổng TCP $ServerPort đang được một tiến trình khác sử dụng." -ForegroundColor Yellow
+    Write-Host "Hãy tắt phiên Familio cũ đang chạy (hoặc chọn cổng khác bằng -ServerPort) rồi thử lại." -ForegroundColor Cyan
+    Write-Host ""
+    exit 1
+}
+
+if ($RunChild -and -not $SafeMode -and (Test-UdpPortInUse -Port 53)) {
+    Write-Host ""
+    Write-Host "[LỖI TRÙNG CỔNG UDP 53]" -ForegroundColor Red
+    Write-Host "Cổng UDP 53 đang bị một tiến trình khác chiếm dụng (VPN, Hyper-V/ICS, hoặc phiên Familio cũ)." -ForegroundColor Yellow
+    Write-Host "Hãy tắt dịch vụ đang chiếm cổng 53, hoặc chạy chế độ an toàn: .\run_familio.ps1 -Role $Role -SafeMode" -ForegroundColor Cyan
+    Write-Host ""
+    exit 1
+}
+
+if ($CloudflareUrl -and -not (Get-Command cloudflared -ErrorAction SilentlyContinue)) {
+    Write-Host "[LƯU Ý] Không tìm thấy lệnh 'cloudflared' trên PATH. Đảm bảo Cloudflare Tunnel đang chạy nếu bạn truy cập từ bên ngoài." -ForegroundColor Yellow
 }
 
 $RuntimeDir = Join-Path $RootDir ".runtime"
@@ -245,16 +294,16 @@ if ($RunServer) {
 
     $needCertGen = -not ((Test-Path $ServerCert) -and (Test-Path $ServerKey) -and (Test-Path $RootCaCert) -and (Test-Path $RootCaPin))
     if (-not $needCertGen -and $Lan) {
-        & $VenvPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import cert_has_ip; sys.exit(0 if (cert_has_ip(Path(r'$ServerCert'), '127.0.0.1') and cert_has_ip(Path(r'$ServerCert'), '$CertTargetIp')) else 1)"
+        & "$VenvPython" -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import cert_has_ip; sys.exit(0 if (cert_has_ip(Path(sys.argv[1]), '127.0.0.1') and cert_has_ip(Path(sys.argv[1]), sys.argv[2])) else 1)" "$ServerCert" "$CertTargetIp"
         if ($LASTEXITCODE -ne 0) {
             $needCertGen = $true
         }
     }
 
     if ($needCertGen) {
-        $keepFlag = if ((-not $RegenCa) -and (Test-Path $RootCaCert) -and (Test-Path (Join-Path $CertsDir "root_ca.key"))) { "True" } else { "False" }
+        $keepFlag = if ((-not $RegenCa) -and (Test-Path $RootCaCert) -and (Test-Path (Join-Path $CertsDir "root_ca.key"))) { "1" } else { "0" }
         Write-Host "[CERT] Đang sinh/cập nhật chứng chỉ TLS 1.2+ (SAN: 127.0.0.1$(if ($Lan -and $CertTargetIp -ne '127.0.0.1') { ", $CertTargetIp" }))..." -ForegroundColor Cyan
-        & $VenvPython -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import generate_certs; generate_certs('$CertTargetIp', Path(r'$CertsDir'), keep_existing_ca=$keepFlag)"
+        & "$VenvPython" -c "from pathlib import Path; import sys; sys.path.insert(0, 'server'); from gen_certs import generate_certs; generate_certs(sys.argv[1], Path(sys.argv[2]), keep_existing_ca=(sys.argv[3] == '1'))" "$CertTargetIp" "$CertsDir" "$keepFlag"
         if ($LASTEXITCODE -ne 0) {
             throw "Không thể sinh chứng chỉ TLS tại $CertsDir."
         }

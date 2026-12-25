@@ -1,10 +1,10 @@
 from PySide6.QtWidgets import QCheckBox, QGridLayout, QHBoxLayout
 
 from parent_ui.components.dialog import ParentioDialog
-from parent_ui.components.widgets import Dropdown, Input, button, label
+from parent_ui.components.widgets import Input, button, label
 from parent_ui.models import ApiError
-from parent_ui.pages.policy import PolicyPage, action, panel, spin
-from parent_ui.services.categories import HASH, add_group, budget, category_diff, conflicts, make_rule, put_rule, title
+from parent_ui.pages.policy import PolicyPage, action, panel
+from parent_ui.services.categories import category_diff
 
 DNS_CATEGORIES_VI = [
     ("education", "Giáo dục"),
@@ -156,7 +156,7 @@ class CategoryPage(PolicyPage):
         self._add_label_with_help(
             web_card,
             "Trang web chặn thêm",
-            "Nhập các tên miền cách nhau bởi dấu phẩy, ví dụ: tiktok.com, facebook.com (không cần gõ https://).",
+            "Nhập các tên trang web cách nhau bởi dấu phẩy, ví dụ: tiktok.com, facebook.com.",
         )
         blocked_in = Input("tiktok.com, facebook.com")
         blocked_in.edit.setText(", ".join(dns_ctrl.get("blocked_domains", [])))
@@ -169,7 +169,7 @@ class CategoryPage(PolicyPage):
         self._add_label_with_help(
             web_card,
             "Trang web luôn cho phép",
-            "Các trang web học tập như khanacademy.org sẽ luôn mở được dù thuộc nhóm đang chặn (không cần gõ https://).",
+            "Các trang học tập như khanacademy.org sẽ luôn mở được dù thuộc nhóm đang chặn.",
         )
         allowed_in = Input("khanacademy.org, hcmus.edu.vn")
         allowed_in.edit.setText(", ".join(dns_ctrl.get("allowed_domains", [])))
@@ -279,70 +279,3 @@ class CategoryPage(PolicyPage):
             self.render()
         action(dialog.body, caption, apply, "primary")
         dialog.open()
-
-    def group_form(self, group=None):
-        dialog = self.form("Thêm danh mục" if group is None else "Chỉnh sửa hạn mức")
-        key = Input("Ví dụ: creative")
-        key.edit.setAccessibleName("ID danh mục")
-        dialog.body.addWidget(label("ID danh mục", "field"))
-        dialog.body.addWidget(key)
-        if group is not None:
-            key.edit.setText(group["group_id"])
-            key.edit.setReadOnly(True)
-        limit = None if group is None else group.get("daily_limit_min")
-        number = spin(limit or 0)
-        number.setSuffix(" phút")
-        unlimited = QCheckBox("Không giới hạn")
-        unlimited.setChecked(limit is None)
-        number.setHidden(unlimited.isChecked())
-        unlimited.toggled.connect(number.setHidden)
-        dialog.body.addWidget(label("Hạn mức hằng ngày", "field"))
-        dialog.body.addWidget(number)
-        dialog.body.addWidget(unlimited)
-        def update():
-            minutes = None if unlimited.isChecked() else number.value()
-            if group is None:
-                add_group(self.draft.values["app_control"].setdefault("group_budgets", []), key.edit.text(), minutes)
-            else:
-                group["daily_limit_min"] = minutes
-        self.finish_form(dialog, update, "Lưu vào bản nháp")
-
-    def app_form(self, group, index=None):
-        old = None if index is None else group["apps"][index]
-        dialog = self.form("Thêm quy tắc ứng dụng" if old is None else "Sửa quy tắc ứng dụng")
-        name, digest = Input("Ví dụ: paint.exe"), Input("64 ký tự hex, nếu có")
-        for caption, field in (("Tên tệp ứng dụng", name), ("Mã kiểm tra", digest)):
-            dialog.body.addWidget(label(caption, "field"))
-            dialog.body.addWidget(field)
-        if isinstance(old, dict):
-            name.edit.setText(old.get("app_name") or old.get("name") or old.get("label", ""))
-            raw = old.get("sha256", "")
-            if isinstance(raw, str):
-                digest.edit.setText(raw)
-        elif isinstance(old, str):
-            (digest if HASH.fullmatch(old) else name).edit.setText(old)
-        def update():
-            rule = make_rule(name.edit.text(), digest.edit.text(), old)
-            put_rule(self.groups, group, rule, group if index is not None else None, index)
-        self.finish_form(dialog, update, "Lưu vào bản nháp")
-
-    def delete_group(self, group):
-        key = group["group_id"]
-        if self.ask(f"Xóa nhóm {key}?"):
-            self.groups.remove(group)
-            self.render()
-
-    def remove_app(self, group, index):
-        if self.ask(f"Bỏ {title(group['apps'][index])} khỏi nhóm {group['group_id']}?"):
-            group["apps"].pop(index)
-            self.render()
-
-    def move_form(self, source, index):
-        targets = [g for g in self.groups if g is not source]
-        rule = source["apps"][index]
-        dialog = self.form("Chuyển ứng dụng")
-        dialog.body.addWidget(label(f"Chuyển {title(rule)} sang nhóm"))
-        picker = Dropdown([g["group_id"] for g in targets], text_width=220)
-        dialog.body.addWidget(picker)
-        self.finish_form(dialog, lambda: put_rule(self.groups, targets[picker.current_index], rule, source, index),
-                         "Xác nhận chuyển")

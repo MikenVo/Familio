@@ -109,6 +109,12 @@ Script tự động chuyển thư mục về gốc repo (`Set-Location $PSScript
 - **Android (Chrome):** Truy cập `https://<LAN_IP>:8443/ca.crt` → Cài đặt → Bảo mật → Cài đặt chứng chỉ CA → chọn `familio-root-ca.crt` → mở lại `https://<LAN_IP>:8443/dashboard`.
 - **iOS (Safari):** Mở **Safari**, truy cập `https://<LAN_IP>:8443/ca.crt` → Cho phép → Cài đặt hồ sơ trong *Cài đặt* → bật tin cậy trong *Cài đặt chung → Giới thiệu → Cài đặt tin cậy chứng nhận* → mở `https://<LAN_IP>:8443/dashboard`.
 
+### Xử lý lỗi thường gặp trên máy Windows mới
+- **Thiếu Python 3.11:** Chạy `winget install --id Python.Python.3.11 -e`, mở lại PowerShell rồi chạy `.\setup.ps1`. Nếu đã có sẵn Python 3.11 ở đường dẫn riêng, dùng `.\setup.ps1 -PythonPath "C:\duong-dan\python.exe"`.
+- **Thiếu quyền Administrator (chế độ thật máy trẻ):** Nhấp chuột phải vào PowerShell → chọn **Run as Administrator**, hoặc chạy thử an toàn không cần Admin bằng `.\run_familio.ps1 -SafeMode`.
+- **Trùng cổng `8443` hoặc `53`:** Tắt phiên Familio cũ đang chạy (hoặc tắt tạm VPN/Hyper-V đang giữ cổng `53`). Nếu muốn khôi phục nhanh DNS Windows sau sự cố tắt máy đột ngột, chạy `.\.venv\Scripts\python.exe -m agent.enforcer.dns_proxy --restore-dns --backup-path .\.runtime\agent\dns_backup.json`.
+- **Máy khác trong LAN không kết nối được:** Kiểm tra cùng mạng Wi-Fi/LAN và mở quy tắc Firewall cổng TCP `8443` như lệnh ở trên; đảm bảo đã thay `<LAN_IP_SERVER>` bằng IP thật (không giữ ký tự `< >`).
+
 ---
 
 ## 5. Tài khoản mẫu (chỉ có trong `-SafeMode` / `seed.py --demo`)

@@ -61,8 +61,8 @@ function Resolve-Python311 {
         if ($resolved) { return $resolved }
     }
 
-    # 2. Lệnh python / python3.11 trên PATH
-    foreach ($cmdName in @("python3.11", "python")) {
+    # 2. Lệnh python3.11 / python / python3 trên PATH
+    foreach ($cmdName in @("python3.11", "python", "python3")) {
         $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
         if ($cmd) {
             $resolved = Test-IsPython311 -ExePath $cmd.Source
@@ -139,10 +139,10 @@ if ($Force -and (Test-Path $VenvDir)) {
 
 if (-not (Test-Path $VenvPython)) {
     Write-Host "[2/4] Đang tạo môi trường ảo .venv..." -ForegroundColor Cyan
-    & $Py311 -m venv $VenvDir
+    & "$Py311" -m venv "$VenvDir"
     if ($LASTEXITCODE -ne 0) { throw "Tạo .venv thất bại (exit $LASTEXITCODE)." }
 } else {
-    $existingVer = (& $VenvPython -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null)
+    $existingVer = (& "$VenvPython" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null)
     if ($existingVer -and $existingVer.Trim() -ne "3.11") {
         Write-Host "[LỖI] .venv hiện tại không phải Python 3.11 ($existingVer). Chạy lại với cờ: .\setup.ps1 -Force" -ForegroundColor Red
         exit 1
@@ -151,15 +151,17 @@ if (-not (Test-Path $VenvPython)) {
 }
 
 Write-Host "[3/4] Đang nâng cấp pip và cài đặt gói từ requirements.txt..." -ForegroundColor Cyan
-& $VenvPython -m pip install --upgrade pip
+& "$VenvPython" -m pip install --upgrade pip
 if ($LASTEXITCODE -ne 0) { throw "Nâng cấp pip thất bại." }
 
-& $VenvPython -m pip install -r (Join-Path $PSScriptRoot "requirements.txt")
+$ReqFile = Join-Path $PSScriptRoot "requirements.txt"
+& "$VenvPython" -m pip install -r "$ReqFile"
 if ($LASTEXITCODE -ne 0) { throw "Cài đặt requirements.txt thất bại." }
 
 if ($WithTests) {
     Write-Host "      Đang cài thêm gói kiểm thử từ tests\requirements-test.txt..." -ForegroundColor Cyan
-    & $VenvPython -m pip install -r (Join-Path $PSScriptRoot "tests\requirements-test.txt")
+    $TestReqFile = Join-Path $PSScriptRoot "tests\requirements-test.txt"
+    & "$VenvPython" -m pip install -r "$TestReqFile"
     if ($LASTEXITCODE -ne 0) { throw "Cài đặt tests\requirements-test.txt thất bại." }
 }
 

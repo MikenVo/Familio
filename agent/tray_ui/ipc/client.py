@@ -132,7 +132,7 @@ class AgentClient(QObject):
         while not self._stop.is_set():
             now = monotonic()
             if any(now >= deadline for _, deadline in pending.values()):
-                raise TimeoutError("Agent không trả lời đúng hạn")
+                raise TimeoutError("Không thể kết nối lúc này. Vui lòng thử lại sau.")
             if now >= next_poll and not any(action == "get_status" for action, _ in pending.values()):
                 self._send(transport, pending, "get_status", {})
                 next_poll = now + POLL_SEC
@@ -166,7 +166,7 @@ class AgentClient(QObject):
                 self._stop.wait(0.05)
                 continue
             if not chunk:
-                raise ConnectionError("Kết nối Agent đã đóng")
+                raise ConnectionError("Kết nối tạm ngắt")
             for frame in decoder.feed(chunk):
                 kind = frame.get("kind")
                 if kind == "command":
@@ -199,7 +199,7 @@ class AgentClient(QObject):
     def _request_interrupted(self, action):
         if action not in {"get_status", "ping", "report_activity"}:
             self.response.emit(action, error(
-                "", "DISCONNECTED", "Mất kết nối. Chưa xác nhận kết quả với Agent.",
+                "", "DISCONNECTED", "Không thể kết nối lúc này. Vui lòng thử lại sau.",
             ))
 
     def _run(self):

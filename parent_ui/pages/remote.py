@@ -80,7 +80,7 @@ class RemotePage(QWidget):
         def submit():
             dialog.run(perform)
             if title in ("Khóa ngay", "Mở khóa"):
-                dialog.notice.setText("Đang gửi lệnh tới máy chủ…" if is_live else "Đang gửi lệnh tới Server Demo…")
+                dialog.notice.setText("Đang gửi yêu cầu tới thiết bị…")
         dialog.control(title, submit, "danger" if danger else "primary")
         dialog.finished.connect(lambda: setattr(self, "dialog", None))
         dialog.finished.connect(dialog.deleteLater)

@@ -887,7 +887,7 @@ def test_14_child_reward_tasks_dialog_2way_and_history_no_ip(qapp) -> None:
                 },
             )
             labels_text = [lbl.text() for lbl in dlg.findChildren(QLabel)]
-            assert any("chờ ba mẹ xác nhận" in t.lower() for t in labels_text)
+            assert any("chờ bố mẹ xác nhận" in t.lower() for t in labels_text)
         finally:
             dlg.close()
 
@@ -1162,6 +1162,92 @@ def test_19_formatting_subminute_and_parent_toast_queue(qapp) -> None:
         assert toast.isVisible() is False
     finally:
         toast.close()
+
+
+def test_20_ui_free_of_technical_jargon_and_valid_toast_navigation(qapp) -> None:
+    """Primary UI surfaces avoid technical jargon (Agent/IPC/Named Pipe/Policy/SQLite/WebSocket/v2) and ParentToast uses valid tab index."""
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    from agent.tray_ui.dashboard_window import MainWindow
+    from agent.tray_ui.ipc_dashboard import LiveDashboardClient
+    from parent_ui.components.toast import ParentToast
+    from parent_ui.pages.dashboard import ENTRIES
+
+    forbidden_terms = (
+        "named pipe",
+        "dns proxy",
+        "websocket",
+        "sqlite",
+        "ogk-server",
+        "fail-open",
+        "heartbeat",
+        "traceback",
+        "safemode",
+        "phiên bản chính sách",
+        "đồng bộ chính sách",
+        "đồng bộ ngay",
+        "đồng bộ gần nhất",
+        "nhật ký thay đổi",
+        "dịch vụ familio",
+        "kết nối agent",
+        "familio agent",
+        "child-view",
+    )
+
+    # 1. Child Tray UI rendered text check across pages + dark theme propagation on dialogs
+    ipc = _FakeIpcClient()
+    client = LiveDashboardClient(ipc)
+    ipc.connection_changed.emit(True)
+    win = MainWindow(client)
+    try:
+        ipc.response.emit(
+            "get_status",
+            {
+                "ok": True,
+                "payload": {
+                    "paired": True,
+                    "has_policy": True,
+                    "child_name": "Bé Nam",
+                    "daily_quota_sec": 3600,
+                    "quota_used_sec": 300,
+                    "quota_remaining_sec": 3300,
+                    "is_counting": True,
+                },
+            },
+        )
+        win.apply_theme("dark")
+        assert "#0f172a" in win.settings_page.enroll_dialog.styleSheet().lower() or "#1e293b" in win.settings_page.enroll_dialog.styleSheet().lower()
+        assert "#0f172a" in win.settings_page.dialog.styleSheet().lower() or "#1e293b" in win.settings_page.dialog.styleSheet().lower()
+        win.apply_theme("light")
+
+        all_child_texts = [
+            w.text()
+            for w in (*win.findChildren(QLabel), *win.findChildren(QPushButton))
+            if w.text()
+        ]
+        joined_child = "\n".join(all_child_texts).lower()
+        for term in forbidden_terms:
+            assert term not in joined_child, f"Forbidden jargon {term!r} found in Child Tray UI"
+    finally:
+        win.alert.close()
+        win.tasks_dialog.close()
+        win.close()
+        client.timer.stop()
+        client.realtime_timer.stop()
+
+    # 2. Web Dashboard HTML must avoid forbidden jargon
+    repo_root = Path(__file__).resolve().parents[2]
+    dash_html = (repo_root / "dashboard" / "index.html").read_text(encoding="utf-8").lower()
+    for term in forbidden_terms:
+        assert term not in dash_html, f"Forbidden jargon {term!r} found in dashboard/index.html"
+
+    # 3. ParentToast default target_index is within Dashboard ENTRIES range (0..len-1)
+    toast = ParentToast()
+    try:
+        assert 0 <= toast._target_index < len(ENTRIES)
+    finally:
+        toast.close()
+
 
 
 

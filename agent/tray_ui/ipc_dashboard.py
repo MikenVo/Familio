@@ -45,25 +45,25 @@ _WEB_CATEGORY_LABELS: dict[str, str] = {
 }
 
 _AUDIT_ACTION_LABELS: dict[str, tuple[str, str]] = {
-    "UPDATE_POLICY": ("Hạn mức", "Cập nhật chính sách bảo vệ"),
+    "UPDATE_POLICY": ("Hạn mức", "Cập nhật cài đặt sử dụng"),
     "DECIDE_UNLOCK_REQUEST": ("Xin giờ", "Phản hồi yêu cầu thêm thời gian"),
-    "DISPATCH_COMMAND": ("Thiết bị", "Gửi lệnh điều khiển từ xa"),
-    "ADMIN_DISPATCH": ("Thiết bị", "Gửi lệnh quản trị"),
+    "DISPATCH_COMMAND": ("Thiết bị", "Điều khiển thiết bị từ xa"),
+    "ADMIN_DISPATCH": ("Thiết bị", "Điều khiển thiết bị"),
     "CREATE_ENROLL_CODE": ("Thiết bị", "Tạo mã ghép đôi thiết bị"),
-    "REVOKE_DEVICE": ("Thiết bị", "Thu hồi thiết bị"),
-    "WIPE_CHILD_DATA": ("Dữ liệu", "Xóa dữ liệu hoạt động (F3)"),
-    "CLOCK_SKEW_DETECTED": ("Bảo mật", "Phát hiện lệch đồng hồ hệ thống"),
-    "PARENT_VERIFY_DEVICE": ("Bảo mật", "Xác thực phụ huynh trên máy trẻ"),
-    "PARENT_VERIFY_FAILED": ("Bảo mật", "Nhập sai mật khẩu phụ huynh"),
+    "REVOKE_DEVICE": ("Thiết bị", "Gỡ liên kết thiết bị"),
+    "WIPE_CHILD_DATA": ("Dữ liệu", "Xóa lịch sử hoạt động"),
+    "CLOCK_SKEW_DETECTED": ("Bảo mật", "Phát hiện thay đổi giờ hệ thống"),
+    "PARENT_VERIFY_DEVICE": ("Bảo mật", "Xác thực bố mẹ trên thiết bị"),
+    "PARENT_VERIFY_FAILED": ("Bảo mật", "Nhập sai mật khẩu bố mẹ"),
     "UNINSTALL_REQUESTED": ("Bảo mật", "Xác thực gỡ cài đặt Familio"),
-    "CREATE_CHILD": ("Hồ sơ", "Tạo hồ sơ trẻ"),
-    "UPDATE_CHILD": ("Hồ sơ", "Đổi tên hồ sơ trẻ"),
-    "DELETE_CHILD": ("Hồ sơ", "Xóa hồ sơ trẻ"),
+    "CREATE_CHILD": ("Hồ sơ", "Tạo hồ sơ"),
+    "UPDATE_CHILD": ("Hồ sơ", "Đổi tên hồ sơ"),
+    "DELETE_CHILD": ("Hồ sơ", "Xóa hồ sơ"),
     "UPDATE_DEVICE": ("Thiết bị", "Đổi tên thiết bị"),
     "START_PAUSE": ("Tạm nghỉ", "Bật chế độ tạm nghỉ"),
     "END_PAUSE": ("Tạm nghỉ", "Kết thúc chế độ tạm nghỉ"),
     "CREATE_REWARD_TASK": ("Thưởng giờ", "Tạo nhiệm vụ thưởng giờ"),
-    "CHILD_DONE_REWARD_TASK": ("Thưởng giờ", "Con báo đã hoàn thành nhiệm vụ"),
+    "CHILD_DONE_REWARD_TASK": ("Thưởng giờ", "Em báo đã hoàn thành nhiệm vụ"),
     "COMPLETE_REWARD_TASK": ("Thưởng giờ", "Hoàn thành nhiệm vụ & thưởng giờ"),
     "DELETE_REWARD_TASK": ("Thưởng giờ", "Xóa nhiệm vụ thưởng giờ"),
 }
@@ -148,7 +148,7 @@ class LiveParentAccess(QObject):
         if not self.client.connected and self.state in ("prompt", "wrong", "confirm", "verifying"):
             self._verified_password = None
             self._pending_confirm = False
-            self._set("offline", "Mất kết nối tới Familio Agent.")
+            self._set("offline", "Không thể kết nối lúc này. Vui lòng thử lại sau.")
 
     def begin(self, purpose: str):
         if purpose not in ("manage", "uninstall"):
@@ -158,7 +158,7 @@ class LiveParentAccess(QObject):
         self._verified_password = None
         self._pending_confirm = False
         if not self.client.connected:
-            self._set("offline", "Chưa kết nối tới dịch vụ bảo vệ Familio Agent.")
+            self._set("offline", "Không thể kết nối lúc này. Vui lòng thử lại sau.")
         else:
             self._set("locked" if self.deadline is not None else "prompt")
 
@@ -166,14 +166,14 @@ class LiveParentAccess(QObject):
         if self.state not in ("prompt", "wrong"):
             return
         if not self.client.connected:
-            self._set("offline", "Mất kết nối tới Familio Agent.")
+            self._set("offline", "Không thể kết nối lúc này. Vui lòng thử lại sau.")
             return
         if not password or len(password) < self.minimum:
-            self._set("wrong", f"Mật khẩu phụ huynh phải có ít nhất {self.minimum} ký tự.")
+            self._set("wrong", f"Mật khẩu phải có ít nhất {self.minimum} ký tự.")
             return
         self._verified_password = password if self.purpose == "uninstall" else None
         self._pending_confirm = False
-        self._set("verifying", "Đang xác thực mật khẩu phụ huynh với máy chủ…")
+        self._set("verifying", "Đang kiểm tra mật khẩu…")
         sent = self.client.ipc.request(
             "verify_parent_password",
             {
@@ -184,7 +184,7 @@ class LiveParentAccess(QObject):
         )
         if not sent:
             self._verified_password = None
-            self._set("offline", "Không thể gửi yêu cầu tới Familio Agent.")
+            self._set("offline", "Không thể kết nối lúc này. Vui lòng thử lại sau.")
 
     def confirm_uninstall(self):
         if self.state != "confirm" or self.purpose != "uninstall":
@@ -196,7 +196,7 @@ class LiveParentAccess(QObject):
         pwd = self._verified_password
         self._verified_password = None
         self._pending_confirm = True
-        self._set("verifying", "Đang ghi nhận yêu cầu gỡ cài đặt và khôi phục cấu hình mạng…")
+        self._set("verifying", "Đang xác nhận gỡ cài đặt và khôi phục cài đặt mạng…")
         sent = self.client.ipc.request(
             "verify_parent_password",
             {
@@ -207,7 +207,7 @@ class LiveParentAccess(QObject):
         )
         if not sent:
             self._pending_confirm = False
-            self._set("failure", "Không thể kết nối Familio Agent để hoàn tất gỡ cài đặt.")
+            self._set("failure", "Không thể kết nối lúc này. Vui lòng thử lại sau.")
 
     def handle_ipc_response(self, ok: bool, body: dict[str, Any]):
         if self.state != "verifying":
@@ -477,7 +477,7 @@ class LiveDashboardClient(QObject):
 
     def refresh_reward_tasks(self):
         if not self._ipc_connected:
-            self.reward_tasks_error = "Chưa kết nối tới dịch vụ Familio."
+            self.reward_tasks_error = "Không thể kết nối lúc này. Vui lòng thử lại sau."
             self.tasks_changed.emit()
             return
         if not self.paired:
@@ -488,7 +488,7 @@ class LiveDashboardClient(QObject):
         self.reward_tasks_error = ""
         sent = self.ipc.request("get_reward_tasks", {})
         if not sent:
-            self.reward_tasks_error = "Không thể gửi yêu cầu tải danh sách nhiệm vụ tới dịch vụ Familio."
+            self.reward_tasks_error = "Không thể kết nối lúc này. Vui lòng thử lại sau."
             self.tasks_changed.emit()
 
     def mark_task_done(self, task_id: int) -> bool:
@@ -641,7 +641,7 @@ class LiveDashboardClient(QObject):
 
         if action == "force_sync":
             self._sync_busy = False
-            msg = str(body.get("message") or ("Đã đồng bộ chính sách." if ok else "Không thể đồng bộ."))
+            msg = str(body.get("message") or ("Đã cập nhật cài đặt mới nhất." if ok else "Không thể kết nối lúc này. Vui lòng thử lại sau."))
             if ok:
                 ver = body.get("policy_version")
                 if ver is not None and int(ver) > 0:
@@ -1011,7 +1011,7 @@ class LiveDashboardClient(QObject):
             r_min = max(1, int(data.get("reward_min") or 5))
             msg = str(
                 data.get("message")
-                or f"Ba mẹ vừa giao nhiệm vụ mới: \"{t_title}\" (+{r_min} phút thưởng)."
+                or f"Bố mẹ vừa giao nhiệm vụ mới: \"{t_title}\" (+{r_min} phút thưởng)."
             )
             title_txt = f"Nhiệm vụ mới (+{r_min} phút)"
             if tid > 0 and not any(int(t.get("task_id") or 0) == tid for t in self.reward_tasks):
@@ -1079,7 +1079,7 @@ class LiveDashboardClient(QObject):
         )
         if not sent:
             self.request_state = "error"
-            self.last_error_message = "Đang kết nối dịch vụ bảo vệ. Vui lòng thử lại sau."
+            self.last_error_message = "Không thể kết nối lúc này. Vui lòng thử lại sau."
             self.request_changed.emit("error")
 
     def force_sync(self) -> bool:
@@ -1088,9 +1088,9 @@ class LiveDashboardClient(QObject):
         sent = self.ipc.request("force_sync")
         if sent:
             self._sync_busy = True
-            self.sync_status_changed.emit("Đang đồng bộ chính sách…")
+            self.sync_status_changed.emit("Đang cập nhật cài đặt…")
         else:
-            self.sync_status_changed.emit("Đang kết nối dịch vụ bảo vệ…")
+            self.sync_status_changed.emit("Không thể kết nối lúc này. Vui lòng thử lại sau.")
         return sent
 
     def enroll(self, server_url: str, enroll_code: str) -> bool:
@@ -1108,7 +1108,7 @@ class LiveDashboardClient(QObject):
             False,
             {
                 "code": "DISCONNECTED",
-                "message": "Chưa kết nối tới dịch vụ bảo vệ Familio Agent. Vui lòng khởi chạy Agent rồi thử lại.",
+                "message": "Không thể kết nối lúc này. Vui lòng thử lại sau.",
             },
         )
         return False

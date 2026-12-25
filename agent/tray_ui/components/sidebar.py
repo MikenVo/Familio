@@ -50,7 +50,7 @@ class Sidebar(QFrame):
         entries = (
             ("home", "Trang chủ"), ("activity", "Hoạt động của em"),
             ("calendar", "Lịch sử dụng"), ("time", "Ngân sách thời gian"),
-            ("bell", "Thông báo"), ("history", "Nhật ký thay đổi"),
+            ("bell", "Thông báo"), ("history", "Lịch sử thay đổi"),
             ("settings", "Cài đặt"),
         )
         self.buttons = {}

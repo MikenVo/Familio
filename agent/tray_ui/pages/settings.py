@@ -54,7 +54,7 @@ class SettingsPage(QWidget):
         d_lay.setSpacing(12)
         d_head = QHBoxLayout()
         d_head.addWidget(_lbl("Thông tin thiết bị", "heading"), 1)
-        self.sync_button = QPushButton("Đồng bộ ngay")
+        self.sync_button = QPushButton("Cập nhật ngay")
         self.sync_button.setObjectName("authenticate")
         self.sync_button.setFixedSize(128, 34)
         self.sync_button.setCursor(Qt.PointingHandCursor)
@@ -66,10 +66,10 @@ class SettingsPage(QWidget):
         values = (
             ("Tên thiết bị", sample.device),
             ("Hệ điều hành", sample.system),
-            ("Phiên bản Familio", sample.version),
-            ("Kết nối dịch vụ", ""),
-            ("Đồng bộ gần nhất", ""),
-            ("Phiên bản chính sách", getattr(client, "policy_version", sample.policy_version)),
+            ("Ứng dụng", "Familio"),
+            ("Trạng thái bảo vệ", ""),
+            ("Cập nhật lúc", ""),
+            ("Cài đặt hiện tại", "Đã áp dụng"),
         )
         info_grid = QGridLayout()
         info_grid.setHorizontalSpacing(24)
@@ -122,7 +122,7 @@ class SettingsPage(QWidget):
         m_lay.setContentsMargins(24, 18, 24, 18)
         m_lay.setSpacing(12)
         m_lay.addWidget(_lbl("Quản lý được bảo vệ", "heading"))
-        m_lay.addWidget(_lbl("Những thay đổi này cần mật khẩu hoặc mã ghép đôi từ phụ huynh.", "detail"))
+        m_lay.addWidget(_lbl("Những thay đổi này cần mật khẩu hoặc mã ghép đôi từ bố mẹ.", "detail"))
 
         def _add_manage_row(title_txt: str, desc_txt: str, btn_txt: str, obj_name: str, slot):
             row = QHBoxLayout()
@@ -143,7 +143,7 @@ class SettingsPage(QWidget):
 
         self.enroll = _add_manage_row(
             "Ghép đôi thiết bị",
-            "Kích hoạt thiết bị với mã ghép đôi 8 ký tự từ phụ huynh.",
+            "Kích hoạt thiết bị với mã ghép đôi 8 ký tự từ bố mẹ.",
             "Ghép đôi thiết bị",
             "authenticate",
             self.open_enrollment,
@@ -151,13 +151,13 @@ class SettingsPage(QWidget):
         self.authenticate = _add_manage_row(
             "Cài đặt quản lý",
             "Xác thực để truy cập các tùy chọn bảo vệ thiết bị.",
-            "Xác thực phụ huynh",
+            "Xác thực bố mẹ",
             "authenticate",
             lambda: self.dialog.start("manage"),
         )
         self.uninstall = _add_manage_row(
             "Gỡ cài đặt Familio",
-            "Cần xác thực phụ huynh trước khi tiếp tục.",
+            "Cần xác thực của bố mẹ trước khi tiếp tục.",
             "Gỡ cài đặt Familio",
             "uninstall",
             lambda: self.dialog.start("uninstall"),
@@ -165,9 +165,9 @@ class SettingsPage(QWidget):
         outer.addWidget(manage_card)
 
         footer_text = (
-            "Đang kết nối tới dịch vụ bảo vệ Familio."
+            "Chế độ bảo vệ đang hoạt động."
             if getattr(client, "is_live", False)
-            else "Chế độ mô phỏng cục bộ."
+            else "Chế độ xem thử."
         )
         self.footer = _lbl(footer_text, "summary")
         outer.addWidget(self.footer)
@@ -193,6 +193,10 @@ class SettingsPage(QWidget):
 
     def apply_theme(self, mode: str) -> None:
         self.setStyleSheet(stylesheet("settings.qss", mode))
+        if hasattr(self, "dialog") and hasattr(self.dialog, "apply_theme"):
+            self.dialog.apply_theme(mode)
+        if hasattr(self, "enroll_dialog") and hasattr(self.enroll_dialog, "apply_theme"):
+            self.enroll_dialog.apply_theme(mode)
         if hasattr(self, "light_btn"):
             self._sync_theme_buttons(mode)
 
@@ -204,8 +208,7 @@ class SettingsPage(QWidget):
         self.footer.setText(message)
 
     def _on_enrolled(self, result):
-        dev_id = result.get("device_id", "—") if isinstance(result, dict) else "—"
-        self.footer.setText(f"Đã ghép đôi thiết bị thành công ({dev_id}).")
+        self.footer.setText("Đã ghép đôi thiết bị thành công.")
 
     def open_enrollment(self):
         self.enroll_dialog.open()
@@ -217,12 +220,10 @@ class SettingsPage(QWidget):
             str(getattr(self.client, "device_display_name", "") or self.client.sample.device)
         )
         self.os_field.setText(str(self.client.sample.system))
-        self.connection.setText("●  Đã kết nối" if connected else "●  Mất kết nối")
+        self.connection.setText("●  Đang bật" if connected else "●  Tạm ngắt")
         self.connection.setStyleSheet("color: #22c55e;" if connected else "color: #f97316;")
         self.last_sync.setText("Chưa ghép đôi" if unpaired else self.client.last_sync.strftime("%d/%m/%Y · %H:%M:%S"))
-        self.policy_field.setText(
-            "—" if unpaired else getattr(self.client, "policy_version", self.client.sample.policy_version)
-        )
+        self.policy_field.setText("—" if unpaired else "Đã áp dụng")
         self.sync_button.setEnabled(connected and not unpaired)
 
     def hideEvent(self, event):

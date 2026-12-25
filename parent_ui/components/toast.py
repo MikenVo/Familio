@@ -36,7 +36,7 @@ class ParentToast(QWidget):
             self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)
         self.setFocusPolicy(Qt.NoFocus)
         self.setFixedWidth(368)
-        self._target_index = 11
+        self._target_index = 5
         self._queue: list[tuple[str, str, str, int, int]] = []
         self._current_key: tuple[str, str] | None = None
 
@@ -69,6 +69,7 @@ class ParentToast(QWidget):
             "QPushButton:hover { color: #0F172A; background: #F1F5F9; border-radius: 6px; }"
         )
         close_btn.clicked.connect(self._advance_or_hide)
+        self.close_btn = close_btn
         header.addWidget(close_btn)
         body.addLayout(header)
 
@@ -134,20 +135,45 @@ class ParentToast(QWidget):
         message: str,
         *,
         category: str = "activity",
-        target_index: int = 11,
+        target_index: int = 5,
         duration_ms: int = 6500,
     ) -> None:
+        from parent_ui.resources import current_theme
+
+        dark = current_theme() == "dark"
         accent, bg, tag = _ACCENT_BY_CATEGORY.get(category, _ACCENT_BY_CATEGORY["activity"])
+        if dark:
+            bg = {"security": "#450A0A", "request": "#312E81", "activity": "#042F2E"}.get(category, "#042F2E")
+            accent = {"security": "#F87171", "request": "#818CF8", "activity": "#2DD4BF"}.get(category, "#2DD4BF")
+        card_bg = "#1E293B" if dark else "#FFFFFF"
+        card_border = "#334155" if dark else "#CBD5E1"
+        title_col = "#F8FAFC" if dark else "#0F172A"
+        msg_col = "#CBD5E1" if dark else "#475569"
+        btn_col = "#818CF8" if dark else "#4F46E5"
+        btn_hover = "#312E81" if dark else "#EEF2FF"
+        close_col = "#94A3B8" if dark else "#64748B"
+        close_hover_bg = "#334155" if dark else "#F1F5F9"
+
         self._target_index = target_index
         self._current_key = (title, message)
         self.card.setStyleSheet(
-            f"QFrame#parentToastCard {{ background: white; border: 1px solid #CBD5E1; "
+            f"QFrame#parentToastCard {{ background: {card_bg}; border: 1px solid {card_border}; "
             f"border-left: 5px solid {accent}; border-radius: 12px; }}"
         )
         self.badge.setText(tag)
         self.badge.setStyleSheet(
             f"background: {bg}; color: {accent}; border-radius: 6px; "
             "padding: 2px 8px; font-size: 10px; font-weight: 700;"
+        )
+        self.title_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {title_col};")
+        self.msg_lbl.setStyleSheet(f"font-size: 12px; color: {msg_col};")
+        self.open_btn.setStyleSheet(
+            f"QPushButton {{ border: none; color: {btn_col}; font-size: 12px; font-weight: 600; padding: 4px 8px; }}"
+            f"QPushButton:hover {{ background: {btn_hover}; border-radius: 6px; }}"
+        )
+        self.close_btn.setStyleSheet(
+            f"QPushButton {{ border: none; color: {close_col}; font-size: 16px; font-weight: 700; padding: 0; }}"
+            f"QPushButton:hover {{ color: {title_col}; background: {close_hover_bg}; border-radius: 6px; }}"
         )
         self.title_lbl.setText(title)
         self.msg_lbl.setText(message)
@@ -162,7 +188,7 @@ class ParentToast(QWidget):
         message: str,
         *,
         category: str = "activity",
-        target_index: int = 11,
+        target_index: int = 5,
         duration_ms: int = 6500,
     ) -> None:
         key = (title, message)

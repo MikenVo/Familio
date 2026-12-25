@@ -258,9 +258,9 @@ function deepClone(obj) {
 
 class ApiError extends Error {
   constructor(status, code, message, retryAfter) {
-    super(message || code || `HTTP ${status}`);
+    super(message || "Không thể kết nối lúc này. Vui lòng thử lại sau.");
     this.status = status;
-    this.code = code || "HTTP_ERROR";
+    this.code = code || "NETWORK_ERROR";
     this.retryAfter = Number(retryAfter) || 0;
   }
 }
@@ -298,8 +298,8 @@ async function apiRequest(path, options) {
   }
 
   if (!resp.ok) {
-    const code = (data && data.error_code) || `HTTP_${resp.status}`;
-    const msg = (data && data.message) || `Lỗi máy chủ (${resp.status})`;
+    const code = (data && data.error_code) || `ERR_${resp.status}`;
+    const msg = (data && data.message) || "Không thể kết nối lúc này. Vui lòng thử lại sau.";
     if (resp.status === 401 && !opts.skipAuthRedirect) {
       handleSessionExpired("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
     }
@@ -1865,7 +1865,7 @@ function renderSchedule(container) {
       const appsInput = el("input", {
         type: "text",
         value: appsStr,
-        placeholder: "Ví dụ: roblox.exe, minecraft.exe",
+        placeholder: "Ví dụ: roblox, minecraft",
         disabled: ro,
         onInput: (e) => {
           grp.apps = e.target.value
@@ -2157,14 +2157,14 @@ function renderFilters(container) {
           el("div", { className: "field" }, [
             ...makeLabelWithHelp(
               "Trang web chặn thêm",
-              "Mỗi dòng nhập 1 địa chỉ như tiktok.com hoặc facebook.com (không cần gõ https:// hay www.)."
+              "Mỗi dòng nhập 1 trang web như tiktok.com hoặc facebook.com."
             ),
             blockedDomArea,
           ]),
           el("div", { className: "field" }, [
             ...makeLabelWithHelp(
               "Trang web luôn cho phép",
-              "Các trang web học tập như khanacademy.org sẽ luôn mở được dù thuộc nhóm đang chặn (không cần gõ https://)."
+              "Các trang học tập như khanacademy.org sẽ luôn mở được dù thuộc nhóm đang chặn."
             ),
             allowedDomArea,
           ]),
@@ -2915,7 +2915,9 @@ function showShellScreen() {
   if (setupEl) setupEl.classList.add("hidden");
   document.getElementById("login-view").classList.add("hidden");
   document.getElementById("shell-view").classList.remove("hidden");
-  document.getElementById("sidebar-user").textContent = state.user ? `${state.user.full_name} (${state.user.role})` : "Phụ huynh";
+  const roleLabels = { parent: "Phụ huynh", "child-view": "Chỉ xem", admin: "Quản trị" };
+  const roleVi = state.user ? (roleLabels[state.user.role] || "Phụ huynh") : "Phụ huynh";
+  document.getElementById("sidebar-user").textContent = state.user ? `${state.user.full_name} · ${roleVi}` : "Phụ huynh";
   const banner = document.getElementById("readonly-banner");
   if (isReadOnly()) banner.classList.remove("hidden");
   else banner.classList.add("hidden");

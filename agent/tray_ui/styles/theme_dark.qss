@@ -100,3 +100,10 @@ QMenu#dashboardMenu::separator { height: 1px; background: #334155; margin: 4px 8
 #dashboard #toast {
     background: #334155; color: #f8fafc; font-size: 11px; font-weight: 500; border-radius: 12px;
 }
+QScrollBar:horizontal, QScrollBar:vertical { background: #0f172a; border: none; margin: 0; }
+QScrollBar:horizontal { height: 10px; }
+QScrollBar:vertical { width: 10px; }
+QScrollBar::handle { background: #475569; border-radius: 4px; min-width: 24px; min-height: 24px; }
+QScrollBar::handle:hover { background: #64748b; }
+QScrollBar::sub-line, QScrollBar::add-line { height: 0; width: 0; }
+QScrollBar::sub-page, QScrollBar::add-page { background: transparent; }

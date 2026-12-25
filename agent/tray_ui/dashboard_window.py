@@ -127,6 +127,7 @@ class MainWindow(QMainWindow):
             if pg is not None and hasattr(pg, "apply_theme"):
                 pg.apply_theme(clean)
         # Repaint custom-painted widgets
+        self.home.refresh_connection()
         self.home.clock.update()
         self.home.avatar.update()
         self.pages["calendar"].grid.update()
@@ -144,7 +145,7 @@ class MainWindow(QMainWindow):
 
     def _on_sync_status(self, message: str):
         if self.tray and not self.isVisible():
-            self.tray.notify("Đồng bộ chính sách", message)
+            self.tray.notify("Cập nhật cài đặt", message)
 
     def _on_tray_notification(self, title: str, message: str):
         QApplication.beep()

@@ -2464,7 +2464,7 @@ class IpcPipeServer:
         msg = (
             message
             if message is not None
-            else f"Ba mẹ vừa giao nhiệm vụ mới: \"{title}\" (+{int(reward_min)} phút thưởng)."
+            else f"Bố mẹ vừa giao nhiệm vụ mới: \"{title}\" (+{int(reward_min)} phút thưởng)."
         )
         return self.broadcast_event(
             "reward_task_created",
