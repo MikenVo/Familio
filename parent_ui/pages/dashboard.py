@@ -371,11 +371,16 @@ class Dashboard(QWidget):
         # Suppress silent background sync ACKs and observed app refreshes from parent notifications
         if (
             data.get("silent") is True
-            or ev_type == "device_apps_updated"
-            or (ev_type == "command_ack" and str(data.get("command_type") or "").upper() in ("SYNC_POLICY", "REFRESH_APPS", "REWARD_TASK_CREATED"))
+            or ev_type in ("device_apps_updated", "quota_updated", "device_status_updated")
+            or (ev_type == "command_ack" and str(data.get("command_type") or "").upper() in ("SYNC_POLICY", "REFRESH_APPS", "REFRESH_STATUS", "REWARD_TASK_CREATED"))
         ):
             if ev_type == "device_apps_updated" and self.stack.currentIndex() == 2:
                 self.categories.render()
+            elif ev_type in ("quota_updated", "device_status_updated"):
+                try:
+                    self.refresh_insights()
+                except Exception as exc:
+                    logger.warning("Lỗi làm mới số liệu nền trên Parentio: %s", exc)
             return
 
         category = str(ev.get("category") or "activity")

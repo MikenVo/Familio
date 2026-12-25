@@ -594,7 +594,8 @@ async def heartbeat(
     with get_connection() as conn:
         prev_dev = conn.execute(
             """
-            SELECT d.last_heartbeat_at, d.last_agent_status, d.device_name, d.display_name, d.pause_until,
+            SELECT d.last_heartbeat_at, d.last_agent_status, d.quota_used_sec,
+                   d.device_name, d.display_name, d.pause_until,
                    c.name AS child_name
             FROM devices d
             LEFT JOIN children c ON d.child_id = c.child_id
@@ -602,6 +603,8 @@ async def heartbeat(
             """,
             (body.device_id,),
         ).fetchone()
+        prev_quota_used = int(prev_dev["quota_used_sec"] or 0) if prev_dev is not None else 0
+        prev_agent_status = str(prev_dev["last_agent_status"] or "") if prev_dev is not None else ""
         was_offline = (
             prev_dev is None
             or prev_dev["last_heartbeat_at"] is None
@@ -708,6 +711,31 @@ async def heartbeat(
             title="Thiết bị đã trực tuyến",
             message=f"Thiết bị {dev_name} đã kết nối lại ({body.status}).",
             data={"status": body.status, "device_name": dev_name},
+            ts=now,
+        )
+    elif int(body.quota_used_sec) != prev_quota_used or str(body.status) != prev_agent_status:
+        with get_connection() as conn:
+            today_summary = _compute_child_today_usage_and_quota(conn, int(current_device["child_id"]), now)
+        await push_parent_event(
+            event="device_status_updated",
+            category="activity",
+            child_id=int(current_device["child_id"]),
+            device_id=body.device_id,
+            title="Đã cập nhật thời gian sử dụng",
+            message="",
+            data={
+                "silent": True,
+                "device_id": body.device_id,
+                "status": body.status,
+                "quota_used_sec": int(body.quota_used_sec),
+                "today_duration_sec": today_summary["today_duration_sec"],
+                "base_daily_quota_sec": today_summary["base_daily_quota_sec"],
+                "bonus_quota_sec": today_summary["bonus_quota_sec"],
+                "effective_daily_quota_sec": today_summary["effective_daily_quota_sec"],
+                "remaining_sec": today_summary["remaining_sec"],
+                "is_weekend": today_summary["is_weekend"],
+                "today_day": today_summary["today_str"],
+            },
             ts=now,
         )
 
@@ -1050,6 +1078,7 @@ _FRIENDLY_CMD_LABELS: dict[str, tuple[str, str, bool]] = {
     "WIPE_LOCAL_DATA": ("Đã xóa lịch sử hoạt động", "đã xóa lịch sử cục bộ.", False),
     "REWARD_TASK_CREATED": ("Đã gửi nhiệm vụ mới", "đã nhận nhiệm vụ thưởng giờ mới.", True),
     "REFRESH_APPS": ("Đã cập nhật ứng dụng", "đã gửi danh sách ứng dụng mới nhất.", True),
+    "REFRESH_STATUS": ("Đã làm mới số liệu", "đã cập nhật số liệu mới nhất.", True),
 }
 
 
@@ -1496,7 +1525,7 @@ async def device_report_observed_apps(
 
 
 class WebCommandRequest(BaseModel):
-    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME", "REWARD_TASK_CREATED", "REFRESH_APPS"]
+    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME", "REWARD_TASK_CREATED", "REFRESH_APPS", "REFRESH_STATUS"]
     payload: dict[str, Any] = {}
 
 
@@ -2735,6 +2764,62 @@ async def web_refresh_child_apps(
     return {"ok": True, "dispatched_count": len(dispatched), "dispatched_commands": dispatched}
 
 
+@app.post("/api/v1/web/children/{child_id}/refresh")
+async def web_refresh_child_telemetry(
+    child_id: int,
+    current_parent: dict[str, Any] = Depends(get_current_parent),
+) -> dict[str, Any]:
+    """
+    Phụ huynh chủ động bấm 'Cập nhật' ở tab Báo cáo:
+    - Gửi lệnh REFRESH_STATUS tới các thiết bị đang trực tuyến của bé để đẩy trạng thái + hàng đợi sự kiện ngay.
+    - Chờ ngắn tối đa 1.8 giây để nhận ACK trước khi trả về; nếu thiết bị ngoại tuyến thì trả về ngay, không báo lỗi.
+    """
+    require_parent_or_admin(current_parent)
+    verify_child_ownership(child_id, current_parent)
+    with get_connection() as conn:
+        active_devices = [
+            str(r["device_id"])
+            for r in conn.execute(
+                "SELECT device_id FROM devices WHERE child_id = ? AND status = 'ACTIVE'",
+                (child_id,),
+            ).fetchall()
+        ]
+
+    online_devices = [did for did in active_devices if ws_manager.is_online(did)]
+    dispatched: list[dict[str, Any]] = []
+    ws_cmd_ids: list[int] = []
+    for did in online_devices:
+        res = await dispatch_command(did, "REFRESH_STATUS", {"requested_by": "parent_refresh"})
+        dispatched.append({"device_id": did, **res})
+        if res.get("delivered_ws") and res.get("command_id"):
+            ws_cmd_ids.append(int(res["command_id"]))
+
+    acked_count = 0
+    if ws_cmd_ids:
+        deadline = time.monotonic() + 1.8
+        placeholders = ",".join("?" for _ in ws_cmd_ids)
+        while time.monotonic() < deadline:
+            with get_connection() as conn:
+                done_row = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM commands WHERE command_id IN ({placeholders}) AND status != 'PENDING'",
+                    tuple(ws_cmd_ids),
+                ).fetchone()
+                acked_count = int(done_row["cnt"]) if done_row else 0
+            if acked_count >= len(ws_cmd_ids):
+                break
+            await asyncio.sleep(0.15)
+
+    return {
+        "ok": True,
+        "child_id": child_id,
+        "active_devices": len(active_devices),
+        "online_devices": len(online_devices),
+        "dispatched_count": len(dispatched),
+        "acked_count": acked_count,
+        "synced": bool(ws_cmd_ids and acked_count > 0),
+    }
+
+
 @app.delete("/api/v1/web/tasks/{task_id}")
 async def web_delete_reward_task(
     task_id: int,
@@ -3058,6 +3143,22 @@ async def web_dispatch_command(
                 now,
             ),
         )
+    if body.type == "ADD_TIME":
+        try:
+            add_mins = int(round(float(cmd_payload.get("minutes") or cmd_payload.get("extra_minutes") or 15)))
+        except (TypeError, ValueError):
+            add_mins = 15
+        await push_parent_event(
+            event="quota_updated",
+            category="activity",
+            parent_id=int(row["parent_id"]),
+            child_id=int(row["child_id"]),
+            device_id=device_id,
+            title=f"Đã cộng thêm {add_mins} phút",
+            message="",
+            data={"silent": True, "minutes": add_mins, "source": "quick_command"},
+            ts=now,
+        )
     return result
 
 
@@ -3297,6 +3398,19 @@ async def web_decide_unlock_request(
             ),
         )
 
+    if body.approve:
+        await push_parent_event(
+            event="quota_updated",
+            category="activity",
+            parent_id=int(current_parent["parent_id"]) if current_parent["role"] != "admin" else resolve_parent_id_for_child(child_id),
+            child_id=child_id,
+            device_id=ev["device_id"],
+            title=f"Đã đồng ý cộng thêm {granted_minutes} phút",
+            message="",
+            data={"silent": True, "minutes": granted_minutes, "request_id": request_id, "source": "unlock_request"},
+            ts=now,
+        )
+
     return {
         "request_id": request_id,
         "status": status,
@@ -3304,6 +3418,126 @@ async def web_decide_unlock_request(
         "command_id": command_id,
         "delivered_ws": delivered_ws,
         "decided_at": now,
+    }
+
+
+def _compute_child_today_usage_and_quota(
+    conn: Any,
+    child_id: int,
+    now: int,
+) -> dict[str, Any]:
+    """
+    Tính chuẩn thời lượng đã dùng hôm nay, hạn mức gốc (ngày thường/cuối tuần),
+    tổng thời gian thưởng ADD_TIME trong ngày (UTC+7, chống cộng đúp đa thiết bị theo task_id)
+    và thời gian ước tính còn lại.
+    """
+    tz_utc7 = timezone(timedelta(hours=7))
+    now_dt_vn = datetime.fromtimestamp(now, tz=tz_utc7)
+    today_str = now_dt_vn.strftime("%Y-%m-%d")
+    is_weekend = now_dt_vn.weekday() >= 5
+    today_midnight_ts = int(
+        datetime(now_dt_vn.year, now_dt_vn.month, now_dt_vn.day, tzinfo=tz_utc7).timestamp()
+    )
+    today_start_ts = min(today_midnight_ts, now)
+
+    today_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(duration_sec), 0) AS total_sec
+        FROM events
+        WHERE child_id = ? AND ts >= ?
+          AND type NOT IN ('unlock_request', 'override_granted', 'locked', 'unlocked', 'unlock_attempt_blocked', 'quota_warning')
+        """,
+        (child_id, today_start_ts),
+    ).fetchone()
+    events_today_sec = int(today_row["total_sec"]) if today_row else 0
+
+    live_dev_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(quota_used_sec), 0) AS live_used_sec
+        FROM devices
+        WHERE child_id = ? AND status = 'ACTIVE' AND last_heartbeat_at >= ?
+        """,
+        (child_id, today_start_ts),
+    ).fetchone()
+    live_dev_sec = int(live_dev_row["live_used_sec"]) if live_dev_row else 0
+    today_duration_sec = max(events_today_sec, live_dev_sec)
+
+    base_min = 90
+    pol_row = conn.execute(
+        """
+        SELECT policy_json
+        FROM policies
+        WHERE child_id = ?
+        ORDER BY policy_version DESC
+        LIMIT 1
+        """,
+        (child_id,),
+    ).fetchone()
+    if pol_row is not None and pol_row["policy_json"]:
+        try:
+            pol_obj = json.loads(pol_row["policy_json"])
+            dq = pol_obj.get("daily_quota_min") if isinstance(pol_obj, dict) else None
+            if isinstance(dq, dict):
+                key = "weekend" if is_weekend else "weekday"
+                raw_base = dq.get(key)
+                if raw_base is not None:
+                    base_min = max(1, int(raw_base))
+        except (ValueError, TypeError):
+            pass
+    base_daily_quota_sec = max(60, int(base_min) * 60)
+
+    add_rows = conn.execute(
+        """
+        SELECT c.command_id, c.device_id, c.payload_json
+        FROM commands c
+        JOIN devices d ON c.device_id = d.device_id
+        WHERE d.child_id = ?
+          AND c.type = 'ADD_TIME'
+          AND c.status != 'FAILED'
+          AND c.issued_at >= ?
+        ORDER BY c.command_id ASC
+        """,
+        (child_id, today_start_ts),
+    ).fetchall()
+    bonus_quota_sec = 0
+    seen_task_ids: set[int] = set()
+    for r in add_rows:
+        try:
+            payload = json.loads(r["payload_json"] or "{}")
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        raw_tid = payload.get("task_id")
+        if raw_tid is not None:
+            try:
+                tid = int(raw_tid)
+                if tid in seen_task_ids:
+                    continue
+                seen_task_ids.add(tid)
+            except (TypeError, ValueError):
+                pass
+        raw_mins = payload.get("minutes")
+        if raw_mins is None:
+            raw_mins = payload.get("extra_minutes", 15)
+        try:
+            mins_f = float(raw_mins)
+        except (TypeError, ValueError):
+            mins_f = 0.0
+        if mins_f > 0:
+            bonus_quota_sec += max(1, int(round(mins_f * 60.0)))
+
+    effective_daily_quota_sec = base_daily_quota_sec + bonus_quota_sec
+    remaining_sec = max(0, effective_daily_quota_sec - today_duration_sec)
+    return {
+        "today_str": today_str,
+        "today_start_ts": today_start_ts,
+        "is_weekend": is_weekend,
+        "today_duration_sec": today_duration_sec,
+        "base_daily_quota_sec": base_daily_quota_sec,
+        "bonus_quota_sec": bonus_quota_sec,
+        "effective_daily_quota_sec": effective_daily_quota_sec,
+        "remaining_sec": remaining_sec,
     }
 
 
@@ -3316,16 +3550,13 @@ async def web_child_reports(
     verify_child_ownership(child_id, current_parent)
     days = max(1, min(days, 90))
     now = int(time.time())
-    tz_utc7 = timezone(timedelta(hours=7))
-    now_dt_vn = datetime.fromtimestamp(now, tz=tz_utc7)
-    today_str = now_dt_vn.strftime("%Y-%m-%d")
-    today_midnight_ts = int(
-        datetime(now_dt_vn.year, now_dt_vn.month, now_dt_vn.day, tzinfo=tz_utc7).timestamp()
-    )
     since_ts = now - (days * 86400)
-    today_start_ts = min(today_midnight_ts, now)
 
     with get_connection() as conn:
+        today_summary = _compute_child_today_usage_and_quota(conn, child_id, now)
+        today_str = str(today_summary["today_str"])
+        effective_today_sec = int(today_summary["today_duration_sec"])
+
         daily_rows = conn.execute(
             """
             SELECT date(ts + 25200, 'unixepoch') AS day,
@@ -3338,25 +3569,6 @@ async def web_child_reports(
             """,
             (child_id, since_ts),
         ).fetchall()
-
-        today_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(duration_sec), 0) AS total_sec
-            FROM events
-            WHERE child_id = ? AND ts >= ?
-              AND type NOT IN ('unlock_request', 'override_granted', 'locked', 'unlocked', 'unlock_attempt_blocked', 'quota_warning')
-            """,
-            (child_id, today_start_ts),
-        ).fetchone()
-
-        live_dev_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(quota_used_sec), 0) AS live_used_sec
-            FROM devices
-            WHERE child_id = ? AND status = 'ACTIVE' AND last_heartbeat_at >= ?
-            """,
-            (child_id, today_start_ts),
-        ).fetchone()
 
         top_apps = conn.execute(
             """
@@ -3419,9 +3631,6 @@ async def web_child_reports(
     blocked_map = {r["type"]: int(r["count"]) for r in blocked_rows}
     blocked_app = blocked_map.get("blocked_app", 0)
     blocked_domain = blocked_map.get("blocked_domain", 0)
-    events_today_sec = int(today_row["total_sec"]) if today_row else 0
-    live_dev_sec = int(live_dev_row["live_used_sec"]) if live_dev_row else 0
-    effective_today_sec = max(events_today_sec, live_dev_sec)
 
     daily_by_day: dict[str, int] = {
         str(r["day"]): int(r["total_duration_sec"]) for r in daily_rows if r["day"]
@@ -3468,6 +3677,11 @@ async def web_child_reports(
         "device_names": device_names,
         "days": days,
         "today_duration_sec": effective_today_sec,
+        "base_daily_quota_sec": int(today_summary["base_daily_quota_sec"]),
+        "bonus_quota_sec": int(today_summary["bonus_quota_sec"]),
+        "effective_daily_quota_sec": int(today_summary["effective_daily_quota_sec"]),
+        "remaining_sec": int(today_summary["remaining_sec"]),
+        "is_weekend": bool(today_summary["is_weekend"]),
         "period_duration_sec": week_duration_sec,
         "daily_usage": daily_usage,
         "top_apps": normalized_top_apps,
@@ -3607,7 +3821,7 @@ async def web_wipe_child_data(
 # --- Admin Endpoint: Dispatch lệnh khẩn (đã gắn xác thực Phụ huynh/Admin & chống CSRF/IDOR) ---
 class AdminDispatchRequest(BaseModel):
     device_id: str
-    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME", "REWARD_TASK_CREATED", "REFRESH_APPS"]
+    type: Literal["LOCK", "UNLOCK", "ADD_TIME", "SYNC_POLICY", "WIPE_LOCAL_DATA", "PAUSE", "RESUME", "REWARD_TASK_CREATED", "REFRESH_APPS", "REFRESH_STATUS"]
     payload: dict[str, Any] = {}
 
 

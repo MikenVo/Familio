@@ -2,8 +2,9 @@ from datetime import timedelta
 from hashlib import sha256
 from html import escape
 import json
-from time import time
+from time import monotonic, time
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextDocument
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QMenu, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget
@@ -36,6 +37,7 @@ class Insights(QWidget):
         self.dialog = None
         self.content = None
         self.error_mode = None
+        self._refresh_cooldown_until = 0.0
         self.body = QVBoxLayout(self)
         self.body.addWidget(label(TITLES[index],"title"))
 
@@ -172,9 +174,15 @@ class Insights(QWidget):
             who = "Máy bé" if getattr(ev, "role", "") in ("child", "device") else "Phụ huynh"
             hist_panel.addWidget(label(f"{action_name(ev)}   ·   {who}   ·   {stamp(ev.timestamp)}"))
 
-        # Single "Xuất ▾" dropdown button (CSV / PDF)
+        # "Cập nhật" + "Xuất ▾" buttons
         tools = QHBoxLayout()
         layout.addLayout(tools)
+        if is_live and hasattr(self.client, "refresh_child_data"):
+            refresh_btn = QPushButton("Cập nhật")
+            refresh_btn.setProperty("variant", "outline")
+            refresh_btn.setEnabled(monotonic() >= self._refresh_cooldown_until)
+            refresh_btn.clicked.connect(lambda: self.manual_refresh(cid, refresh_btn))
+            tools.addWidget(refresh_btn)
         export_btn = QPushButton("Xuất ▾")
         export_btn.setProperty("variant", "primary")
         export_menu = QMenu(export_btn)
@@ -183,6 +191,25 @@ class Insights(QWidget):
         export_btn.setMenu(export_menu)
         tools.addWidget(export_btn)
         tools.addStretch()
+
+    def manual_refresh(self, cid, btn):
+        if monotonic() < self._refresh_cooldown_until:
+            return
+        btn.setEnabled(False)
+        btn.setText("Đang cập nhật...")
+        try:
+            self.client.refresh_child_data(cid)
+        except ApiError as error:
+            if error.code == "SESSION_EXPIRED":
+                self.dash.devices.expired.emit()
+                return
+        except Exception:
+            pass
+        self._refresh_cooldown_until = monotonic() + 2.5
+        self.dash.family.refresh(cid)
+        self.dash.refresh_insights()
+        self.dash.toast.show_notification("Đã cập nhật", "Đã cập nhật số liệu mới nhất.", category="activity", target_index=4)
+        QTimer.singleShot(2600, self.render)
 
     def export_csv(self, cid):
         try:

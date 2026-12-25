@@ -238,6 +238,8 @@ class FamilioAgentDaemon:
         self._async_flush_lock = threading.Lock()
         self._async_flush_inflight: bool = False
         self._async_flush_pending: bool = False
+        self._async_hb_lock = threading.Lock()
+        self._async_hb_inflight: bool = False
 
         # Lưu các dependency được tiêm sẵn (nếu có)
         self._injected_storage = storage
@@ -482,6 +484,41 @@ class FamilioAgentDaemon:
     def _on_app_start_detected(self, event: dict[str, Any]) -> None:
         """Đẩy ngay sự kiện `app_start` lên Server để phụ huynh nhận thông báo mở app tức thì."""
         self._trigger_async_event_flush("app_start")
+
+    def _run_telemetry_sync_once(self, reason: str = "refresh") -> None:
+        """Gửi ngay 1 nhịp trạng thái + đẩy hàng đợi sự kiện hiện có lên Server."""
+        if self.sync_client is None or self._stop_event.is_set():
+            return
+        try:
+            self.sync_client.send_heartbeat()
+        except Exception as exc:
+            logger.warning("Lỗi gửi nhanh trạng thái (%s) lên Server: %s", reason, exc)
+        try:
+            self.sync_client.flush_events(max_batches=10)
+        except Exception as exc:
+            logger.warning("Lỗi đẩy nhanh sự kiện (%s) lên Server: %s", reason, exc)
+
+    def _trigger_async_telemetry_sync(self, reason: str = "add_time") -> None:
+        """Đẩy ngay trạng thái + sự kiện ở luồng nền sau khi thực thi ADD_TIME (không chặn IPC/WS)."""
+        if self.sync_client is None or self._stop_event.is_set():
+            return
+        with self._async_hb_lock:
+            if self._async_hb_inflight:
+                return
+            self._async_hb_inflight = True
+
+        def _worker() -> None:
+            try:
+                self._run_telemetry_sync_once(reason=reason)
+            finally:
+                with self._async_hb_lock:
+                    self._async_hb_inflight = False
+
+        threading.Thread(
+            target=_worker,
+            name=f"FamilioTelemetrySync-{reason}",
+            daemon=True,
+        ).start()
 
     # -------------------------------------------------------------------------
     # Trình tự khởi động Offline-First (Startup Sequence)
@@ -1059,6 +1096,15 @@ class FamilioAgentDaemon:
             self.sync_client.sync_policy_if_needed
         )
         self.command_dispatcher.on_refresh_apps = self.sync_client.report_observed_apps
+        self.command_dispatcher.on_refresh_status = lambda: self._run_telemetry_sync_once("refresh_status")
+        prev_on_add_time = getattr(self.command_dispatcher, "on_add_time", None)
+
+        def _chained_on_add_time(ev: dict[str, Any]) -> None:
+            if callable(prev_on_add_time):
+                prev_on_add_time(ev)
+            self._trigger_async_telemetry_sync("add_time")
+
+        self.command_dispatcher.on_add_time = _chained_on_add_time
 
         # Đấu dây đồng hồ tin cậy chống chỉnh giờ (M6) từ SyncClient vào ScreenTimeEnforcer
         if (

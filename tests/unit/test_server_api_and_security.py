@@ -1376,6 +1376,180 @@ def test_26_child_done_ws_broadcast_and_dashboard_ws_contract(
     assert '["overview", "reports", "requests", "notifications"]' in app_js
 
 
+def test_27_add_time_three_flows_update_remaining_without_heartbeat_double_count(
+    server_client: TestClient,
+) -> None:
+    """All 3 ADD_TIME flows immediately increase effective_daily_quota_sec & remaining_sec, deduplicate multi-device tasks, and never double-count on heartbeat."""
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    dev1 = _enroll_sample_device(server_client, csrf, child_id=1, device_name="PC-1", fingerprint="1" * 64)
+    dev2 = _enroll_sample_device(server_client, csrf, child_id=1, device_name="PC-2", fingerprint="2" * 64)
+    dev1_hdr = {"Authorization": f"Bearer {dev1['access_token']}"}
+    now_ts = int(time.time())
+
+    # Initial heartbeat: 600s (10 min) used today
+    hb1 = server_client.post(
+        "/api/v1/heartbeat",
+        json={
+            "device_id": dev1["device_id"],
+            "local_time": now_ts,
+            "policy_version": 1,
+            "status": "ACTIVE",
+            "quota_used_sec": 600,
+            "group_used_sec": {},
+            "tray_ui_alive": True,
+            "clock_skew_detected_sec": 0,
+            "fail_open_active": False,
+        },
+        headers=dev1_hdr,
+    )
+    assert hb1.status_code == 200
+
+    rep0 = server_client.get("/api/v1/web/children/1/reports?days=7").json()
+    base_quota = int(rep0["base_daily_quota_sec"])
+    assert rep0["bonus_quota_sec"] == 0
+    assert rep0["effective_daily_quota_sec"] == base_quota
+    assert rep0["remaining_sec"] == max(0, base_quota - 600)
+
+    # Flow (a): Emergency quick command +15 min
+    r_a = server_client.post(
+        f"/api/v1/web/devices/{dev1['device_id']}/command",
+        json={"type": "ADD_TIME", "payload": {"minutes": 15}},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r_a.status_code == 200
+    rep_a = server_client.get("/api/v1/web/children/1/reports?days=7").json()
+    assert rep_a["bonus_quota_sec"] == 15 * 60
+    assert rep_a["effective_daily_quota_sec"] == base_quota + 15 * 60
+    assert rep_a["remaining_sec"] == base_quota + 15 * 60 - 600
+
+    # Flow (b): Unlock request approval (+20 min)
+    ev_r = server_client.post(
+        "/api/v1/events/batch",
+        json={
+            "idempotency_key": f"req-add-{now_ts}",
+            "events": [
+                {
+                    "ts": now_ts,
+                    "device_id": dev1["device_id"],
+                    "child_id": 1,
+                    "type": "unlock_request",
+                    "subject": "ext-27:20m:Lam bai tap",
+                    "duration_sec": 1200,
+                    "policy_id": 1,
+                }
+            ],
+        },
+        headers=dev1_hdr,
+    )
+    assert ev_r.status_code == 200
+    reqs = server_client.get("/api/v1/web/children/1/unlock-requests").json()["unlock_requests"]
+    req_id = int(reqs[0]["request_id"])
+    r_b = server_client.post(
+        f"/api/v1/web/unlock-requests/{req_id}/decision",
+        json={"approve": True, "minutes": 20},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r_b.status_code == 200
+    rep_b = server_client.get("/api/v1/web/children/1/reports?days=7").json()
+    assert rep_b["bonus_quota_sec"] == 35 * 60
+    assert rep_b["remaining_sec"] == base_quota + 35 * 60 - 600
+
+    # Flow (c): Reward task completed (+10 min dispatched to BOTH dev1 & dev2 -> MUST count +10m once, NOT +20m!)
+    t_r = server_client.post(
+        "/api/v1/web/children/1/tasks",
+        json={"title": "Học tiếng Anh", "reward_min": 10},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert t_r.status_code == 200
+    tid = int(t_r.json()["task_id"])
+    r_c = server_client.post(
+        f"/api/v1/web/tasks/{tid}/complete",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r_c.status_code == 200
+    assert len(r_c.json()["dispatched_commands"]) == 2
+    rep_c = server_client.get("/api/v1/web/children/1/reports?days=7").json()
+    assert rep_c["bonus_quota_sec"] == 45 * 60
+    assert rep_c["effective_daily_quota_sec"] == base_quota + 45 * 60
+    assert rep_c["remaining_sec"] == base_quota + 45 * 60 - 600
+
+    # Subsequent heartbeat arrives (+60s usage = 660s total) -> NO double-counting of bonus_quota_sec!
+    hb2 = server_client.post(
+        "/api/v1/heartbeat",
+        json={
+            "device_id": dev1["device_id"],
+            "local_time": now_ts + 60,
+            "policy_version": 1,
+            "status": "ACTIVE",
+            "quota_used_sec": 660,
+            "group_used_sec": {},
+            "tray_ui_alive": True,
+            "clock_skew_detected_sec": 0,
+            "fail_open_active": False,
+        },
+        headers=dev1_hdr,
+    )
+    assert hb2.status_code == 200
+    rep_after_hb = server_client.get("/api/v1/web/children/1/reports?days=7").json()
+    assert rep_after_hb["bonus_quota_sec"] == 45 * 60
+    assert rep_after_hb["today_duration_sec"] == 660
+    assert rep_after_hb["remaining_sec"] == base_quota + 45 * 60 - 660
+
+
+def test_28_manual_report_refresh_idor_offline_safe_and_command_dispatcher(
+    server_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """POST /web/children/{id}/refresh enforces IDOR/RBAC, handles offline devices gracefully, and CommandDispatcher supports REFRESH_STATUS."""
+    from agent.network.command_dispatcher import CommandDispatcher
+    from agent.storage.db import LocalStorage
+
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    _enroll_sample_device(server_client, csrf, child_id=1)
+
+    # 1. Offline child device -> returns 200 cleanly without hanging or red error
+    ref_ok = server_client.post(
+        "/api/v1/web/children/1/refresh",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert ref_ok.status_code == 200
+    body = ref_ok.json()
+    assert body["ok"] is True
+    assert body["online_devices"] == 0
+    assert body["dispatched_count"] == 0
+
+    # 2. IDOR: accessing non-owned child_id=99 -> 403
+    ref_idor = server_client.post(
+        "/api/v1/web/children/99/refresh",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert ref_idor.status_code == 403
+
+    # 3. Child read-only account cannot invoke refresh -> 403
+    _, child_csrf = _login(server_client, "child@familio.local", "FamilioChild@2026!")
+    ref_child = server_client.post(
+        "/api/v1/web/children/1/refresh",
+        headers={"X-CSRF-Token": child_csrf},
+    )
+    assert ref_child.status_code == 403
+
+    # 4. Agent CommandDispatcher handles REFRESH_STATUS and invokes on_refresh_status callback
+    storage = LocalStorage(tmp_path / "refresh_cmd.db")
+    try:
+        called = []
+        disp = CommandDispatcher(
+            storage=storage,
+            safe_mode=True,
+            on_refresh_status=lambda: called.append("synced"),
+        )
+        res = disp.dispatch({"command_id": 901, "type": "REFRESH_STATUS", "payload": {}})
+        assert res.status == "EXECUTED"
+        assert called == ["synced"]
+    finally:
+        storage.close()
+
+
+
 
 
 

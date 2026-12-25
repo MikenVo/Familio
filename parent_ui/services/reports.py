@@ -38,6 +38,9 @@ class UsageStatistics:
     domains: list = field(default_factory=list)
     blocked_summary: dict = field(default_factory=dict)
     unlock_requests: list = field(default_factory=list)
+    bonus_quota_min: int = 0
+    effective_quota_min: int | None = None
+    remaining_min: int | None = None
 
     @property
     def measured(self):

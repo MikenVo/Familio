@@ -630,6 +630,10 @@ class HttpClient:
         resp = self._request("POST", f"/api/v1/web/children/{int(child_id)}/apps/refresh")
         return resp.json()
 
+    def refresh_child_data(self, child_id: int) -> dict[str, Any]:
+        resp = self._request("POST", f"/api/v1/web/children/{int(child_id)}/refresh")
+        return resp.json()
+
     def revoke(self, device_id: str) -> None:
         self._request("POST", f"/api/v1/web/devices/{device_id}/revoke")
 
@@ -753,6 +757,9 @@ class HttpClient:
             if device_id in (None, dev.device_id):
                 devices_map[dev.device_id] = max(0, dev.quota_used_sec // 60)
 
+        bonus_sec = int(data.get("bonus_quota_sec") or 0)
+        eff_sec = data.get("effective_daily_quota_sec")
+        rem_sec = data.get("remaining_sec")
         return UsageStatistics(
             start=start,
             days=day_slots,
@@ -762,6 +769,9 @@ class HttpClient:
             domains=list(data.get("top_domains", [])),
             blocked_summary=dict(data.get("blocked_summary", {})),
             unlock_requests=list(data.get("unlock_requests", [])),
+            bonus_quota_min=max(0, int(round(bonus_sec / 60))),
+            effective_quota_min=max(1, int(round(int(eff_sec) / 60))) if eff_sec is not None else None,
+            remaining_min=max(0, int(round(int(rem_sec) / 60))) if rem_sec is not None else None,
         )
 
     def export_report_csv(self, child_id: int, days: int = 7) -> str:

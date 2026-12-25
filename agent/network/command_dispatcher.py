@@ -43,6 +43,7 @@ VALID_COMMAND_TYPES: frozenset[str] = frozenset({
     "RESUME",
     "REWARD_TASK_CREATED",
     "REFRESH_APPS",
+    "REFRESH_STATUS",
 })
 
 
@@ -112,6 +113,7 @@ class CommandDispatcher:
         pipe_server: Any = None,
         on_add_time: Callable[[dict[str, Any]], None] | None = None,
         on_refresh_apps: Callable[[], Any] | None = None,
+        on_refresh_status: Callable[[], Any] | None = None,
     ) -> None:
         self.storage: LocalStorage = storage
         self.dns_proxy: Any = dns_proxy
@@ -124,6 +126,7 @@ class CommandDispatcher:
         self.pipe_server: Any = pipe_server
         self.on_add_time: Callable[[dict[str, Any]], None] | None = on_add_time
         self.on_refresh_apps: Callable[[], Any] | None = on_refresh_apps
+        self.on_refresh_status: Callable[[], Any] | None = on_refresh_status
         self._lock = threading.RLock()
 
         # Thống kê số lần thực thi thực tế (không tính các lần bị chặn do trùng command_id)
@@ -641,6 +644,17 @@ class CommandDispatcher:
                 except Exception as exc:
                     logger.warning("Lỗi khi chạy callback on_refresh_apps: %s", exc)
             return "EXECUTED", "Refreshed user app list"
+
+        if cmd_type == "REFRESH_STATUS":
+            self.execution_counts["REFRESH_STATUS"] = (
+                self.execution_counts.get("REFRESH_STATUS", 0) + 1
+            )
+            if callable(self.on_refresh_status):
+                try:
+                    self.on_refresh_status()
+                except Exception as exc:
+                    logger.warning("Lỗi khi chạy callback on_refresh_status: %s", exc)
+            return "EXECUTED", "Refreshed device telemetry and events"
 
         raise ValueError(f"Loại lệnh khẩn không được hỗ trợ: {cmd_type!r}")
 

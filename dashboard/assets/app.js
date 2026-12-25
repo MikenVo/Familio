@@ -110,6 +110,9 @@ const state = {
   refreshInFlight: false,
   refreshQueued: false,
   lastRefreshAt: 0,
+  reportRefreshing: false,
+  reportRefreshCooldownUntil: 0,
+  reportCooldownTimer: null,
   lockoutTimer: null,
   pairTimers: [],
   pauseTickTimer: null,
@@ -454,12 +457,12 @@ function startWsPing() {
 
 function startFallbackPolling() {
   if (state.fallbackPollTimer || !state.user) return;
-  // Nhẹ nhàng đồng bộ nền mỗi 10 giây khi tab đang hiển thị để tránh trình duyệt điện thoại ngủ ngầm mất sự kiện
+  // Chỉ polling dự phòng nhẹ khi mất kết nối trực tiếp; khi đang kết nối trực tiếp sẽ cập nhật qua sự kiện đẩy từ máy bé
   state.fallbackPollTimer = window.setInterval(() => {
-    if (state.user && !document.hidden) {
-      refreshSelectedChildData(true, { light: state.wsConnected });
+    if (!state.wsConnected && state.user && !document.hidden) {
+      refreshSelectedChildData(true, { light: true });
     }
-  }, 10000);
+  }, 15000);
 }
 
 function disconnectWs() {
@@ -504,7 +507,7 @@ function connectWs() {
     state.wsConnected = true;
     state.wsBackoffMs = 1000;
     startWsPing();
-    startFallbackPolling();
+    stopFallbackPolling();
     updateWsIndicator();
   };
 
@@ -584,7 +587,49 @@ function handleRealtimeEvent(msg) {
   const eventType = String(msg.event || "activity");
   const data = msg.data && typeof msg.data === "object" ? msg.data : {};
 
-  // Background silent events (e.g. policy sync ack, observed apps update) refresh silently
+  // Background silent events (e.g. live usage update, policy sync ack, observed apps update) refresh silently
+  if (eventType === "device_status_updated") {
+    if (Number(msg.child_id) === Number(state.selectedChildId)) {
+      const devId = String(data.device_id || msg.device_id || "");
+      const dev = state.devices.find((d) => String(d.device_id) === devId);
+      if (dev) {
+        if (typeof data.quota_used_sec === "number") dev.quota_used_sec = data.quota_used_sec;
+        if (data.status) dev.last_agent_status = String(data.status);
+        dev.last_heartbeat_at = Number(msg.ts) || Math.floor(Date.now() / 1000);
+      }
+      if (state.reports) {
+        if (typeof data.today_duration_sec === "number") {
+          state.reports.today_duration_sec = data.today_duration_sec;
+          const todayDay = String(data.today_day || "");
+          if (todayDay && Array.isArray(state.reports.daily_usage)) {
+            const existingDay = state.reports.daily_usage.find((d) => String(d.day) === todayDay);
+            if (existingDay) {
+              existingDay.total_duration_sec = Math.max(Number(existingDay.total_duration_sec) || 0, data.today_duration_sec);
+            } else {
+              state.reports.daily_usage.push({ day: todayDay, total_duration_sec: data.today_duration_sec });
+            }
+            state.reports.period_duration_sec = state.reports.daily_usage.reduce(
+              (acc, item) => acc + (Number(item.total_duration_sec) || 0),
+              0
+            );
+          }
+        }
+        if (typeof data.base_daily_quota_sec === "number") state.reports.base_daily_quota_sec = data.base_daily_quota_sec;
+        if (typeof data.bonus_quota_sec === "number") state.reports.bonus_quota_sec = data.bonus_quota_sec;
+        if (typeof data.effective_daily_quota_sec === "number") state.reports.effective_daily_quota_sec = data.effective_daily_quota_sec;
+        if (typeof data.remaining_sec === "number") state.reports.remaining_sec = data.remaining_sec;
+        if (typeof data.is_weekend === "boolean") state.reports.is_weekend = data.is_weekend;
+      }
+      if (state.activeTab === "overview" || state.activeTab === "reports") {
+        renderCurrentTab();
+      }
+    }
+    return;
+  }
+  if (eventType === "quota_updated") {
+    refreshSelectedChildData(true, { force: true });
+    return;
+  }
   if (eventType === "device_apps_updated") {
     state.appsRefreshing = false;
     refreshChildAppsOnly();
@@ -592,7 +637,7 @@ function handleRealtimeEvent(msg) {
   }
   if (
     data.silent === true ||
-    (eventType === "command_ack" && ["SYNC_POLICY", "REFRESH_APPS", "REWARD_TASK_CREATED"].includes(String(data.command_type || "").toUpperCase()))
+    (eventType === "command_ack" && ["SYNC_POLICY", "REFRESH_APPS", "REFRESH_STATUS", "REWARD_TASK_CREATED"].includes(String(data.command_type || "").toUpperCase()))
   ) {
     refreshSelectedChildData(true, { force: true });
     return;
@@ -925,11 +970,31 @@ function renderOverview(container) {
   const pendingReqs = state.unlockRequests.filter((r) => r.status === "PENDING");
   const childDoneTasks = state.rewardTasks.filter((t) => t.status === "CHILD_DONE");
   const pendingTasks = state.rewardTasks.filter((t) => t.status === "PENDING");
-  const todaySec = (state.reports && state.reports.today_duration_sec) || 0;
-  const weekdayMin = state.policy && state.policy.daily_quota_min ? state.policy.daily_quota_min.weekday : 90;
-  const quotaSec = Math.max(60, weekdayMin * 60);
-  const remainSec = Math.max(0, quotaSec - todaySec);
-  const pct = Math.min(100, Math.round((todaySec / quotaSec) * 100));
+  const todaySec = (state.reports && Number(state.reports.today_duration_sec)) || 0;
+  const fallbackDay = new Date().getDay();
+  const isWeekend =
+    state.reports && typeof state.reports.is_weekend === "boolean"
+      ? state.reports.is_weekend
+      : fallbackDay === 0 || fallbackDay === 6;
+  const fallbackBaseMin =
+    state.policy && state.policy.daily_quota_min
+      ? Number(isWeekend ? state.policy.daily_quota_min.weekend : state.policy.daily_quota_min.weekday) || 90
+      : 90;
+  const bonusSec = (state.reports && Number(state.reports.bonus_quota_sec)) || 0;
+  const quotaSec =
+    state.reports && Number(state.reports.effective_daily_quota_sec) > 0
+      ? Number(state.reports.effective_daily_quota_sec)
+      : Math.max(60, fallbackBaseMin * 60 + bonusSec);
+  const remainSec =
+    state.reports && typeof state.reports.remaining_sec === "number"
+      ? Math.max(0, Number(state.reports.remaining_sec))
+      : Math.max(0, quotaSec - todaySec);
+  const pct = Math.min(100, Math.round((todaySec / Math.max(60, quotaSec)) * 100));
+  const bonusMin = Math.round(bonusSec / 60);
+  const quotaSubText =
+    bonusMin > 0
+      ? `Hạn mức hôm nay: ${formatDuration(quotaSec)} (gồm +${bonusMin}p thưởng)`
+      : `Hạn mức hôm nay: ${formatDuration(quotaSec)}`;
 
   container.appendChild(
     el("div", { className: "row-between" }, [
@@ -988,7 +1053,7 @@ function renderOverview(container) {
       el("div", { className: "card" }, [
         el("div", { className: "stat-label", text: "Còn lại ước tính" }),
         el("div", { className: "stat-value", text: formatDuration(remainSec) }),
-        el("div", { className: "stat-sub", text: `Hạn mức ngày thường: ${weekdayMin}p` }),
+        el("div", { className: "stat-sub", text: quotaSubText }),
       ]),
       el("div", { className: "card" }, [
         el("div", { className: "stat-label", text: "Thiết bị trực tuyến" }),
@@ -1152,7 +1217,7 @@ function renderOverview(container) {
             body: { type: cmdType, payload: payload || {} },
           });
           showToast("Đã gửi yêu cầu", `"${labelVi}" đang được áp dụng trên máy bé.`, "activity");
-          await refreshSelectedChildData(true);
+          await refreshSelectedChildData(true, { force: true });
         }
       );
     };
@@ -1293,7 +1358,7 @@ function renderRewardTasksCard(container, child) {
               try {
                 await apiRequest(`/api/v1/web/tasks/${task.task_id}/complete`, { method: "POST" });
                 showToast("Đã thưởng giờ!", `Đã cộng +${task.reward_min} phút cho "${task.title}".`, "activity");
-                await refreshSelectedChildData(true);
+                await refreshSelectedChildData(true, { force: true });
               } catch (err) {
                 showToast("Không thể thưởng giờ", err.message, "security");
               }
@@ -2471,7 +2536,7 @@ function renderRequests(container) {
               approve ? `Đã cộng +${reqMins} phút cho máy bé.` : "Đã gửi phản hồi tới máy bé.",
               "activity"
             );
-            await refreshSelectedChildData(true);
+            await refreshSelectedChildData(true, { force: true });
           } catch (err) {
             showToast("Không thể xử lý yêu cầu", err.message, "security");
           }
@@ -2526,6 +2591,36 @@ function formatFriendlyAuditAction(action) {
   return AUDIT_LABELS_VI[key] || "Cập nhật hệ thống";
 }
 
+async function handleManualReportRefresh(cid) {
+  if (!cid || state.reportRefreshing || Date.now() < state.reportRefreshCooldownUntil) {
+    return;
+  }
+  state.reportRefreshing = true;
+  renderCurrentTab();
+  try {
+    if (!isReadOnly()) {
+      await apiRequest(`/api/v1/web/children/${cid}/refresh`, { method: "POST" }).catch(() => null);
+    }
+    await refreshSelectedChildData(true, { force: true });
+    showToast("Đã cập nhật", "Đã cập nhật số liệu mới nhất.", "activity");
+  } catch (err) {
+    showToast("Chưa thể cập nhật", err.message || "Không thể kết nối lúc này. Vui lòng thử lại sau.", "warning");
+  } finally {
+    state.reportRefreshing = false;
+    state.reportRefreshCooldownUntil = Date.now() + 2500;
+    renderCurrentTab();
+    if (state.reportCooldownTimer) {
+      window.clearTimeout(state.reportCooldownTimer);
+    }
+    state.reportCooldownTimer = window.setTimeout(() => {
+      state.reportCooldownTimer = null;
+      if (state.activeTab === "reports") {
+        renderCurrentTab();
+      }
+    }, 2600);
+  }
+}
+
 function renderReports(container) {
   if (!state.selectedChildId) {
     renderEmptyChildState(container);
@@ -2555,6 +2650,15 @@ function renderReports(container) {
     }),
   ]);
 
+  const inCooldown = Date.now() < state.reportRefreshCooldownUntil;
+  const refreshBtn = el("button", {
+    type: "button",
+    className: "btn btn-secondary btn-sm",
+    text: state.reportRefreshing ? "Đang cập nhật..." : "Cập nhật",
+    disabled: state.reportRefreshing || inCooldown,
+    onClick: () => handleManualReportRefresh(cid),
+  });
+
   const exportDropdown = el("div", { className: "dropdown-wrap no-print" }, [
     el("button", {
       type: "button",
@@ -2568,10 +2672,12 @@ function renderReports(container) {
     menu,
   ]);
 
+  const reportActions = el("div", { className: "row-wrap no-print" }, [refreshBtn, exportDropdown]);
+
   container.appendChild(
     el("div", { className: "row-between" }, [
       el("strong", { text: `Báo cáo 7 ngày${child ? ` — ${child.name}` : ""}` }),
-      exportDropdown,
+      reportActions,
     ])
   );
 

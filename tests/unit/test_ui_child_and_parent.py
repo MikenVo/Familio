@@ -1249,5 +1249,51 @@ def test_20_ui_free_of_technical_jargon_and_valid_toast_navigation(qapp) -> None
         toast.close()
 
 
+def test_21_report_refresh_ui_no_jargon_and_overview_uses_effective_quota() -> None:
+    """Manual report refresh UI & bonus quota display avoid technical jargon and reflect effective quota."""
+    import re
+    from parent_ui.services.reports import UsageStatistics, today
+
+    repo_root = Path(__file__).resolve().parents[2]
+    app_js = (repo_root / "dashboard" / "assets" / "app.js").read_text(encoding="utf-8")
+    insights_py = (repo_root / "parent_ui" / "pages" / "insights.py").read_text(encoding="utf-8")
+
+    # 1. Dashboard has manual 'Cập nhật' button, loading state, cooldown, effective quota, and stops polling on WS open
+    assert 'text: state.reportRefreshing ? "Đang cập nhật..." : "Cập nhật"' in app_js
+    assert '"Đã cập nhật số liệu mới nhất."' in app_js
+    assert "effective_daily_quota_sec" in app_js
+    assert "bonus_quota_sec" in app_js
+    assert "remaining_sec" in app_js
+    assert re.search(r"ws\.onopen\s*=\s*\(\)\s*=>\s*\{[^}]*stopFallbackPolling\(\)", app_js, re.DOTALL)
+
+    # 2. Parentio insights page also exposes 'Cập nhật' next to 'Xuất ▾'
+    assert 'QPushButton("Cập nhật")' in insights_py
+    assert 'btn.setText("Đang cập nhật...")' in insights_py
+    assert '"Đã cập nhật số liệu mới nhất."' in insights_py
+
+    # 3. User-facing text literals in showToast(...) and text: "..." must NOT contain technical jargon
+    ui_strings = re.findall(r'(?:text:\s*"([^"]+)"|showToast\(\s*"([^"]+)"\s*,\s*"([^"]+)")', app_js)
+    flat_texts = [s.lower() for tup in ui_strings for s in tup if s]
+    for bad in ("heartbeat", " api ", " ws ", "sync", "flush", "quota", "utc+7"):
+        for txt in flat_texts:
+            assert bad not in f" {txt} ", f"Technical jargon {bad.strip()!r} leaked into UI string: {txt!r}"
+
+    # 4. UsageStatistics supports effective_quota_min / bonus_quota_min / remaining_min
+    stats = UsageStatistics(
+        start=today(),
+        days=[10, None, None, None, None, None, None],
+        groups={},
+        apps={},
+        devices={},
+        bonus_quota_min=15,
+        effective_quota_min=105,
+        remaining_min=95,
+    )
+    assert stats.effective_quota_min == 105
+    assert stats.bonus_quota_min == 15
+    assert stats.remaining_min == 95
+
+
+
 
 
