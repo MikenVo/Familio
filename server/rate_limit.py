@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 WINDOW_SEC = 60
-MAX_REQUESTS_PER_WINDOW = 120  # 120 req/phút/IP (đủ cho Agent heartbeat + Dashboard)
+MAX_REQUESTS_PER_WINDOW = 360  # 360 req/phút/IP (đủ cho Agent + nhiều tab Web/Parentio qua Cloudflare Tunnel)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

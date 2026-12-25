@@ -868,6 +868,58 @@ def test_17_is_user_reportable_app_filters_noisy_helpers_and_keeps_roblox() -> N
     assert resolve_friendly_app_name("RobloxPlayerBeta.exe", None) == "Roblox"
     assert is_user_reportable_app(pid=4002, name="Windows10Universal.exe", exe_path=None) is True
     assert resolve_friendly_app_name("Windows10Universal.exe", None) == "Roblox"
+    for oem_noise in ("Storedesktopextension.exe", "EdgeGameAssist.exe", "ConfigServiceAgent.exe"):
+        assert is_user_reportable_app(pid=4003, name=oem_noise, exe_path=None) is False
+
+
+def test_18_roblox_usage_exceeds_60s_with_access_denied_fallback(tmp_path: Path) -> None:
+    """Active Roblox counts > 60s in group_used_sec and live activity (friendly 'Roblox') even when foreground AccessDenied occurs."""
+    storage = _make_storage(tmp_path)
+    pol = _base_policy()
+    pol["app_control"]["group_budgets"] = [
+        {
+            "group_id": "games",
+            "daily_limit_min": 45,
+            "apps": ["robloxplayerbeta.exe", "windows10universal.exe"],
+        }
+    ]
+    procs = [_FakeProcess(5501, "RobloxPlayerBeta.exe", None)]
+    now_wall = [datetime(2026, 12, 25, 14, 0, 0, tzinfo=TZ_UTC7)]
+    mono = [100.0]
+
+    controller = AppController(
+        storage=storage,
+        policy_dict=pol,
+        scan_interval_sec=0.0,
+        wall_time_fn=lambda: now_wall[0],
+        monotonic_fn=lambda: mono[0],
+        process_iter_fn=lambda: list(procs),
+        # Simulate Roblox Hyperion AccessDenied blocking foreground_proc_fn
+        foreground_proc_fn=lambda: None,
+    )
+
+    today_str = now_wall[0].strftime("%Y-%m-%d")
+    for step in range(1, 76):
+        mono[0] += 1.0
+        now_wall[0] = datetime(2026, 12, 25, 14, 0, 0, tzinfo=TZ_UTC7) + timedelta(seconds=step)
+        controller.tick(
+            now_mono=mono[0],
+            delta=1.0,
+            is_counting=True,
+            fail_open=False,
+            today_str=today_str,
+            lock_active=False,
+            idle_sec=2.0,
+        )
+
+    assert controller.group_used_sec["games"] >= 70
+    live = controller.get_live_today_activity_apps()
+    roblox_rows = [r for r in live if r["name"] == "Roblox"]
+    assert len(roblox_rows) == 1
+    assert roblox_rows[0]["duration_sec"] >= 70
+    assert all(not r["name"].lower().endswith(".exe") for r in live)
+    storage.close()
+
 
 
 

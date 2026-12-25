@@ -1178,6 +1178,205 @@ def test_24_dashboard_audit_labels_match_server_and_default_group_budgets() -> N
     assert len(groups["study"]["apps"]) >= 3
 
 
+def test_25_pre_enrollment_poison_pill_rebind_flushes_unlock_and_app_start_ws(
+    server_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Pre-enrollment placeholder events (0-00000000-...) are rebound on flush so unlock_request & app_start reach Server + Parent WS + Reports."""
+    from agent.network.sync_client import SyncClient
+    from agent.storage.db import LocalStorage
+
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    dev = _enroll_sample_device(server_client, csrf, child_id=1)
+    device_id = str(dev["device_id"])
+    dev_hdr = {"Authorization": f"Bearer {dev['access_token']}"}
+
+    storage = LocalStorage(tmp_path / "agent_rebind.db")
+    try:
+        now_ts = int(time.time())
+        # 1. Pre-enrollment placeholder row that previously caused permanent HTTP 403 poison pill
+        storage.enqueue_event(
+            ts=now_ts - 120,
+            device_id="0-00000000-0000-0000-0000-000000000000",
+            child_id=1,
+            event_type="app_stop",
+            subject="Microsoft Edge",
+            duration_sec=15,
+            policy_id=1,
+        )
+        # Lock it into an old batch_key just like the real failed session
+        first_batch = storage.get_unsynced_batch(limit=50)
+        assert first_batch is not None
+
+        # 2. Enqueue post-enrollment unlock_request, duplicate Roblox app_start (.exe + friendly), and 75s app_stop
+        storage.enqueue_event(
+            ts=now_ts - 30,
+            device_id=device_id,
+            child_id=1,
+            event_type="unlock_request",
+            subject="ext-test01:15m:Con hoc bai",
+            duration_sec=900,
+            policy_id=1,
+        )
+        storage.enqueue_event(
+            ts=now_ts - 20,
+            device_id=device_id,
+            child_id=1,
+            event_type="app_start",
+            subject="robloxplayerbeta.exe",
+            duration_sec=0,
+            policy_id=1,
+        )
+        storage.enqueue_event(
+            ts=now_ts - 19,
+            device_id=device_id,
+            child_id=1,
+            event_type="app_start",
+            subject="Roblox",
+            duration_sec=0,
+            policy_id=1,
+        )
+        storage.enqueue_event(
+            ts=now_ts - 5,
+            device_id=device_id,
+            child_id=1,
+            event_type="app_stop",
+            subject="robloxplayerbeta.exe",
+            duration_sec=75,
+            policy_id=1,
+        )
+
+        class _BridgeAuth:
+            is_enrolled = True
+            policy_secret = str(dev["policy_secret"])
+
+            def __init__(self) -> None:
+                self.device_id = device_id
+                self.child_id = 1
+
+            def request(self, method: str, path: str, **kwargs: Any) -> Any:
+                raw_content = kwargs.get("content")
+                if raw_content is not None:
+                    return server_client.request(
+                        method,
+                        path,
+                        content=raw_content,
+                        headers={**dev_hdr, "Content-Type": "application/json"},
+                    )
+                return server_client.request(method, path, headers=dev_hdr)
+
+        sync = SyncClient(auth_manager=_BridgeAuth(), storage=storage)
+
+        sess_val = server_client.cookies.get("ogk_session")
+        assert sess_val
+        received_ws: list[dict[str, Any]] = []
+        with server_client.websocket_connect(
+            "/api/v1/ws/parent", headers={"cookie": f"ogk_session={sess_val}"}
+        ) as ws:
+            connected = ws.receive_json()
+            assert connected["msg_type"] == "CONNECTED"
+
+            flush_res = sync.flush_events(max_batches=10)
+            assert flush_res["ok"] is True
+            assert flush_res["events_sent"] == 5
+
+            # Expect exactly 2 parent WS events: unlock_request + 1 deduplicated app_launched ("Roblox")
+            for _ in range(2):
+                received_ws.append(ws.receive_json())
+
+        ws_types = [m.get("event") for m in received_ws]
+        assert "unlock_request" in ws_types
+        launched_msgs = [m for m in received_ws if m.get("event") == "app_launched"]
+        assert len(launched_msgs) == 1
+        assert launched_msgs[0]["data"]["app_name"] == "Roblox"
+        assert ".exe" not in launched_msgs[0]["title"].lower()
+
+        # Heartbeat reports 180s live usage -> /reports reflects max(events, live heartbeat) & merges top_apps cleanly
+        hb_res = server_client.post(
+            "/api/v1/heartbeat",
+            json={
+                "device_id": device_id,
+                "local_time": now_ts,
+                "policy_version": 1,
+                "status": "ACTIVE",
+                "quota_used_sec": 180,
+                "group_used_sec": {"games": 75},
+                "tray_ui_alive": True,
+                "clock_skew_detected_sec": 0,
+                "fail_open_active": False,
+            },
+            headers=dev_hdr,
+        )
+        assert hb_res.status_code == 200
+
+        rep = server_client.get("/api/v1/web/children/1/reports?days=7")
+        assert rep.status_code == 200
+        rep_body = rep.json()
+        assert rep_body["today_duration_sec"] >= 180
+        assert rep_body["period_duration_sec"] >= 180
+        assert len(rep_body["daily_usage"]) >= 1
+        top_names = [a["subject"] for a in rep_body["top_apps"]]
+        assert "Roblox" in top_names
+        assert all(not n.lower().endswith(".exe") for n in top_names)
+        roblox_entry = next(a for a in rep_body["top_apps"] if a["subject"] == "Roblox")
+        assert roblox_entry["total_duration_sec"] >= 75
+
+        reqs = server_client.get("/api/v1/web/children/1/unlock-requests")
+        assert reqs.status_code == 200
+        assert any(r["reason"] == "Con hoc bai" for r in reqs.json()["unlock_requests"])
+    finally:
+        storage.close()
+
+
+def test_26_child_done_ws_broadcast_and_dashboard_ws_contract(
+    server_client: TestClient,
+) -> None:
+    """POST /device/tasks/{id}/child-done pushes reward_task_child_done to Parent WS and matches dashboard/assets/app.js."""
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    dev = _enroll_sample_device(server_client, csrf, child_id=1)
+    dev_hdr = {"Authorization": f"Bearer {dev['access_token']}"}
+
+    create_r = server_client.post(
+        "/api/v1/web/children/1/tasks",
+        json={"title": "Rửa bát", "reward_min": 15},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert create_r.status_code == 200
+    task_id = int(create_r.json()["task_id"])
+
+    sess_val = server_client.cookies.get("ogk_session")
+    assert sess_val
+    with server_client.websocket_connect(
+        "/api/v1/ws/parent", headers={"cookie": f"ogk_session={sess_val}"}
+    ) as ws:
+        assert ws.receive_json()["msg_type"] == "CONNECTED"
+        done_r = server_client.post(
+            f"/api/v1/device/tasks/{task_id}/child-done",
+            headers=dev_hdr,
+        )
+        assert done_r.status_code == 200
+        ev = ws.receive_json()
+        assert ev["msg_type"] == "EVENT"
+        assert ev["event"] == "reward_task_child_done"
+        assert ev["data"]["task_id"] == task_id
+        assert ev["data"]["status"] == "CHILD_DONE"
+
+    repo_root = Path(__file__).resolve().parents[2]
+    app_js = (repo_root / "dashboard" / "assets" / "app.js").read_text(encoding="utf-8")
+    for ws_event in (
+        "unlock_request",
+        "reward_task_child_done",
+        "reward_task_completed",
+        "app_launched",
+        "device_apps_updated",
+    ):
+        assert f'"{ws_event}"' in app_js, f"dashboard/assets/app.js missing WS event handler for {ws_event}"
+    assert "startWsPing()" in app_js
+    assert "startFallbackPolling()" in app_js
+    assert '["overview", "reports", "requests", "notifications"]' in app_js
+
+
+
 
 
 

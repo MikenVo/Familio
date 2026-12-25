@@ -6,6 +6,7 @@ Chạy HTTPS/WSS trên cổng 8443.
 import asyncio
 from contextlib import asynccontextmanager
 import csv
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import io
@@ -824,6 +825,7 @@ async def events_batch(
 
     # Đẩy thông báo real-time tới Parentio cho các sự kiện quan trọng từ máy trẻ
     parent_id, _, dev_name = resolve_owner_for_device(current_device["device_id"])
+    seen_launched_in_batch: set[tuple[int, str]] = set()
     for ev_id, e in inserted_events:
         if e.type == "unlock_request":
             client_req_id, req_min, reason_text = _parse_unlock_request_subject(e.subject, int(e.duration_sec))
@@ -911,7 +913,13 @@ async def events_batch(
             )
         elif e.type == "app_start":
             clean_app = _friendly_subject_app_name(e.subject)
-            if clean_app and clean_app.lower() not in ("máy tính", "system", "unknown"):
+            dedup_key = (int(e.child_id), clean_app.lower())
+            if (
+                clean_app
+                and clean_app.lower() not in ("máy tính", "system", "unknown")
+                and dedup_key not in seen_launched_in_batch
+            ):
+                seen_launched_in_batch.add(dedup_key)
                 c_row = None
                 with get_connection() as conn:
                     c_row = conn.execute("SELECT name FROM children WHERE child_id = ?", (int(e.child_id),)).fetchone()
@@ -947,12 +955,43 @@ _FRIENDLY_LOCK_REASONS: dict[str, str] = {
 }
 
 
+_FRIENDLY_EXE_MAP: dict[str, str] = {
+    "robloxplayerbeta.exe": "Roblox",
+    "robloxplayerlauncher.exe": "Roblox",
+    "roblox.exe": "Roblox",
+    "windows10universal.exe": "Roblox",
+    "robloxstudiobeta.exe": "Roblox Studio",
+    "minecraft.exe": "Minecraft",
+    "minecraftlauncher.exe": "Minecraft",
+    "leagueclient.exe": "League of Legends",
+    "league of legends.exe": "League of Legends",
+    "valorant.exe": "Valorant",
+    "valorant-win64-shipping.exe": "Valorant",
+    "chrome.exe": "Google Chrome",
+    "msedge.exe": "Microsoft Edge",
+    "firefox.exe": "Mozilla Firefox",
+    "code.exe": "Visual Studio Code",
+    "discord.exe": "Discord",
+    "zalo.exe": "Zalo",
+    "notepad.exe": "Notepad",
+    "winword.exe": "Microsoft Word",
+    "excel.exe": "Microsoft Excel",
+    "powerpnt.exe": "Microsoft PowerPoint",
+    "onenote.exe": "Microsoft OneNote",
+}
+
+
 def _friendly_subject_app_name(raw_subject: str) -> str:
     txt = str(raw_subject or "").strip()
     if "|" in txt:
         txt = txt.split("|", 1)[0].strip()
-    if txt.lower().endswith(".exe"):
+    low = txt.lower()
+    if low in _FRIENDLY_EXE_MAP:
+        return _FRIENDLY_EXE_MAP[low]
+    if low.endswith(".exe"):
         txt = txt[:-4].strip()
+        if (txt.lower() + ".exe") in _FRIENDLY_EXE_MAP:
+            return _FRIENDLY_EXE_MAP[txt.lower() + ".exe"]
     return txt or "Ứng dụng"
 
 
@@ -3277,17 +3316,23 @@ async def web_child_reports(
     verify_child_ownership(child_id, current_parent)
     days = max(1, min(days, 90))
     now = int(time.time())
+    tz_utc7 = timezone(timedelta(hours=7))
+    now_dt_vn = datetime.fromtimestamp(now, tz=tz_utc7)
+    today_str = now_dt_vn.strftime("%Y-%m-%d")
+    today_midnight_ts = int(
+        datetime(now_dt_vn.year, now_dt_vn.month, now_dt_vn.day, tzinfo=tz_utc7).timestamp()
+    )
     since_ts = now - (days * 86400)
-    today_start_ts = now - 86400
+    today_start_ts = min(today_midnight_ts, now)
 
     with get_connection() as conn:
         daily_rows = conn.execute(
             """
-            SELECT date(ts, 'unixepoch', 'localtime') AS day,
+            SELECT date(ts + 25200, 'unixepoch') AS day,
                    COALESCE(SUM(duration_sec), 0) AS total_duration_sec
             FROM events
             WHERE child_id = ? AND ts >= ?
-              AND type NOT IN ('unlock_request', 'override_granted')
+              AND type NOT IN ('unlock_request', 'override_granted', 'locked', 'unlocked', 'unlock_attempt_blocked', 'quota_warning')
             GROUP BY day
             ORDER BY day ASC
             """,
@@ -3299,7 +3344,16 @@ async def web_child_reports(
             SELECT COALESCE(SUM(duration_sec), 0) AS total_sec
             FROM events
             WHERE child_id = ? AND ts >= ?
-              AND type NOT IN ('unlock_request', 'override_granted')
+              AND type NOT IN ('unlock_request', 'override_granted', 'locked', 'unlocked', 'unlock_attempt_blocked', 'quota_warning')
+            """,
+            (child_id, today_start_ts),
+        ).fetchone()
+
+        live_dev_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(quota_used_sec), 0) AS live_used_sec
+            FROM devices
+            WHERE child_id = ? AND status = 'ACTIVE' AND last_heartbeat_at >= ?
             """,
             (child_id, today_start_ts),
         ).fetchone()
@@ -3311,7 +3365,7 @@ async def web_child_reports(
             WHERE child_id = ? AND ts >= ? AND type IN ('app_start', 'app_stop')
             GROUP BY subject
             ORDER BY total_duration_sec DESC, count DESC
-            LIMIT 10
+            LIMIT 40
             """,
             (child_id, since_ts),
         ).fetchall()
@@ -3365,8 +3419,41 @@ async def web_child_reports(
     blocked_map = {r["type"]: int(r["count"]) for r in blocked_rows}
     blocked_app = blocked_map.get("blocked_app", 0)
     blocked_domain = blocked_map.get("blocked_domain", 0)
-    daily_usage = [dict(r) for r in daily_rows]
+    events_today_sec = int(today_row["total_sec"]) if today_row else 0
+    live_dev_sec = int(live_dev_row["live_used_sec"]) if live_dev_row else 0
+    effective_today_sec = max(events_today_sec, live_dev_sec)
+
+    daily_by_day: dict[str, int] = {
+        str(r["day"]): int(r["total_duration_sec"]) for r in daily_rows if r["day"]
+    }
+    if effective_today_sec > 0:
+        daily_by_day[today_str] = max(daily_by_day.get(today_str, 0), effective_today_sec)
+    daily_usage = [
+        {"day": d, "total_duration_sec": daily_by_day[d]}
+        for d in sorted(daily_by_day.keys())
+    ]
     week_duration_sec = sum(int(r["total_duration_sec"]) for r in daily_usage)
+
+    merged_apps: dict[str, dict[str, Any]] = {}
+    for r in top_apps:
+        clean_name = _friendly_subject_app_name(str(r["subject"] or ""))
+        if not clean_name:
+            continue
+        key = clean_name.lower()
+        if key not in merged_apps:
+            merged_apps[key] = {
+                "subject": clean_name,
+                "total_duration_sec": int(r["total_duration_sec"]),
+                "count": int(r["count"]),
+            }
+        else:
+            merged_apps[key]["total_duration_sec"] += int(r["total_duration_sec"])
+            merged_apps[key]["count"] += int(r["count"])
+    normalized_top_apps = sorted(
+        merged_apps.values(),
+        key=lambda x: (-int(x["total_duration_sec"]), -int(x["count"]), str(x["subject"]).lower()),
+    )[:10]
+
     unlock_out = []
     for r in unlock_rows:
         u = dict(r)
@@ -3380,10 +3467,10 @@ async def web_child_reports(
         "child_name": child_name,
         "device_names": device_names,
         "days": days,
-        "today_duration_sec": int(today_row["total_sec"]) if today_row else 0,
+        "today_duration_sec": effective_today_sec,
         "period_duration_sec": week_duration_sec,
         "daily_usage": daily_usage,
-        "top_apps": [dict(r) for r in top_apps],
+        "top_apps": normalized_top_apps,
         "top_domains": [dict(r) for r in top_domains],
         "blocked_summary": {
             "blocked_app": blocked_app,

@@ -270,6 +270,7 @@ class LocalStorage:
         refresh_token_enc = encrypt_secret(refresh_token)
         policy_secret_enc = encrypt_secret(policy_secret)
 
+        clean_device_id = device_id.strip()
         with self._lock:
             conn = self._get_connection()
             try:
@@ -294,7 +295,7 @@ class LocalStorage:
                             is_revoked = excluded.is_revoked;
                         """,
                         (
-                            device_id.strip(),
+                            clean_device_id,
                             child_id,
                             refresh_token_enc,
                             policy_secret_enc,
@@ -302,6 +303,58 @@ class LocalStorage:
                             revoked_flag,
                         ),
                     )
+                    if clean_device_id and clean_device_id != "0-00000000-0000-0000-0000-000000000000":
+                        self._rebind_unsynced_events_conn(conn, clean_device_id, child_id)
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _rebind_unsynced_events_conn(
+        conn: sqlite3.Connection,
+        device_id: str,
+        child_id: int,
+    ) -> int:
+        """
+        Gắn lại các sự kiện chưa đồng bộ ghi trước lúc ghép đôi (placeholder 0-00000000-...)
+        sang device_id/child_id thật và loại bỏ lô cũ từ thiết bị khác để không kẹt HTTP 403.
+        """
+        placeholder = "0-00000000-0000-0000-0000-000000000000"
+        cur_rebind = conn.execute(
+            """
+            UPDATE event_queue
+            SET device_id = ?, child_id = ?, batch_key = NULL
+            WHERE synced = 0 AND (device_id = ? OR device_id = '');
+            """,
+            (device_id, int(child_id), placeholder),
+        )
+        cur_foreign = conn.execute(
+            """
+            UPDATE event_queue
+            SET synced = 1, batch_key = NULL
+            WHERE synced = 0 AND (device_id != ? OR child_id != ?);
+            """,
+            (device_id, int(child_id)),
+        )
+        changed = int(cur_rebind.rowcount or 0) + int(cur_foreign.rowcount or 0)
+        if changed > 0:
+            # Xóa batch_key đang kẹt trên các dòng còn lại để tạo batch_key mới sạch
+            conn.execute(
+                "UPDATE event_queue SET batch_key = NULL WHERE synced = 0 AND batch_key IS NOT NULL;"
+            )
+        return changed
+
+    def rebind_unsynced_events(self, device_id: str, child_id: int) -> int:
+        """Chuẩn hóa toàn bộ sự kiện chưa đồng bộ về đúng (device_id, child_id) hiện hành."""
+        clean_id = str(device_id or "").strip()
+        if not clean_id or clean_id == "0-00000000-0000-0000-0000-000000000000":
+            return 0
+        if not _is_strict_int(child_id) or child_id <= 0:
+            return 0
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    return self._rebind_unsynced_events_conn(conn, clean_id, int(child_id))
             finally:
                 conn.close()
 

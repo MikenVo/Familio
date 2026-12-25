@@ -237,6 +237,7 @@ class FamilioAgentDaemon:
         self._internal_stop_triggered: bool = False
         self._async_flush_lock = threading.Lock()
         self._async_flush_inflight: bool = False
+        self._async_flush_pending: bool = False
 
         # Lưu các dependency được tiêm sẵn (nếu có)
         self._injected_storage = storage
@@ -449,18 +450,28 @@ class FamilioAgentDaemon:
             return
         with self._async_flush_lock:
             if self._async_flush_inflight:
+                self._async_flush_pending = True
                 return
             self._async_flush_inflight = True
+            self._async_flush_pending = False
 
         def _worker() -> None:
             try:
-                if self.sync_client is not None and not self._stop_event.is_set():
-                    self.sync_client.flush_events(max_batches=2)
+                while not self._stop_event.is_set():
+                    if self.sync_client is not None:
+                        self.sync_client.flush_events(max_batches=10)
+                    with self._async_flush_lock:
+                        if self._async_flush_pending and not self._stop_event.is_set():
+                            self._async_flush_pending = False
+                            continue
+                        self._async_flush_inflight = False
+                        return
             except Exception as exc:
                 logger.warning("Lỗi đẩy nhanh sự kiện (%s) lên Server: %s", reason, exc)
             finally:
                 with self._async_flush_lock:
                     self._async_flush_inflight = False
+                    self._async_flush_pending = False
 
         threading.Thread(
             target=_worker,

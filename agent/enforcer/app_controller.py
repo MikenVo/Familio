@@ -259,6 +259,10 @@ _NOISY_BACKGROUND_SUBSTRINGS: tuple[str, ...] = (
     "obs_ffmpeg_mux",
     "vantage",
     "updater",
+    "storedesktopextension",
+    "edgegameassist",
+    "configserviceagent",
+    "serviceagent",
 )
 
 _NOISY_BACKGROUND_PREFIXES: tuple[str, ...] = (
@@ -860,8 +864,76 @@ DEFAULT_COMPUTER_ACTIVITY_LABEL: str = "Máy tính"
 APP_LAUNCH_COOLDOWN_SEC: float = 5.0
 
 
+def _query_process_image_win32(pid: int) -> tuple[str, str | None] | None:
+    """Fallback Win32 dùng PROCESS_QUERY_LIMITED_INFORMATION + QueryFullProcessImageNameW khi psutil bị AccessDenied."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        buf_len = ctypes.c_ulong(1024)
+        buf = ctypes.create_unicode_buffer(1024)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+            exe_path = str(buf.value or "").strip()
+            if exe_path:
+                return (Path(exe_path).name, exe_path)
+    except Exception:
+        return None
+    finally:
+        if handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+    return None
+
+
+def _resolve_uwp_child_pid_win32(hwnd: int, host_pid: int) -> int | None:
+    """Giải bọc ApplicationFrameHost.exe để lấy PID ứng dụng UWP thực (ví dụ Roblox Windows10Universal.exe)."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    found_pid: list[int] = []
+    try:
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        user32 = ctypes.windll.user32
+
+        def _cb(child_hwnd: int, _lparam: int) -> bool:
+            cpid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(child_hwnd, ctypes.byref(cpid))
+            val = int(cpid.value)
+            if val > 0 and val != host_pid:
+                found_pid.append(val)
+                return False
+            return True
+
+        user32.EnumChildWindows(hwnd, WNDENUMPROC(_cb), 0)
+    except Exception:
+        return None
+    return found_pid[0] if found_pid else None
+
+
+def _get_foreground_pid_win32() -> int | None:
+    """Trả về PID của cửa sổ đang tiêu điểm trên Windows (không gọi OpenProcess)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid_c = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_c))
+        pid = int(pid_c.value)
+        return pid if pid > 0 else None
+    except Exception:
+        return None
+
+
 def _default_foreground_process_info() -> tuple[int | None, str, str | None] | None:
-    """Lấy (pid, exe_name, exe_path) của cửa sổ đang tiêu điểm trên Windows."""
+    """Lấy (pid, exe_name, exe_path) của cửa sổ đang tiêu điểm trên Windows (hỗ trợ UWP & fallback chống AccessDenied)."""
     if sys.platform != "win32":
         return None
     try:
@@ -873,12 +945,33 @@ def _default_foreground_process_info() -> tuple[int | None, str, str | None] | N
         pid = int(pid_c.value)
         if pid <= 0:
             return None
-        proc = psutil.Process(pid)
-        name = proc.name()
-        try:
-            exe_path = proc.exe()
-        except Exception:
-            exe_path = None
+
+        def _lookup_pid(target_pid: int) -> tuple[str, str | None]:
+            name_val = ""
+            exe_val: str | None = None
+            try:
+                proc = psutil.Process(target_pid)
+                name_val = str(proc.name() or "").strip()
+                try:
+                    exe_val = str(proc.exe() or "").strip() or None
+                except Exception:
+                    exe_val = None
+            except Exception:
+                name_val = ""
+                exe_val = None
+            if not name_val:
+                w32 = _query_process_image_win32(target_pid)
+                if w32 is not None:
+                    name_val, exe_val = w32
+            return name_val, exe_val
+
+        name, exe_path = _lookup_pid(pid)
+        if name.lower() == "applicationframehost.exe":
+            uwp_pid = _resolve_uwp_child_pid_win32(hwnd, pid)
+            if uwp_pid:
+                uwp_name, uwp_exe = _lookup_pid(uwp_pid)
+                if uwp_name:
+                    return (uwp_pid, uwp_name, uwp_exe)
         if not name:
             return None
         return (pid, str(name), str(exe_path) if exe_path else None)
@@ -1020,6 +1113,7 @@ class AppController:
         self.launch_cooldown_sec: float = max(0.0, float(launch_cooldown_sec))
         self._foreground_usage_sec: dict[str, float] = {}
         self._foreground_flushed_sec: dict[str, int] = {}
+        self._last_scanned_procs_by_pid: dict[int, ProcessSnapshot] = {}
         self._known_running_user_exes: set[str] | None = None
         self._launch_cooldown_mono: dict[str, float] = {}
         self.scan_count: int = 0
@@ -1149,7 +1243,16 @@ class AppController:
         except Exception:
             fg = None
         if not fg:
-            return DEFAULT_COMPUTER_ACTIVITY_LABEL
+            # Fallback khi OpenProcess bị từ chối (ví dụ chống gian lận Roblox Hyperion):
+            # tra cứu trực tiếp PID cửa sổ tiêu điểm trong bảng tiến trình vừa quét được.
+            if self.foreground_proc_fn is _default_foreground_process_info:
+                fg_pid_fb = _get_foreground_pid_win32()
+                if fg_pid_fb is not None:
+                    snap_fb = self._last_scanned_procs_by_pid.get(fg_pid_fb)
+                    if snap_fb is not None:
+                        fg = (snap_fb.pid, snap_fb.name, snap_fb.exe_path)
+            if not fg:
+                return DEFAULT_COMPUTER_ACTIVITY_LABEL
         fg_pid, fg_name, fg_exe = fg
         if not is_user_reportable_app(
             pid=fg_pid, name=fg_name, exe_path=fg_exe, agent_pid=self.agent_pid
@@ -1249,14 +1352,23 @@ class AppController:
         summary = self.storage.get_today_activity_summary(quota_date=self.quota_date)
         merged: dict[str, dict[str, Any]] = {}
         for row in summary.get("apps", []):
-            name = str(row.get("name") or "").strip()
-            if not name:
+            raw_name = str(row.get("name") or "").strip()
+            if not raw_name:
                 continue
-            merged[name] = {
-                "name": name,
-                "duration_sec": int(row.get("duration_sec") or 0),
-                "count": int(row.get("count") or 0),
-            }
+            name = (
+                resolve_friendly_app_name(raw_name, None)
+                if raw_name.lower().endswith(".exe") or raw_name.lower() in FRIENDLY_APP_NAMES
+                else raw_name
+            )
+            if name in merged:
+                merged[name]["duration_sec"] += int(row.get("duration_sec") or 0)
+                merged[name]["count"] += int(row.get("count") or 0)
+            else:
+                merged[name] = {
+                    "name": name,
+                    "duration_sec": int(row.get("duration_sec") or 0),
+                    "count": int(row.get("count") or 0),
+                }
         for subj, extra_sec in live_deltas.items():
             if extra_sec <= 0 and subj not in merged:
                 continue
@@ -1264,6 +1376,24 @@ class AppController:
                 merged[subj]["duration_sec"] += extra_sec
             else:
                 merged[subj] = {"name": subj, "duration_sec": extra_sec, "count": 1}
+        now_mono = float(self.monotonic_fn())
+        for sess in list(self._active_monitored_sessions.values()):
+            sess_elapsed = max(0, int(round(now_mono - sess.start_mono)))
+            if sess_elapsed <= 0:
+                continue
+            friendly_sess = resolve_friendly_app_name(sess.app_name, sess.exe_path)
+            if not friendly_sess:
+                continue
+            if friendly_sess in merged:
+                merged[friendly_sess]["duration_sec"] = max(
+                    int(merged[friendly_sess]["duration_sec"]), sess_elapsed
+                )
+            else:
+                merged[friendly_sess] = {
+                    "name": friendly_sess,
+                    "duration_sec": sess_elapsed,
+                    "count": 1,
+                }
         out = list(merged.values())
         out.sort(key=lambda r: (-int(r["duration_sec"]), r["name"].lower()))
         return out[:20]
@@ -1809,6 +1939,7 @@ class AppController:
                 if snap is not None and snap.pid not in seen_pids:
                     seen_pids.add(snap.pid)
                     inspected_procs.append(snap)
+            self._last_scanned_procs_by_pid = {s.pid: s for s in inspected_procs}
 
             # Dọn dẹp spam guard cho các PID đã thoát hẳn
             for guard_key in list(self._blocked_spam_guard.keys()):

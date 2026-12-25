@@ -414,7 +414,7 @@ class Dashboard(QWidget):
                 "unlocked",
             ):
                 self.family.refresh(self.family.child_id)
-            if ev_type == "unlock_request" and self.family.child_id is not None:
+            if ev_type in ("unlock_request", "reward_task_child_done") and self.family.child_id is not None:
                 self.remote.for_child(self.family.child_id)
             if ev_type == "command_ack" and device_id and hasattr(self.remote, "refresh_device_commands"):
                 self.remote.refresh_device_commands(str(device_id))

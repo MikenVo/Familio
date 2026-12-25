@@ -2135,7 +2135,7 @@ class IpcPipeServer:
 
             def _bg_flush_extra_time() -> None:
                 try:
-                    sync_ref.flush_events(max_batches=2)
+                    sync_ref.flush_events(max_batches=20)
                 except Exception as exc:
                     logger.warning(
                         "Không thể đẩy ngay yêu cầu xin thêm giờ (%s) lên Server (sẽ tự đồng bộ lại): %s",

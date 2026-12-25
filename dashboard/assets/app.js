@@ -105,7 +105,11 @@ const state = {
   wsSocket: null,
   wsBackoffMs: 1000,
   wsReconnectTimer: null,
+  wsPingTimer: null,
   fallbackPollTimer: null,
+  refreshInFlight: false,
+  refreshQueued: false,
+  lastRefreshAt: 0,
   lockoutTimer: null,
   pairTimers: [],
   pauseTickTimer: null,
@@ -428,13 +432,34 @@ function stopFallbackPolling() {
   }
 }
 
+function stopWsPing() {
+  if (state.wsPingTimer) {
+    window.clearInterval(state.wsPingTimer);
+    state.wsPingTimer = null;
+  }
+}
+
+function startWsPing() {
+  stopWsPing();
+  state.wsPingTimer = window.setInterval(() => {
+    if (state.wsSocket && state.wsSocket.readyState === WebSocket.OPEN) {
+      try {
+        state.wsSocket.send(JSON.stringify({ msg_type: "PING", ts: Math.floor(Date.now() / 1000) }));
+      } catch {
+        // onclose will reconnect
+      }
+    }
+  }, 25000);
+}
+
 function startFallbackPolling() {
   if (state.fallbackPollTimer || !state.user) return;
+  // Nhẹ nhàng đồng bộ nền mỗi 10 giây khi tab đang hiển thị để tránh trình duyệt điện thoại ngủ ngầm mất sự kiện
   state.fallbackPollTimer = window.setInterval(() => {
-    if (!state.wsConnected && state.user && !document.hidden) {
-      refreshSelectedChildData(true);
+    if (state.user && !document.hidden) {
+      refreshSelectedChildData(true, { light: state.wsConnected });
     }
-  }, 7000);
+  }, 10000);
 }
 
 function disconnectWs() {
@@ -442,6 +467,7 @@ function disconnectWs() {
     window.clearTimeout(state.wsReconnectTimer);
     state.wsReconnectTimer = null;
   }
+  stopWsPing();
   stopFallbackPolling();
   if (state.wsSocket) {
     try {
@@ -468,6 +494,7 @@ function connectWs() {
   try {
     ws = new WebSocket(wsUrl);
   } catch {
+    startFallbackPolling();
     scheduleWsReconnect();
     return;
   }
@@ -476,7 +503,8 @@ function connectWs() {
   ws.onopen = () => {
     state.wsConnected = true;
     state.wsBackoffMs = 1000;
-    stopFallbackPolling();
+    startWsPing();
+    startFallbackPolling();
     updateWsIndicator();
   };
 
@@ -499,6 +527,7 @@ function connectWs() {
   ws.onclose = (evt) => {
     state.wsSocket = null;
     state.wsConnected = false;
+    stopWsPing();
     updateWsIndicator();
     if (evt.code === 4001) {
       handleSessionExpired("Phiên đăng nhập hết hạn. Vui lòng đăng nhập lại.");
@@ -556,15 +585,16 @@ function handleRealtimeEvent(msg) {
   const data = msg.data && typeof msg.data === "object" ? msg.data : {};
 
   // Background silent events (e.g. policy sync ack, observed apps update) refresh silently
+  if (eventType === "device_apps_updated") {
+    state.appsRefreshing = false;
+    refreshChildAppsOnly();
+    return;
+  }
   if (
     data.silent === true ||
-    eventType === "device_apps_updated" ||
     (eventType === "command_ack" && ["SYNC_POLICY", "REFRESH_APPS", "REWARD_TASK_CREATED"].includes(String(data.command_type || "").toUpperCase()))
   ) {
-    if (eventType === "device_apps_updated") {
-      state.appsRefreshing = false;
-    }
-    refreshSelectedChildData(true);
+    refreshSelectedChildData(true, { force: true });
     return;
   }
 
@@ -603,12 +633,29 @@ function handleRealtimeEvent(msg) {
     targetTab = "overview";
   }
 
+  if (eventType === "reward_task_child_done" && data.task_id) {
+    const tid = Number(data.task_id);
+    const existing = state.rewardTasks.find((t) => Number(t.task_id) === tid);
+    if (existing) {
+      existing.status = "CHILD_DONE";
+      existing.child_done_at = ts;
+    }
+  } else if (eventType === "reward_task_completed" && data.task_id) {
+    const tid = Number(data.task_id);
+    const existing = state.rewardTasks.find((t) => Number(t.task_id) === tid);
+    if (existing) {
+      existing.status = "COMPLETED";
+      existing.completed_at = ts;
+    }
+  }
+
   showToast(title, message, category, targetTab);
   renderNavigation();
+  renderCurrentTab();
   if (["child_created", "child_updated", "child_deleted", "device_enrolled", "device_updated"].includes(eventType)) {
     loadChildrenAndData();
   } else {
-    refreshSelectedChildData(true);
+    refreshSelectedChildData(true, { force: true });
   }
 }
 
@@ -707,6 +754,24 @@ function switchTab(tabId) {
   renderNavigation();
   renderCurrentTab();
   window.scrollTo({ top: 0, behavior: "instant" });
+  if (state.user && state.selectedChildId && ["overview", "reports", "requests", "notifications"].includes(normalized)) {
+    refreshSelectedChildData(true, { force: true });
+  }
+}
+
+async function refreshChildAppsOnly() {
+  if (!state.selectedChildId || !state.user) return;
+  const cid = state.selectedChildId;
+  try {
+    const appRes = await apiRequest(`/api/v1/web/children/${cid}/apps`);
+    if (state.selectedChildId !== cid) return;
+    state.childApps = (appRes && appRes.apps) || [];
+    if (state.activeTab === "filters") {
+      renderCurrentTab();
+    }
+  } catch {
+    // ignore transient background app refresh error
+  }
 }
 
 async function loadChildrenAndData() {
@@ -716,10 +781,14 @@ async function loadChildrenAndData() {
     state.selectedChildId = state.children.length > 0 ? state.children[0].child_id : null;
   }
   renderChildSelector();
-  await refreshSelectedChildData(false);
+  await refreshSelectedChildData(false, { force: true });
 }
 
-async function refreshSelectedChildData(silent) {
+async function refreshSelectedChildData(silent, opts) {
+  const options = opts && typeof opts === "object" ? opts : {};
+  const force = Boolean(options.force);
+  const light = Boolean(options.light);
+
   if (!state.selectedChildId) {
     state.devices = [];
     state.childApps = [];
@@ -734,34 +803,79 @@ async function refreshSelectedChildData(silent) {
     return;
   }
 
+  const nowMs = Date.now();
+  if (state.refreshInFlight) {
+    if (force || !silent) {
+      state.refreshQueued = true;
+    }
+    return;
+  }
+  if (silent && !force && nowMs - state.lastRefreshAt < 2500) {
+    return;
+  }
+
   const cid = state.selectedChildId;
+  state.refreshInFlight = true;
+  state.lastRefreshAt = nowMs;
   try {
-    const [devRes, polRes, reqRes, repRes, audRes, taskRes, appRes] = await Promise.all([
+    if (light) {
+      const results = await Promise.allSettled([
+        apiRequest(`/api/v1/web/children/${cid}/devices`),
+        apiRequest(`/api/v1/web/children/${cid}/unlock-requests`),
+        apiRequest(`/api/v1/web/children/${cid}/reports?days=7`),
+        apiRequest(`/api/v1/web/children/${cid}/tasks`),
+      ]);
+      if (state.selectedChildId !== cid) return;
+      if (results[0].status === "fulfilled") state.devices = results[0].value.devices || [];
+      if (results[1].status === "fulfilled") state.unlockRequests = results[1].value.unlock_requests || [];
+      if (results[2].status === "fulfilled") state.reports = results[2].value;
+      if (results[3].status === "fulfilled") state.rewardTasks = results[3].value.tasks || [];
+      syncPauseCountdownTimer();
+      renderNavigation();
+      renderCurrentTab();
+      return;
+    }
+
+    const results = await Promise.allSettled([
       apiRequest(`/api/v1/web/children/${cid}/devices`),
       apiRequest(`/api/v1/web/children/${cid}/policy`),
       apiRequest(`/api/v1/web/children/${cid}/unlock-requests`),
       apiRequest(`/api/v1/web/children/${cid}/reports?days=7`),
       apiRequest(`/api/v1/web/children/${cid}/audit-logs?limit=50&offset=0`),
       apiRequest(`/api/v1/web/children/${cid}/tasks`),
-      apiRequest(`/api/v1/web/children/${cid}/apps`).catch(() => ({ apps: [] })),
+      apiRequest(`/api/v1/web/children/${cid}/apps`),
     ]);
-    state.devices = devRes.devices || [];
-    state.childApps = (appRes && appRes.apps) || [];
-    state.rewardTasks = taskRes.tasks || [];
-    const prevVersion = state.policy ? state.policy.policy_version : null;
-    state.policy = polRes;
-    if (!state.policyDraft || prevVersion !== polRes.policy_version || state.policyDraft.child_id !== cid) {
-      state.policyDraft = deepClone(polRes);
+    if (state.selectedChildId !== cid) return;
+    let firstErr = null;
+    for (const r of results) {
+      if (r.status === "rejected" && !firstErr) firstErr = r.reason;
     }
-    state.unlockRequests = reqRes.unlock_requests || [];
-    state.reports = repRes;
-    state.auditLogs = audRes.audit_logs || [];
+    if (results[0].status === "fulfilled") state.devices = results[0].value.devices || [];
+    if (results[1].status === "fulfilled") {
+      const polRes = results[1].value;
+      const prevVersion = state.policy ? state.policy.policy_version : null;
+      state.policy = polRes;
+      if (!state.policyDraft || prevVersion !== polRes.policy_version || state.policyDraft.child_id !== cid) {
+        state.policyDraft = deepClone(polRes);
+      }
+    }
+    if (results[2].status === "fulfilled") state.unlockRequests = results[2].value.unlock_requests || [];
+    if (results[3].status === "fulfilled") state.reports = results[3].value;
+    if (results[4].status === "fulfilled") state.auditLogs = results[4].value.audit_logs || [];
+    if (results[5].status === "fulfilled") state.rewardTasks = results[5].value.tasks || [];
+    if (results[6].status === "fulfilled") state.childApps = (results[6].value && results[6].value.apps) || [];
+
     syncPauseCountdownTimer();
     renderNavigation();
     renderCurrentTab();
-  } catch (err) {
-    if (!silent && err.status !== 401) {
-      showToast("Không thể tải dữ liệu", err.message, "security");
+    if (firstErr && !silent && firstErr.status !== 401 && results.every((r) => r.status === "rejected")) {
+      showToast("Không thể tải dữ liệu", firstErr.message || "Không thể kết nối lúc này. Vui lòng thử lại sau.", "security");
+    }
+  } finally {
+    state.refreshInFlight = false;
+    if (state.refreshQueued) {
+      state.refreshQueued = false;
+      refreshSelectedChildData(true, { force: true });
     }
   }
 }

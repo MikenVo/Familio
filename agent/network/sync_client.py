@@ -864,12 +864,28 @@ class SyncClient:
     @staticmethod
     def _sanitize_batch_events(
         events: list[dict[str, Any]],
+        *,
+        active_device_id: str | None = None,
+        active_child_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """
         Đảm bảo mỗi sự kiện gửi lên Server tuân thủ nghiêm ngặt ràng buộc F3
         (Mục 2.5 Hợp đồng 1): đúng 7 trường (`ts`, `device_id`, `child_id`, `type`,
         `subject`, `duration_sec`, `policy_id`) và `type` thuộc 9 giá trị chuẩn.
+        Tự động chuẩn hóa `device_id`/`child_id` placeholder (trước khi ghép đôi) sang
+        định danh thật của thiết bị để tránh lỗi 403 kẹt hàng đợi.
         """
+        placeholder_id = "0-00000000-0000-0000-0000-000000000000"
+        clean_active_dev = (
+            str(active_device_id).strip()
+            if active_device_id and str(active_device_id).strip() != placeholder_id
+            else None
+        )
+        clean_active_child = (
+            int(active_child_id)
+            if active_child_id is not None and int(active_child_id) > 0
+            else None
+        )
         sanitized: list[dict[str, Any]] = []
         for ev in events:
             raw_type = str(ev.get("type") or "").strip()
@@ -878,10 +894,16 @@ class SyncClient:
                 if raw_type in VALID_EVENT_TYPES
                 else _EXTENDED_EVENT_TYPE_MAP.get(raw_type, "override_granted")
             )
+            ev_dev_id = str(ev["device_id"]).strip()
+            ev_child_id = int(ev["child_id"])
+            if clean_active_dev and (not ev_dev_id or ev_dev_id == placeholder_id):
+                ev_dev_id = clean_active_dev
+                if clean_active_child is not None:
+                    ev_child_id = clean_active_child
             sanitized.append({
                 "ts": int(ev["ts"]),
-                "device_id": str(ev["device_id"]),
-                "child_id": int(ev["child_id"]),
+                "device_id": ev_dev_id,
+                "child_id": ev_child_id,
                 "type": mapped_type,
                 "subject": str(ev["subject"]),
                 "duration_sec": max(0, int(ev.get("duration_sec", 0))),
@@ -908,6 +930,28 @@ class SyncClient:
         events_sent = 0
         batch_keys: list[str] = []
         batch_sizes: list[int] = []
+        auth_dev_id = getattr(self.auth_manager, "device_id", None)
+        auth_child_id = getattr(self.auth_manager, "child_id", None)
+        rebound_attempted = False
+
+        if (
+            auth_dev_id
+            and auth_child_id
+            and int(auth_child_id) > 0
+            and hasattr(self.storage, "rebind_unsynced_events")
+        ):
+            try:
+                rebound_cnt = self.storage.rebind_unsynced_events(
+                    str(auth_dev_id), int(auth_child_id)
+                )
+                if rebound_cnt > 0:
+                    logger.info(
+                        "Đã chuẩn hóa %d sự kiện chưa đồng bộ trước lúc ghép đôi về device_id=%s.",
+                        rebound_cnt,
+                        auth_dev_id,
+                    )
+            except Exception as exc:
+                logger.warning("Không thể chuẩn hóa sự kiện trước khi đẩy lô: %s", exc)
 
         for _ in range(max(1, int(max_batches))):
             batch = self.storage.get_unsynced_batch(limit=effective_limit)
@@ -918,7 +962,11 @@ class SyncClient:
             if not raw_events:
                 break
 
-            events_payload = self._sanitize_batch_events(raw_events)
+            events_payload = self._sanitize_batch_events(
+                raw_events,
+                active_device_id=str(auth_dev_id) if auth_dev_id else None,
+                active_child_id=int(auth_child_id) if auth_child_id else None,
+            )
             request_body = {
                 "idempotency_key": idempotency_key,
                 "events": events_payload,
@@ -1000,6 +1048,35 @@ class SyncClient:
                     "batch_sizes": batch_sizes,
                     "pending_idempotency_key": idempotency_key,
                 }
+
+            if (
+                response.status_code == 403
+                and not rebound_attempted
+                and auth_dev_id
+                and auth_child_id
+                and int(auth_child_id) > 0
+                and hasattr(self.storage, "rebind_unsynced_events")
+            ):
+                err_code = ""
+                try:
+                    err_body = response.json()
+                    if isinstance(err_body, dict):
+                        err_code = str(err_body.get("error_code") or "")
+                except Exception:
+                    err_code = ""
+                if err_code in ("DEVICE_ID_MISMATCH", "CHILD_ID_MISMATCH"):
+                    rebound_attempted = True
+                    rebound_cnt = self.storage.rebind_unsynced_events(
+                        str(auth_dev_id), int(auth_child_id)
+                    )
+                    logger.warning(
+                        "Lô sự kiện (%s) bị từ chối %s -> đã chuẩn hóa %d dòng lệch định danh và thử đẩy lại.",
+                        idempotency_key,
+                        err_code,
+                        rebound_cnt,
+                    )
+                    if rebound_cnt > 0:
+                        continue
 
             # Lỗi HTTP 5xx hoặc 4xx -> KHÔNG đánh dấu đã gửi để bảo toàn tuyệt đối dữ liệu sự kiện
             logger.warning(
