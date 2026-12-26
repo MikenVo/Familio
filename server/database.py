@@ -11,6 +11,11 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+try:
+    from crypto_utils import encrypt_secret, hash_session_id, is_encrypted_secret, is_hashed_session_id
+except ImportError:
+    from server.crypto_utils import encrypt_secret, hash_session_id, is_encrypted_secret, is_hashed_session_id
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = (
     Path(os.environ["OGK_DB_PATH"])
@@ -272,6 +277,39 @@ def init_db() -> None:
         task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reward_tasks)").fetchall()}
         if "child_done_at" not in task_cols:
             conn.execute("ALTER TABLE reward_tasks ADD COLUMN child_done_at INTEGER")
+
+        # Migration bảo mật C1: mã hóa AES-256-GCM cho devices.policy_secret & web_sessions.csrf_token,
+        # và băm SHA-256 cho web_sessions.session_id còn ở dạng plaintext cũ.
+        for drow in conn.execute("SELECT seq_id, policy_secret FROM devices").fetchall():
+            raw_sec = str(drow["policy_secret"] or "")
+            if raw_sec and not is_encrypted_secret(raw_sec):
+                conn.execute(
+                    "UPDATE devices SET policy_secret = ? WHERE seq_id = ?",
+                    (encrypt_secret(raw_sec), int(drow["seq_id"])),
+                )
+
+        for srow in conn.execute("SELECT session_id, csrf_token FROM web_sessions").fetchall():
+            old_sid = str(srow["session_id"] or "")
+            old_csrf = str(srow["csrf_token"] or "")
+            new_sid = old_sid if is_hashed_session_id(old_sid) else hash_session_id(old_sid)
+            new_csrf = old_csrf if is_encrypted_secret(old_csrf) else encrypt_secret(old_csrf)
+            if new_sid != old_sid:
+                dup = conn.execute(
+                    "SELECT 1 FROM web_sessions WHERE session_id = ?",
+                    (new_sid,),
+                ).fetchone()
+                if dup is not None:
+                    conn.execute("DELETE FROM web_sessions WHERE session_id = ?", (old_sid,))
+                else:
+                    conn.execute(
+                        "UPDATE web_sessions SET session_id = ?, csrf_token = ? WHERE session_id = ?",
+                        (new_sid, new_csrf, old_sid),
+                    )
+            elif new_csrf != old_csrf:
+                conn.execute(
+                    "UPDATE web_sessions SET csrf_token = ? WHERE session_id = ?",
+                    (new_csrf, old_sid),
+                )
 
 
 if __name__ == "__main__":

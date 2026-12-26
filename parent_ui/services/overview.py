@@ -23,7 +23,7 @@ def summary(family: FamilyState, policies, remote):
         key = "weekend" if today().weekday() >= 5 else "weekday"
         base_quota = policies.get(child.child_id).saved.data["daily_quota_min"][key]
         eff_quota = getattr(report, "effective_quota_min", None)
-        quota = int(eff_quota) if eff_quota is not None and int(eff_quota) > 0 else int(base_quota)
+        quota = max(0, int(eff_quota)) if eff_quota is not None else max(0, int(base_quota))
         activity = family.client.audit_events(child.child_id)
         security = next((n.text for n in remote.notifications if n.category=="security"),"Chưa có cảnh báo")
         recent = f"{action_name(activity[0])} · {activity[0].target}" if activity else "Chưa có hoạt động"

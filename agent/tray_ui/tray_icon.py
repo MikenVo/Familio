@@ -1,3 +1,5 @@
+import os
+
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 
@@ -22,10 +24,11 @@ class WindowTray(QSystemTrayIcon):
 class DashboardTray(WindowTray):
     """System tray menu for the official Figma Child Dashboard (both live IPC and demo)."""
 
-    def __init__(self, window, logo):
+    def __init__(self, window, logo, *, on_quit_requested=None):
         from .components.dashboard import icon
 
         super().__init__(window, logo)
+        self._on_quit_requested = on_quit_requested
         self.menu.setObjectName("dashboardMenu")
         self.menu.setFixedWidth(248)
         header = self.menu.addAction(logo, "Familio")
@@ -39,16 +42,22 @@ class DashboardTray(WindowTray):
         ):
             action = self.menu.addAction(icon(asset), name)
             action.triggered.connect(callback)
-        self.sync_action = self.menu.addAction(icon("history"), "Đồng bộ ngay")
+        self.sync_action = self.menu.addAction(icon("history"), "Cập nhật ngay")
         self.sync_action.triggered.connect(self.trigger_sync)
         self.menu.addSeparator()
-        quit_action = self.menu.addAction(icon("exit"), "Thoát")
-        quit_action.triggered.connect(self.quit_preview)
+        self.quit_action = self.menu.addAction(icon("exit"), "Thoát")
+        self.quit_action.triggered.connect(self.request_quit)
         clock = window.client
         clock.changed.connect(self.update_time)
         clock.state_changed.connect(self.update_connection)
         self.update_connection()
         self.update_time(clock.remaining)
+
+    def requires_parent_auth_for_quit(self) -> bool:
+        """Ở chế độ bảo vệ thật (không phải demo và không bật SafeMode), thoát cần xác thực phụ huynh."""
+        is_live = bool(getattr(self.window.client, "is_live", False))
+        safe_mode = os.getenv("FAMILIO_SAFE_MODE", "0") == "1"
+        return is_live and not safe_mode
 
     def update_connection(self):
         connected = bool(self.window.client.connected)
@@ -77,6 +86,20 @@ class DashboardTray(WindowTray):
     def open_page(self, page):
         self.window.navigate(page)
         self.open_window()
+
+    def request_quit(self):
+        """Chặn thoát trực tiếp ở chế độ thật; yêu cầu xác thực phụ huynh trừ khi là demo hoặc SafeMode."""
+        if self._on_quit_requested is not None:
+            self._on_quit_requested()
+            return
+        if self.requires_parent_auth_for_quit():
+            if hasattr(self.window, "request_parent_quit"):
+                self.window.request_parent_quit()
+            elif hasattr(self.window, "settings_page") and hasattr(self.window.settings_page, "dialog"):
+                self.open_page("settings")
+                self.window.settings_page.dialog.start("quit")
+            return
+        self.quit_preview()
 
     def quit_preview(self):
         self.hide()

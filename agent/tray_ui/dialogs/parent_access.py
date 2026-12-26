@@ -12,21 +12,21 @@ class ParentAccessDialog(QDialog):
         self.access = access
         self.setWindowModality(Qt.WindowModal)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedSize(460, 390)
+        self.setFixedSize(460, 426)
         self.apply_theme(current_theme())
         panel = QFrame(self)
         panel.setObjectName("childAlert")
         panel.setGeometry(self.rect())
-        label(panel, "Familio", "brand", 29, 29, 200, 25)
+        label(panel, "Familio", "brand", 29, 25, 200, 25)
         close = QPushButton("×", panel)
         close.setObjectName("close")
         close.setAccessibleName("Đóng")
-        close.setGeometry(403, 27, 30, 30)
+        close.setGeometry(403, 23, 30, 30)
         close.clicked.connect(self.reject)
-        label(panel, "", "divider", 29, 68, 402, 1)
-        self.tag = label(panel, "", "tag", 29, 83, 120, 26, True)
-        self.title = label(panel, "", "title", 29, 119, 402, 34)
-        self.body = label(panel, "", "body", 29, 161, 402, 45)
+        label(panel, "", "divider", 29, 62, 402, 1)
+        self.tag = label(panel, "", "tag", 29, 76, 120, 26, True)
+        self.title = label(panel, "", "title", 29, 110, 402, 34)
+        self.body = label(panel, "", "body", 29, 152, 402, 68)
         self.body.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.body.setWordWrap(True)
         self.password = QLineEdit(panel)
@@ -34,15 +34,17 @@ class ParentAccessDialog(QDialog):
         self.password.setPlaceholderText(
             "Nhập mật khẩu phụ huynh" if getattr(access, "is_live", False) else "Mật khẩu thử nghiệm"
         )
-        self.password.setGeometry(29, 193, 402, 43)
+        self.password.setGeometry(29, 232, 402, 43)
         self.password.setTextMargins(0, 0, 51, 0)
         self.password.setInputMethodHints(Qt.ImhSensitiveData | Qt.ImhNoPredictiveText)
         self.toggle = QPushButton("Hiện", panel)
         self.toggle.setObjectName("visibility")
-        self.toggle.setGeometry(370, 197, 55, 35)
+        self.toggle.setGeometry(370, 236, 55, 35)
         self.toggle.clicked.connect(self.toggle_visibility)
-        self.hint = label(panel, "", "hint", 29, 246, 402, 20)
-        self.countdown = label(panel, "", "highlight", 29, 193, 402, 42)
+        self.hint = label(panel, "", "hint", 29, 283, 402, 34)
+        self.hint.setWordWrap(True)
+        self.hint.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.countdown = label(panel, "", "highlight", 29, 232, 402, 44)
         self.secondary = QPushButton(panel)
         self.primary = QPushButton(panel)
         self.primary.setObjectName("primary")
@@ -109,20 +111,34 @@ class ParentAccessDialog(QDialog):
         form = state in ("prompt", "wrong")
         locked = state == "locked"
         uninstall = access.purpose == "uninstall"
-        tone, secondary, primary, y = "default", "", "Đóng", 218
+        quit_mode = access.purpose == "quit"
+        tone, secondary, primary, y = "default", "", "Đóng", 240
         if state == "verifying":
             tag, title, tone = "ĐANG XÁC THỰC", "Đang kiểm tra mật khẩu…", "default"
             body = custom_msg or "Đang kiểm tra mật khẩu của bố mẹ…"
             primary = "Đóng"
         elif form:
             tag = "MẬT KHẨU"
-            title = "Xác thực để gỡ cài đặt" if uninstall else "Xác thực bố mẹ"
-            body = (
-                "Vui lòng nhập mật khẩu của bố mẹ để tiếp tục."
-                if is_live
-                else "Vui lòng nhập mật khẩu thử nghiệm."
+            title = (
+                "Xác thực để gỡ cài đặt"
+                if uninstall
+                else ("Xác thực để thoát Familio" if quit_mode else "Xác thực bố mẹ")
             )
-            secondary, primary, y = "Hủy", "Tiếp tục" if uninstall else "Xác nhận", 277
+            if quit_mode:
+                body = (
+                    "Vui lòng nhập mật khẩu của bố mẹ để thoát ứng dụng khay hệ thống."
+                    if is_live
+                    else "Vui lòng nhập mật khẩu thử nghiệm để thoát ứng dụng."
+                )
+            else:
+                body = (
+                    "Vui lòng nhập mật khẩu của bố mẹ để tiếp tục."
+                    if is_live
+                    else "Vui lòng nhập mật khẩu thử nghiệm."
+                )
+            secondary = "Hủy"
+            primary = "Tiếp tục" if uninstall else ("Xác nhận thoát" if quit_mode else "Xác nhận")
+            y = 330
             if state == "wrong":
                 title, tone, primary = "Mật khẩu chưa đúng", "danger", "Thử lại"
                 body = custom_msg or "Vui lòng kiểm tra lại mật khẩu."
@@ -132,7 +148,7 @@ class ParentAccessDialog(QDialog):
             body = custom_msg or "Đã nhập sai 5 lần. Vui lòng thử lại sau thời gian bên dưới."
             minutes, seconds = divmod(access.seconds_left, 60)
             self.countdown.setText(f"{minutes:02}:{seconds:02}")
-            primary, y = "Quay lại", 249
+            primary, y = "Quay lại", 294
         elif state == "authenticated":
             tag, title, tone = "ĐÃ XÁC THỰC", "Xác thực thành công", "success"
             body = (
@@ -147,7 +163,7 @@ class ParentAccessDialog(QDialog):
                 if is_live
                 else "Nếu gỡ thật, thiết bị sẽ không còn được Familio quản lý. Đây chỉ là chế độ xem thử."
             )
-            secondary, primary, y = "Hủy", "Gỡ cài đặt", 227
+            secondary, primary, y = "Hủy", "Gỡ cài đặt", 240
         elif state == "success":
             tag, title, tone = "HOÀN TẤT", ("Đã xác nhận gỡ cài đặt" if is_live else "Đã mô phỏng gỡ cài đặt"), "success"
             body = (
@@ -188,9 +204,9 @@ class ParentAccessDialog(QDialog):
         self.countdown.setVisible(locked)
         self.secondary.setVisible(bool(secondary))
         self.secondary.setText(secondary)
-        self.secondary.setGeometry(29, y, 197, 41)
+        self.secondary.setGeometry(29, y, 197, 40)
         self.primary.setText(primary)
-        self.primary.setGeometry(236 if secondary else 29, y, 195 if secondary else 402, 39)
+        self.primary.setGeometry(236 if secondary else 29, y, 195 if secondary else 402, 40)
         self.primary.setEnabled(state != "verifying")
         if form:
             self.password.setFocus()

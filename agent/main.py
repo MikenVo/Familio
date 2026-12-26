@@ -86,6 +86,8 @@ DEFAULT_DNS_PORT_REAL: int = 53
 DEFAULT_DNS_PORT_SAFE: int = 0
 DEFAULT_SHUTDOWN_TIMEOUT_SEC: float = 3.0
 DEFAULT_TRAY_GRACE_SEC: float = 90.0
+DEFAULT_PURGE_INTERVAL_SEC: float = 21600.0
+DEFAULT_EVENT_RETENTION_DAYS: int = 90
 STOP_REASON_ANTI_HIDDEN: str = "anti_hidden_missing_tray"
 
 
@@ -240,6 +242,8 @@ class FamilioAgentDaemon:
         self._async_flush_pending: bool = False
         self._async_hb_lock = threading.Lock()
         self._async_hb_inflight: bool = False
+        self._async_hb_pending: bool = False
+        self._last_purge_mono: float = 0.0
 
         # Lưu các dependency được tiêm sẵn (nếu có)
         self._injected_storage = storage
@@ -499,26 +503,57 @@ class FamilioAgentDaemon:
             logger.warning("Lỗi đẩy nhanh sự kiện (%s) lên Server: %s", reason, exc)
 
     def _trigger_async_telemetry_sync(self, reason: str = "add_time") -> None:
-        """Đẩy ngay trạng thái + sự kiện ở luồng nền sau khi thực thi ADD_TIME (không chặn IPC/WS)."""
+        """Đẩy ngay trạng thái + sự kiện ở luồng nền (không chặn IPC/WS; chạy thêm lượt nếu đang gửi)."""
         if self.sync_client is None or self._stop_event.is_set():
             return
         with self._async_hb_lock:
             if self._async_hb_inflight:
+                self._async_hb_pending = True
                 return
             self._async_hb_inflight = True
+            self._async_hb_pending = False
 
         def _worker() -> None:
             try:
-                self._run_telemetry_sync_once(reason=reason)
+                while not self._stop_event.is_set():
+                    self._run_telemetry_sync_once(reason=reason)
+                    with self._async_hb_lock:
+                        if self._async_hb_pending and not self._stop_event.is_set():
+                            self._async_hb_pending = False
+                            continue
+                        self._async_hb_inflight = False
+                        return
             finally:
                 with self._async_hb_lock:
                     self._async_hb_inflight = False
+                    self._async_hb_pending = False
 
         threading.Thread(
             target=_worker,
             name=f"FamilioTelemetrySync-{reason}",
             daemon=True,
         ).start()
+
+    def _purge_old_events_safe(self) -> int:
+        """Dọn dẹp các sự kiện đã đồng bộ cũ hơn 90 ngày trong SQLite cục bộ."""
+        if self.storage is None or not hasattr(self.storage, "purge_old_events"):
+            return 0
+        try:
+            deleted = int(
+                self.storage.purge_old_events(
+                    retention_days=DEFAULT_EVENT_RETENTION_DAYS
+                )
+            )
+            if deleted > 0:
+                logger.info(
+                    "[RETENTION] Đã dọn %d sự kiện cục bộ đã đồng bộ cũ hơn %d ngày.",
+                    deleted,
+                    DEFAULT_EVENT_RETENTION_DAYS,
+                )
+            return deleted
+        except Exception as exc:
+            logger.warning("[RETENTION] Không thể dọn sự kiện cục bộ cũ: %s", exc)
+            return 0
 
     # -------------------------------------------------------------------------
     # Trình tự khởi động Offline-First (Startup Sequence)
@@ -553,6 +588,9 @@ class FamilioAgentDaemon:
                     self.storage = self._injected_storage
                 else:
                     self.storage = LocalStorage(db_path=self.db_path)
+
+                self._purge_old_events_safe()
+                self._last_purge_mono = float(self._monotonic_fn())
 
                 cached_policy = self.storage.get_policy()
                 if cached_policy is not None:
@@ -888,14 +926,54 @@ class FamilioAgentDaemon:
         if resp.status_code == 200:
             data = resp.json()
             if purpose == "uninstall" and confirm_uninstall:
-                logger.warning("[UNINSTALL] Phụ huynh đã xác thực gỡ cài đặt -> khôi phục DNS nếu cần.")
+                logger.warning(
+                    "[UNINSTALL] Phụ huynh đã xác thực gỡ cài đặt -> khôi phục DNS nếu cần."
+                )
                 if self.dns_manager is not None and self._dns_applied and not self._dns_restored:
                     try:
-                        self.dns_manager.restore_dns()
-                        self._dns_restored = True
-                        self._dns_applied = False
-                    except Exception:
-                        pass
+                        restored = self.dns_manager.restore_dns()
+                        if restored:
+                            self._dns_restored = True
+                            self._dns_applied = False
+                        else:
+                            logger.error(
+                                "[UNINSTALL] Khôi phục DNS Windows trả về False trong lúc gỡ cài đặt."
+                            )
+                    except Exception as dns_exc:
+                        logger.error(
+                            "[UNINSTALL] Lỗi khi khôi phục DNS Windows trong lúc gỡ cài đặt: %s",
+                            dns_exc,
+                        )
+                if not self.safe_mode and self.is_running:
+                    logger.warning(
+                        "[UNINSTALL] Parent verified uninstall — initiating clean shutdown."
+                    )
+                    self.stop_reason = "parent_verified_uninstall"
+
+                    def _delayed_uninstall_stop() -> None:
+                        try:
+                            self.stop()
+                        except Exception as stop_exc:
+                            logger.error(
+                                "[UNINSTALL] Lỗi khi dừng sạch Daemon sau xác thực gỡ cài đặt: %s",
+                                stop_exc,
+                            )
+                        if callable(self._on_internal_stop):
+                            try:
+                                self._on_internal_stop("parent_verified_uninstall")
+                            except Exception as cb_exc:
+                                logger.warning(
+                                    "[UNINSTALL] Lỗi trong callback on_internal_stop: %s",
+                                    cb_exc,
+                                )
+
+                    stop_timer = threading.Timer(0.5, _delayed_uninstall_stop)
+                    stop_timer.daemon = True
+                    stop_timer.start()
+                elif self.safe_mode:
+                    logger.info(
+                        "[SAFE_MODE] [UNINSTALL] Đã xác thực gỡ cài đặt (giữ Daemon chạy trong safe_mode)."
+                    )
             return {"ok": True, **data}
 
         try:
@@ -1096,7 +1174,7 @@ class FamilioAgentDaemon:
             self.sync_client.sync_policy_if_needed
         )
         self.command_dispatcher.on_refresh_apps = self.sync_client.report_observed_apps
-        self.command_dispatcher.on_refresh_status = lambda: self._run_telemetry_sync_once("refresh_status")
+        self.command_dispatcher.on_refresh_status = lambda: self._trigger_async_telemetry_sync("refresh_status")
         prev_on_add_time = getattr(self.command_dispatcher, "on_add_time", None)
 
         def _chained_on_add_time(ev: dict[str, Any]) -> None:
@@ -1249,6 +1327,11 @@ class FamilioAgentDaemon:
         while not self._stop_event.is_set():
             sleep_sec = self.tick_interval_sec
             try:
+                now_purge_mono = float(self._monotonic_fn())
+                if (now_purge_mono - self._last_purge_mono) >= DEFAULT_PURGE_INTERVAL_SEC:
+                    self._last_purge_mono = now_purge_mono
+                    self._purge_old_events_safe()
+
                 if self._check_anti_hidden_watchdog():
                     self._trigger_anti_hidden_stop()
                     break

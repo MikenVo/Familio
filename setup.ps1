@@ -23,6 +23,8 @@ param(
 Set-Location $PSScriptRoot
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 
 function Test-IsPython311 {
     param([string]$ExePath, [string[]]$PrefixArgs = @())
@@ -143,8 +145,9 @@ if (-not (Test-Path $VenvPython)) {
     if ($LASTEXITCODE -ne 0) { throw "Tạo .venv thất bại (exit $LASTEXITCODE)." }
 } else {
     $existingVer = (& "$VenvPython" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null)
-    if ($existingVer -and $existingVer.Trim() -ne "3.11") {
-        Write-Host "[LỖI] .venv hiện tại không phải Python 3.11 ($existingVer). Chạy lại với cờ: .\setup.ps1 -Force" -ForegroundColor Red
+    if ($LASTEXITCODE -ne 0 -or -not $existingVer -or $existingVer.Trim() -ne "3.11") {
+        $verDisplay = if ($existingVer) { $existingVer.Trim() } else { "không xác định / .venv hỏng" }
+        Write-Host "[LỖI] .venv hiện tại không phải Python 3.11 ($verDisplay). Chạy lại với cờ: .\setup.ps1 -Force" -ForegroundColor Red
         exit 1
     }
     Write-Host "[2/4] Sử dụng lại .venv Python 3.11 hiện có (truyền -Force để dựng lại mới)." -ForegroundColor DarkGray

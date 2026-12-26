@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLineEdit, QPushBut
 
 from ..components.dashboard import label
 from ..pages.overview import GROUP_NAMES, LOCK_REASONS, allowed_time, duration
-from ..resources import stylesheet
+from ..resources import current_theme, stylesheet
 
 
 # Figma 18:54–18:228 + Contract V2 transparent alerts (app_blocked, blocked_domain, lock_countdown, group_warning).
@@ -58,8 +58,8 @@ class ChildAlert(QDialog):
         super().__init__(None, Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_QuitOnClose, False)
-        self.setFixedSize(460, 390)
-        self.apply_theme()
+        self.setFixedSize(460, 410)
+        self.apply_theme(current_theme())
         self.dashboard = dashboard
         self.client = dashboard.client
         self.mode = None
@@ -72,38 +72,42 @@ class ChildAlert(QDialog):
         panel = QFrame(self)
         panel.setObjectName("childAlert")
         panel.setGeometry(self.rect())
-        label(panel, "Familio", "brand", 29, 29, 200, 25)
+        label(panel, "Familio", "brand", 29, 25, 200, 25)
         close = QPushButton("×", panel)
         close.setObjectName("close")
         close.setAccessibleName("Đóng")
-        close.setGeometry(403, 27, 30, 30)
+        close.setGeometry(403, 23, 30, 30)
         close.clicked.connect(self.reject)
-        label(panel, "", "divider", 29, 68, 402, 1)
-        self.tag = label(panel, "", "tag", 29, 83, 60, 26, True)
-        self.title = label(panel, "", "title", 29, 119, 402, 34)
-        self.body = label(panel, "", "body", 29, 161, 402, 43)
+        label(panel, "", "divider", 29, 62, 402, 1)
+        self.tag = label(panel, "", "tag", 29, 76, 60, 26, True)
+        self.title = label(panel, "", "title", 29, 110, 402, 34)
+        self.body = label(panel, "", "body", 29, 152, 402, 84)
         self.body.setWordWrap(True)
         self.body.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.highlight = label(panel, "", "highlight", 29, 208, 402, 42)
+        self.highlight = label(panel, "", "highlight", 29, 246, 402, 60)
+        self.highlight.setWordWrap(True)
+        self.highlight.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         self.reason = QLineEdit(panel)
         self.reason.setMaxLength(200)
         self.reason.setAccessibleName("Lý do của em")
         self.reason.setPlaceholderText("Con muốn hoàn thành bài tập đang làm.")
-        self.reason.setGeometry(29, 221, 304, 43)
+        self.reason.setGeometry(29, 232, 304, 43)
         self.minutes = QSpinBox(panel)
         self.minutes.setRange(5, 120)
         self.minutes.setSingleStep(5)
         self.minutes.setValue(15)
         self.minutes.setSuffix(" phút")
         self.minutes.setAccessibleName("Số phút xin thêm")
-        self.minutes.setGeometry(341, 221, 90, 43)
+        self.minutes.setGeometry(341, 232, 90, 43)
         self.minutes.valueChanged.connect(self._update_form_hint)
-        self.form_hint = label(panel, "Bố mẹ sẽ nhận được yêu cầu xin thêm 15 phút.", "hint", 29, 273, 402, 22)
+        self.form_hint = label(panel, "Bố mẹ sẽ nhận được yêu cầu xin thêm 15 phút.", "hint", 29, 283, 402, 28)
+        self.form_hint.setWordWrap(True)
+        self.form_hint.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.form = (
             self.reason,
             self.minutes,
-            label(panel, "Lý do của em", "caption", 29, 189, 290, 22),
-            label(panel, "Thời lượng", "caption", 341, 189, 90, 22),
+            label(panel, "Lý do của em", "caption", 29, 206, 290, 22),
+            label(panel, "Thời lượng", "caption", 341, 206, 90, 22),
             self.form_hint,
         )
         self.secondary = QPushButton(panel)
@@ -172,6 +176,7 @@ class ChildAlert(QDialog):
 
     def present(self, mode):
         self._countdown_timer.stop()
+        self.apply_theme(current_theme())
         self.mode = mode
         tag, title, body = MESSAGES[mode]
         req_mins = getattr(self.client, "requested_minutes", self.minutes.value())
@@ -250,6 +255,7 @@ class ChildAlert(QDialog):
         self.tag.style().unpolish(self.tag)
         self.tag.style().polish(self.tag)
         self.title.setText(title)
+        self.body.setGeometry(29, 152, 402, 44 if mode == "form" else 84)
         self.body.setText(body)
         for widget in self.form:
             widget.setVisible(mode == "form")
@@ -299,17 +305,18 @@ class ChildAlert(QDialog):
             "approved": ("Tuyệt quá", ""),
             "reward_granted": ("Tuyệt quá", ""),
         }.get(mode, ("Đã hiểu", ""))
-        y = 305 if mode == "form" else 264 if info else 213
+        y = 326 if mode == "form" else 324 if info else 254
         self.secondary.setVisible(bool(secondary))
         self.secondary.setText(secondary)
-        self.secondary.setGeometry(29, y, 197, 41)
+        self.secondary.setGeometry(29, y, 197, 40)
         self.primary.setText(primary)
-        self.primary.setGeometry(236 if secondary else 29, y, 195 if secondary else 402, 39)
+        self.primary.setGeometry(236 if secondary else 29, y, 195 if secondary else 402, 40)
         screen = self.dashboard.screen() or QApplication.primaryScreen()
         area = screen.availableGeometry()
         center = self.dashboard.frameGeometry().center() if self.dashboard.isVisible() else area.center()
-        self.move(max(area.left(), min(center.x() - 230, area.right() - 459)),
-                  max(area.top(), min(center.y() - 195, area.bottom() - 389)))
+        w, h = self.width(), self.height()
+        self.move(max(area.left(), min(center.x() - w // 2, area.right() - w + 1)),
+                  max(area.top(), min(center.y() - h // 2, area.bottom() - h + 1)))
         self.show()
         self.raise_()
         self.activateWindow()

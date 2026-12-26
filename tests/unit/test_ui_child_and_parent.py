@@ -1294,6 +1294,106 @@ def test_21_report_refresh_ui_no_jargon_and_overview_uses_effective_quota() -> N
     assert stats.remaining_min == 95
 
 
+def test_22_c2_c9_c10_confirm_dialog_switch_dark_mode_jargon_and_tray_quit(
+    qapp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C2/C9/C10: ConfirmDialog.ask works, dashboard switch-input & dark mode topbar/bottom-nav exist, child dialogs have no clipping/jargon, and live non-SafeMode tray requires parent auth on quit."""
+    from agent.tray_ui.dialogs.enrollment import EnrollmentDialog, _friendly_enroll_error
+    from agent.tray_ui.dialogs.parent_access import ParentAccessDialog
+    from agent.tray_ui.tray_icon import DashboardTray
+    from parent_ui.components.dialog import ConfirmDialog
+
+    assert qapp is not None
+
+    # 1. ConfirmDialog.ask classmethod exists and returns bool cleanly (no AttributeError)
+    from PySide6.QtWidgets import QPushButton
+
+    assert hasattr(ConfirmDialog, "ask") and callable(ConfirmDialog.ask)
+    dlg_c = ConfirmDialog(None, "Bạn chắc chắn muốn xóa?", title="Xác nhận xóa", ok_label="Xóa ngay")
+    try:
+        assert any(b.text() == "Xóa ngay" for b in dlg_c.findChildren(QPushButton))
+    finally:
+        dlg_c.close()
+
+    # 2. Dashboard switch-input class, dark-mode topbar/bottom-nav, and 0-min quota support
+    repo_root = Path(__file__).resolve().parents[2]
+    app_js = (repo_root / "dashboard" / "assets" / "app.js").read_text(encoding="utf-8")
+    styles_css = (repo_root / "dashboard" / "assets" / "styles.css").read_text(encoding="utf-8")
+    assert 'className: "switch-input"' in app_js
+    assert '[data-theme="dark"] .topbar' in styles_css
+    assert '[data-theme="dark"] .bottom-nav' in styles_css
+    assert '"Tài khoản của bé"' in app_js
+
+    # 3. EnrollmentDialog non-clipping status_label & sanitized jargon
+    enroll_dlg = EnrollmentDialog(is_demo=True)
+    try:
+        assert enroll_dlg.status_label.height() >= 56
+        assert enroll_dlg.status_label.geometry().bottom() < enroll_dlg.primary.geometry().top()
+        msg = _friendly_enroll_error(
+            "TLS handshake / Certificate Pinning thất bại: Root CA SHA-256 (DER) không khớp",
+            "TLS_ERROR",
+        )
+        for bad in ("certificate pinning", "root ca", "sha-256", "tls", "http 400"):
+            assert bad not in msg.lower()
+    finally:
+        enroll_dlg.close()
+
+    # 4. ParentAccessDialog has zero overlap between body and password/countdown
+    from PySide6.QtCore import QTimer
+    from agent.tray_ui.mock_parent_access import MockParentAccess
+
+    class _TimerClient(QObject):
+        state_changed = Signal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.timer = QTimer(self)
+            self.connected = True
+
+    pa_dlg = ParentAccessDialog(MockParentAccess(_TimerClient()), None)
+    try:
+        assert pa_dlg.body.geometry().bottom() < pa_dlg.password.geometry().top()
+        assert pa_dlg.body.geometry().bottom() < pa_dlg.countdown.geometry().top()
+    finally:
+        pa_dlg.close()
+
+    # 5. Live non-SafeMode tray requires parent auth before quitting
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QWidget
+
+    class _ClockClient(QObject):
+        changed = Signal(int)
+        state_changed = Signal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.is_live = True
+            self.connected = True
+            self.remaining = 1800
+
+    class _DummyWin(QWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.client = _ClockClient()
+            self.quit_requested = False
+
+        def request_parent_quit(self) -> None:
+            self.quit_requested = True
+
+    monkeypatch.setenv("FAMILIO_SAFE_MODE", "0")
+    dummy_win = _DummyWin()
+    tray = DashboardTray(dummy_win, QIcon())
+    try:
+        assert tray.requires_parent_auth_for_quit() is True
+        tray.request_quit()
+        assert dummy_win.quit_requested is True
+    finally:
+        tray.hide()
+        dummy_win.close()
+
+
+
 
 
 

@@ -32,7 +32,7 @@ _GROUP_ASSETS: dict[str, str] = {
 _APP_BLOCK_REASONS: dict[str, str] = {
     "blacklist": "Ứng dụng nằm trong danh sách hạn chế của phụ huynh",
     "group_budget_exceeded": "Nhóm ứng dụng đã dùng hết thời gian cho phép hôm nay",
-    "allowlist_not_permitted": "Ứng dụng không nằm trong danh sách được phép (Allowlist)",
+    "allowlist_not_permitted": "Ứng dụng không nằm trong danh sách được phép (Danh sách cho phép)",
 }
 
 _WEB_CATEGORY_LABELS: dict[str, str] = {
@@ -106,6 +106,7 @@ class LiveParentAccess(QObject):
     is_live = True
     updated = Signal()
     uninstall_event = Signal(str)
+    quit_authorized = Signal()
     minimum = 10
     limit = 5
     lock_seconds = 15 * 60
@@ -151,7 +152,7 @@ class LiveParentAccess(QObject):
             self._set("offline", "Không thể kết nối lúc này. Vui lòng thử lại sau.")
 
     def begin(self, purpose: str):
-        if purpose not in ("manage", "uninstall"):
+        if purpose not in ("manage", "uninstall", "quit"):
             raise ValueError("Thao tác không hợp lệ")
         self.refresh()
         self.purpose = purpose
@@ -174,11 +175,12 @@ class LiveParentAccess(QObject):
         self._verified_password = password if self.purpose == "uninstall" else None
         self._pending_confirm = False
         self._set("verifying", "Đang kiểm tra mật khẩu…")
+        ipc_purpose = "uninstall" if self.purpose == "uninstall" else "manage"
         sent = self.client.ipc.request(
             "verify_parent_password",
             {
                 "password": password,
-                "purpose": self.purpose or "manage",
+                "purpose": ipc_purpose,
                 "confirm_uninstall": False,
             },
         )
@@ -219,11 +221,15 @@ class LiveParentAccess(QObject):
             if self._pending_confirm:
                 self._pending_confirm = False
                 self._verified_password = None
-                self._set("success", "Đã xác thực gỡ cài đặt, ghi nhật ký máy chủ và khôi phục DNS.")
-                self.uninstall_event.emit("success")
+                self._set("success", "Đã xác thực gỡ cài đặt, ghi nhật ký máy chủ và khôi phục cài đặt mạng.")
                 self.client.refresh_records()
+                self.uninstall_event.emit("success")
             elif self.purpose == "uninstall":
                 self._set("confirm")
+            elif self.purpose == "quit":
+                self._verified_password = None
+                self._set("authenticated", "Đã xác thực mật khẩu bố mẹ. Đang thoát ứng dụng…")
+                self.quit_authorized.emit()
             else:
                 self._verified_password = None
                 self._set("authenticated", "Đã xác thực mật khẩu phụ huynh thật và ghi nhật ký.")

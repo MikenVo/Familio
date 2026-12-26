@@ -270,8 +270,11 @@ class WsClient:
         if storage is not None and hasattr(storage, "mark_device_revoked"):
             try:
                 storage.mark_device_revoked(True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "[WS 4003 REVOKED] Không thể đánh dấu is_revoked trong LocalStorage: %s",
+                    exc,
+                )
 
         logger.error(
             "[WS 4003 REVOKED] Thiết bị đã bị thu hồi quyền ghép đôi. "

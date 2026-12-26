@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QMenu, QPlain
 from parent_ui.components.dialog import ParentioDialog
 from parent_ui.components.usage_chart import UsageChart
 from parent_ui.components.widgets import Dropdown, Input, label
-from parent_ui.dialogs.devices import ERRORS
+from parent_ui.dialogs.devices import ERRORS, friendly_error
 from parent_ui.models import ApiError
 from parent_ui.pages.policy import action, panel
 from parent_ui.services.overview import duration
@@ -38,8 +38,19 @@ class Insights(QWidget):
         self.content = None
         self.error_mode = None
         self._refresh_cooldown_until = 0.0
+        self._refresh_notice_timer = QTimer(self, singleShot=True, interval=2600)
+        self._refresh_notice_timer.timeout.connect(self.render)
         self.body = QVBoxLayout(self)
         self.body.addWidget(label(TITLES[index],"title"))
+
+    def hideEvent(self, event):
+        self._refresh_notice_timer.stop()
+        super().hideEvent(event)
+
+    def shutdown(self):
+        self._refresh_notice_timer.stop()
+        if self.dialog:
+            self.dialog.reject()
 
     def pick(self, layout, names, selected, change):
         picker = Dropdown(names,text_width=220)
@@ -92,7 +103,7 @@ class Insights(QWidget):
             if error.code=="SESSION_EXPIRED":
                 self.dash.devices.expired.emit()
                 return
-            layout.addWidget(label(ERRORS.get(error.code,error.code),"error"))
+            layout.addWidget(label(friendly_error(error.code),"error"))
         action(layout,"Làm mới",self.render)
         if not getattr(self.client, "is_live", False):
             modes = [None,"NETWORK","ACCESS_DENIED","SESSION_EXPIRED"]
@@ -195,21 +206,53 @@ class Insights(QWidget):
     def manual_refresh(self, cid, btn):
         if monotonic() < self._refresh_cooldown_until:
             return
+        self._refresh_notice_timer.stop()
         btn.setEnabled(False)
         btn.setText("Đang cập nhật...")
         try:
             self.client.refresh_child_data(cid)
+            self.dash.family.refresh(cid)
         except ApiError as error:
             if error.code == "SESSION_EXPIRED":
                 self.dash.devices.expired.emit()
                 return
+            btn.setText("Cập nhật")
+            btn.setEnabled(True)
+            if self.dash.toast is not None:
+                self.dash.toast.show_notification(
+                    "Chưa thể cập nhật",
+                    friendly_error(error.code, "Không thể làm mới số liệu lúc này. Vui lòng thử lại."),
+                    category="security",
+                    target_index=4,
+                )
+            return
+        except OSError:
+            btn.setText("Cập nhật")
+            btn.setEnabled(True)
+            if self.dash.toast is not None:
+                self.dash.toast.show_notification(
+                    "Chưa thể cập nhật",
+                    "Không thể làm mới số liệu lúc này. Vui lòng thử lại.",
+                    category="security",
+                    target_index=4,
+                )
+            return
         except Exception:
-            pass
+            btn.setText("Cập nhật")
+            btn.setEnabled(True)
+            if self.dash.toast is not None:
+                self.dash.toast.show_notification(
+                    "Chưa thể cập nhật",
+                    "Không thể làm mới số liệu lúc này. Vui lòng thử lại.",
+                    category="security",
+                    target_index=4,
+                )
+            return
         self._refresh_cooldown_until = monotonic() + 2.5
-        self.dash.family.refresh(cid)
         self.dash.refresh_insights()
-        self.dash.toast.show_notification("Đã cập nhật", "Đã cập nhật số liệu mới nhất.", category="activity", target_index=4)
-        QTimer.singleShot(2600, self.render)
+        if self.dash.toast is not None:
+            self.dash.toast.show_notification("Đã cập nhật", "Đã cập nhật số liệu mới nhất.", category="activity", target_index=4)
+        self._refresh_notice_timer.start(2600)
 
     def export_csv(self, cid):
         try:
@@ -217,6 +260,13 @@ class Insights(QWidget):
         except ApiError as error:
             if error.code == "SESSION_EXPIRED":
                 self.dash.devices.expired.emit()
+            elif self.dash.toast is not None:
+                self.dash.toast.show_notification(
+                    "Không thể xuất báo cáo",
+                    friendly_error(error.code, "Không thể tải báo cáo bảng tính lúc này. Vui lòng thử lại."),
+                    category="security",
+                    target_index=4,
+                )
             return
         form = self.form("Báo cáo bảng tính")
         view = QPlainTextEdit(readOnly=True)
@@ -230,8 +280,25 @@ class Insights(QWidget):
                 "CSV Files (*.csv)",
             )
             if path:
-                with open(path, "w", encoding="utf-8-sig", newline="") as fh:
-                    fh.write(csv_text.lstrip("\ufeff"))
+                try:
+                    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                        fh.write(csv_text.lstrip("\ufeff"))
+                except OSError:
+                    if self.dash.toast is not None:
+                        self.dash.toast.show_notification(
+                            "Không thể lưu tệp",
+                            "Không thể lưu tệp báo cáo vào vị trí đã chọn. Vui lòng kiểm tra quyền ghi hoặc chọn thư mục khác.",
+                            category="security",
+                            target_index=4,
+                        )
+                    return
+                if self.dash.toast is not None:
+                    self.dash.toast.show_notification(
+                        "Đã lưu báo cáo",
+                        "Tệp báo cáo bảng tính đã được lưu thành công.",
+                        category="activity",
+                        target_index=4,
+                    )
         action(form.body, "Lưu bảng tính…", save_csv, "primary")
         action(form.body, "Đóng", form.accept)
         form.open()
@@ -274,12 +341,21 @@ class Insights(QWidget):
         <table border="1" cellspacing="0" cellpadding="6" width="100%"><tr><th>Thời điểm</th><th>Xin thêm</th><th>Trạng thái</th><th>Lý do</th></tr>{req_rows}</table>
         </body></html>
         """
-        printer = QPrinter(QPrinter.HighResolution)
-        printer.setOutputFormat(QPrinter.PdfFormat)
-        printer.setOutputFileName(path)
-        doc = QTextDocument()
-        doc.setHtml(html)
-        doc.print_(printer)
+        try:
+            printer = QPrinter(QPrinter.HighResolution)
+            printer.setOutputFormat(QPrinter.PdfFormat)
+            printer.setOutputFileName(path)
+            doc = QTextDocument()
+            doc.setHtml(html)
+            doc.print_(printer)
+        except OSError:
+            if self.dash.toast is not None:
+                self.dash.toast.show_notification(
+                    "Không thể lưu PDF",
+                    "Không thể lưu tệp PDF vào vị trí đã chọn. Vui lòng thử lại.",
+                    category="security",
+                    target_index=4,
+                )
 
     def wipe_data(self, cid):
         from parent_ui.components.dialog import ConfirmDialog
@@ -295,7 +371,21 @@ class Insights(QWidget):
         except ApiError as error:
             if error.code == "SESSION_EXPIRED":
                 self.dash.devices.expired.emit()
+            elif self.dash.toast is not None:
+                self.dash.toast.show_notification(
+                    "Không thể xóa lịch sử",
+                    friendly_error(error.code, "Không thể xóa lịch sử hoạt động lúc này. Vui lòng thử lại."),
+                    category="security",
+                    target_index=6,
+                )
             return
+        if self.dash.toast is not None:
+            self.dash.toast.show_notification(
+                "Đã xóa lịch sử",
+                "Toàn bộ lịch sử hoạt động của bé đã được xóa sạch.",
+                category="activity",
+                target_index=6,
+            )
         self.render()
 
     def audit(self, layout):

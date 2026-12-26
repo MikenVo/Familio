@@ -20,6 +20,45 @@ from ..resources import current_theme
 
 LOG = logging.getLogger(__name__)
 
+_TECH_ERROR_TOKENS = (
+    "certificate pinning",
+    "root ca",
+    "sha-256",
+    "sha256",
+    "tls",
+    "ssl",
+    "handshake",
+    "http 4",
+    "http 5",
+    "traceback",
+    "errno",
+    "winerror",
+    "dpapi",
+    "named pipe",
+    "sqlite",
+    "websocket",
+    "connectionrefused",
+    "connectionerror",
+    "connecterror",
+    "runtimeerror",
+    "oserror",
+    "valueerror",
+    "timeout",
+    "timed out",
+    "socket",
+    "exception",
+)
+
+
+def _friendly_task_error(raw: str) -> str:
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    low = clean.lower()
+    if any(tok in low for tok in _TECH_ERROR_TOKENS):
+        return "Không thể kết nối máy chủ lúc này. Em hãy thử bấm Làm mới sau nhé."
+    return clean
+
 _LIGHT_QSS = """
 QDialog { background-color: #F8FAFC; }
 QFrame#taskItem {
@@ -185,7 +224,8 @@ class RewardTasksDialog(QDialog):
                 w.hide()
                 w.deleteLater()
 
-        err_msg = str(getattr(self, "_local_error", "") or getattr(self.client, "reward_tasks_error", "") or "").strip()
+        raw_err = str(getattr(self, "_local_error", "") or getattr(self.client, "reward_tasks_error", "") or "").strip()
+        err_msg = _friendly_task_error(raw_err)
         self.error_banner.setVisible(bool(err_msg))
         self.error_banner.setText(err_msg)
 

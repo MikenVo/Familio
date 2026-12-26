@@ -24,14 +24,26 @@ logger = logging.getLogger(__name__)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
-def _recv_exact(sock: socket.socket, n: int, stop_event: threading.Event) -> bytes:
+def _recv_exact(
+    sock: socket.socket,
+    n: int,
+    stop_event: threading.Event,
+    rx_buf: bytearray | None = None,
+    allow_initial_timeout: bool = False,
+) -> bytes:
     buf = bytearray()
+    if rx_buf:
+        take = min(n, len(rx_buf))
+        buf.extend(rx_buf[:take])
+        del rx_buf[:take]
     while len(buf) < n:
         if stop_event.is_set():
             raise ConnectionAbortedError("stopped")
         try:
             chunk = sock.recv(n - len(buf))
         except socket.timeout:
+            if allow_initial_timeout and len(buf) == 0:
+                raise
             continue
         if not chunk:
             raise ConnectionError("WebSocket EOF")
@@ -56,19 +68,23 @@ def _send_frame(sock: socket.socket, opcode: int, payload: bytes = b"") -> None:
     sock.sendall(bytes(header) + masked)
 
 
-def _read_frame(sock: socket.socket, stop_event: threading.Event) -> tuple[int, bytes]:
+def _read_frame(
+    sock: socket.socket,
+    stop_event: threading.Event,
+    rx_buf: bytearray | None = None,
+) -> tuple[int, bytes]:
     while True:
-        hdr = _recv_exact(sock, 2, stop_event)
+        hdr = _recv_exact(sock, 2, stop_event, rx_buf=rx_buf, allow_initial_timeout=True)
         b1, b2 = hdr[0], hdr[1]
         opcode = b1 & 0x0F
         is_masked = bool(b2 & 0x80)
         length = b2 & 0x7F
         if length == 126:
-            length = struct.unpack("!H", _recv_exact(sock, 2, stop_event))[0]
+            length = struct.unpack("!H", _recv_exact(sock, 2, stop_event, rx_buf=rx_buf))[0]
         elif length == 127:
-            length = struct.unpack("!Q", _recv_exact(sock, 8, stop_event))[0]
-        mask_key = _recv_exact(sock, 4, stop_event) if is_masked else b""
-        payload = _recv_exact(sock, length, stop_event) if length else b""
+            length = struct.unpack("!Q", _recv_exact(sock, 8, stop_event, rx_buf=rx_buf))[0]
+        mask_key = _recv_exact(sock, 4, stop_event, rx_buf=rx_buf) if is_masked else b""
+        payload = _recv_exact(sock, length, stop_event, rx_buf=rx_buf) if length else b""
         if is_masked:
             payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
         return opcode, payload
@@ -79,6 +95,7 @@ def connect_parent_ws_once(
     session_cookie: str,
     ca_cert: Any = None,
     timeout: float = 5.0,
+    rx_buf: bytearray | None = None,
 ) -> socket.socket:
     """Open a single RFC 6455 WebSocket connection to /api/v1/ws/parent using ogk_session cookie."""
     parsed = urlparse(base_url)
@@ -89,63 +106,75 @@ def connect_parent_ws_once(
 
     raw_sock = socket.create_connection((host, port), timeout=timeout)
     sock: socket.socket = raw_sock
-    if use_tls:
-        verify = _build_ssl_verify(ca_cert)
-        if isinstance(verify, ssl.SSLContext):
-            ctx = verify
-        elif verify is False:
-            ctx = ssl._create_unverified_context()
-        else:
-            ctx = ssl.create_default_context()
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-    sock.settimeout(timeout)
+    try:
+        if use_tls:
+            verify = _build_ssl_verify(ca_cert)
+            if isinstance(verify, ssl.SSLContext):
+                ctx = verify
+            elif verify is False:
+                ctx = ssl._create_unverified_context()
+            else:
+                ctx = ssl.create_default_context()
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        sock.settimeout(timeout)
 
-    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
-    host_header = f"{host}:{port}"
-    req = (
-        f"GET {path} HTTP/1.1\r\n"
-        f"Host: {host_header}\r\n"
-        f"Upgrade: websocket\r\n"
-        f"Connection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {ws_key}\r\n"
-        f"Sec-WebSocket-Version: 13\r\n"
-        f"Cookie: ogk_session={session_cookie}\r\n"
-        f"\r\n"
-    )
-    sock.sendall(req.encode("ascii"))
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_header = f"{host}:{port}"
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"Cookie: ogk_session={session_cookie}\r\n"
+            f"\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
 
-    resp_buf = bytearray()
-    while b"\r\n\r\n" not in resp_buf:
-        chunk = sock.recv(4096)
-        if not chunk:
+        resp_buf = bytearray()
+        while b"\r\n\r\n" not in resp_buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake closed unexpectedly")
+            resp_buf.extend(chunk)
+            if len(resp_buf) > 16384:
+                raise ConnectionError("WebSocket handshake response too large")
+
+        header_bytes, leftover = resp_buf.split(b"\r\n\r\n", 1)
+        header_text = header_bytes.decode("latin1")
+        lines = header_text.split("\r\n")
+        if not lines or " 101 " not in lines[0]:
+            raise ConnectionError(f"WebSocket handshake failed: {lines[0] if lines else 'empty'}")
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if headers.get("sec-websocket-accept") != expected_accept:
+            raise ConnectionError("Invalid Sec-WebSocket-Accept header")
+
+        if rx_buf is not None and leftover:
+            rx_buf.extend(leftover)
+
+        sock.settimeout(1.0)
+        return sock
+    except Exception:
+        try:
             sock.close()
-            raise ConnectionError("WebSocket handshake closed unexpectedly")
-        resp_buf.extend(chunk)
-        if len(resp_buf) > 16384:
-            sock.close()
-            raise ConnectionError("WebSocket handshake response too large")
-
-    header_text = resp_buf.split(b"\r\n\r\n", 1)[0].decode("latin1")
-    lines = header_text.split("\r\n")
-    if not lines or " 101 " not in lines[0]:
-        sock.close()
-        raise ConnectionError(f"WebSocket handshake failed: {lines[0] if lines else 'empty'}")
-
-    expected_accept = base64.b64encode(
-        hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
-    ).decode("ascii")
-    headers = {}
-    for line in lines[1:]:
-        if ":" in line:
-            k, v = line.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    if headers.get("sec-websocket-accept") != expected_accept:
-        sock.close()
-        raise ConnectionError("Invalid Sec-WebSocket-Accept header")
-
-    sock.settimeout(1.0)
-    return sock
+        except Exception:
+            pass
+        if sock is not raw_sock:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+        raise
 
 
 class ParentWsClient(QObject):
@@ -167,8 +196,10 @@ class ParentWsClient(QObject):
         self._cookie_provider = cookie_provider
         self._ca_cert = ca_cert
         self._stop = threading.Event()
+        self._stop_event = self._stop
         self._sock: socket.socket | None = None
         self._sock_lock = threading.Lock()
+        self._rx_buf = bytearray()
         self._thread: threading.Thread | None = None
         self.is_connected = False
 
@@ -186,7 +217,7 @@ class ParentWsClient(QObject):
             self._sock = None
         if sock is not None:
             try:
-                _send_frame(sock, 0x8, struct.pack("!H", 1000))
+                sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
             try:
@@ -196,6 +227,7 @@ class ParentWsClient(QObject):
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
+        self._rx_buf.clear()
         if self.is_connected:
             self.is_connected = False
             self.connected_changed.emit(False)
@@ -216,13 +248,18 @@ class ParentWsClient(QObject):
             close_code: int | None = None
             connected_at = 0.0
             try:
+                self._rx_buf.clear()
                 sock = connect_parent_ws_once(
                     self.base_url,
                     cookie,
                     ca_cert=self._ca_cert,
                     timeout=5.0,
+                    rx_buf=self._rx_buf,
                 )
                 with self._sock_lock:
+                    if self._stop.is_set():
+                        sock.close()
+                        break
                     self._sock = sock
                 connected_at = time.monotonic()
                 self.is_connected = True
@@ -231,7 +268,7 @@ class ParentWsClient(QObject):
                 last_ping = time.monotonic()
                 while not self._stop.is_set():
                     try:
-                        opcode, payload = _read_frame(sock, self._stop)
+                        opcode, payload = _read_frame(sock, self._stop, rx_buf=self._rx_buf)
                     except socket.timeout:
                         now_m = time.monotonic()
                         if now_m - last_ping >= 25.0:

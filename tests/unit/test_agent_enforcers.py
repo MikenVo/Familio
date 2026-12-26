@@ -921,5 +921,138 @@ def test_18_roblox_usage_exceeds_60s_with_access_denied_fallback(tmp_path: Path)
     storage.close()
 
 
+def test_19_c3_offline_clock_forward_tamper_and_dynamic_fail_open_days(tmp_path: Path) -> None:
+    """C3: Offline +1 day wall-clock forward jump does NOT reset quota and logs clock_tamper_forward; _evaluate_fail_open honors policy.offline_fail_open_days."""
+    storage = _make_storage(tmp_path)
+    wall = [datetime(2026, 3, 2, 14, 0, 0, tzinfo=TZ_UTC7)]
+    mono = [100.0]
+
+    pol = _base_policy(weekday_min=10)
+    pol["offline_fail_open_days"] = 2
+    st = ScreenTimeEnforcer(
+        storage=storage,
+        policy_dict=pol,
+        dry_run=True,
+        wall_time_fn=lambda: wall[0],
+        monotonic_fn=lambda: mono[0],
+        idle_sec_fn=lambda: 0.0,
+        is_locked_fn=lambda: False,
+        lock_workstation_fn=lambda: True,
+    )
+    assert st.offline_fail_open_days == 2
+
+    # Accumulate 30 seconds on 2026-03-02
+    for _ in range(30):
+        mono[0] += 1.0
+        wall[0] += timedelta(seconds=1)
+        st.tick()
+    used_before = st.quota_used_sec
+    assert used_before >= 29.0
+
+    # Child manually jumps Windows clock FORWARD by +1 day while monotonic advances only 1s
+    mono[0] += 1.0
+    wall[0] += timedelta(days=1, seconds=1)
+    st.tick()
+    assert st.quota_used_sec >= used_before
+    assert st.quota_date == "2026-03-02"
+
+    # Subsequent normal ticks must ALSO keep the tampered offset (never reset quota)
+    mono[0] += 1.0
+    wall[0] += timedelta(seconds=1)
+    st.tick()
+    assert st.quota_used_sec >= used_before
+    assert st.quota_date == "2026-03-02"
+
+    batch = storage.get_unsynced_batch(limit=50)
+    assert batch is not None
+    assert any(ev["type"] == "quota_warning" and ev["subject"] == "clock_tamper_forward" for ev in batch[1])
+
+    # Dynamic offline_fail_open_days = 2 (172800s): contact 2d+60s ago activates fail-open
+    now_ts = int(datetime(2026, 3, 2, 14, 1, 0, tzinfo=TZ_UTC7).timestamp())
+    last_contact = now_ts - (2 * 86400 + 60)
+    storage.update_sync_state(last_server_contact_ts=last_contact, fail_open_active=False)
+    assert st._evaluate_fail_open(now_utc_ts=now_ts, last_server_contact_ts=last_contact) is True
+
+    # With offline_fail_open_days = 5, 2d+60s ago must NOT activate fail-open
+    pol_5 = _base_policy(weekday_min=10)
+    pol_5["offline_fail_open_days"] = 5
+    st.reload_policy(pol_5)
+    assert st.offline_fail_open_days == 5
+    assert st._evaluate_fail_open(now_utc_ts=now_ts, last_server_contact_ts=last_contact) is False
+    storage.close()
+
+
+def test_20_c8_pause_unchanged_preserves_cache_and_decouples_fail_open(tmp_path: Path) -> None:
+    """C8: Unchanged set_pause_until does not clear DNS cache or group grace; Pause does not corrupt sync_state.fail_open_active; add_time respects manual lock & lock_now logs 'locked'."""
+    from agent.enforcer.app_controller import EnforcerCoordinator
+    from agent.enforcer.dns_proxy import LocalDnsProxy
+
+    storage = _make_storage(tmp_path)
+    wall_dt = datetime(2026, 3, 2, 14, 0, 0, tzinfo=TZ_UTC7)
+    mono = [100.0]
+    pol = _base_policy(weekday_min=90)
+    pol["app_control"]["group_budgets"] = [
+        {"group_id": "games", "daily_limit_min": 1, "apps": ["game.exe"]}
+    ]
+
+    st = ScreenTimeEnforcer(
+        storage=storage,
+        policy_dict=pol,
+        dry_run=True,
+        wall_time_fn=lambda: wall_dt,
+        monotonic_fn=lambda: mono[0],
+        idle_sec_fn=lambda: 0.0,
+        is_locked_fn=lambda: False,
+        lock_workstation_fn=lambda: True,
+    )
+    app = AppController(
+        storage=storage,
+        policy_dict=pol,
+        dry_run=True,
+        scan_interval_sec=0.0,
+        wall_time_fn=lambda: wall_dt,
+        monotonic_fn=lambda: mono[0],
+        process_iter_fn=lambda: [],
+    )
+    dns = LocalDnsProxy(
+        storage=storage,
+        port=0,
+    )
+
+    # 1. Repeated set_pause_until(0) does NOT clear DNS cache or exhausted app group state
+    dns.cache.put("example.edu", "A", b"\x00\x01\x81\x80\x00\x00\x00\x00\x00\x00\x00\x00", ttl=60)
+    app._group_grace_start_mono["games"] = 90.0
+    app._group_exhausted_today.add("games")
+    dns.set_pause_until(0)
+    app.set_pause_until(0)
+    assert len(dns.cache) == 1
+    assert "games" in app._group_grace_start_mono
+    assert "games" in app._group_exhausted_today
+
+    # 2. Pause mode must NOT overwrite fail_open_active in AppController or SQLite sync_state
+    now_ts = int(wall_dt.timestamp())
+    coord = EnforcerCoordinator(storage=storage, screentime=st, app_controller=app)
+    st.set_pause_until(now_ts + 3600)
+    app.set_pause_until(now_ts + 3600)
+    mono[0] += 1.0
+    coord.tick()
+    assert app.fail_open_active is False
+    assert storage.get_sync_state()["fail_open_active"] is False
+
+    # 3. Manual LOCK records 'locked' event and add_time() must NOT unlock manual lock
+    st.set_pause_until(0)
+    st.lock_now(reason="manual_lock")
+    assert st.lock_active is True
+    assert st._manual_lock_active is True
+    st.add_time(15)
+    assert st.lock_active is True
+    assert st._manual_lock_active is True
+    batch = storage.get_unsynced_batch(limit=50)
+    assert batch is not None
+    assert any(ev["type"] == "locked" for ev in batch[1])
+    storage.close()
+
+
+
 
 

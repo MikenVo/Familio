@@ -75,7 +75,10 @@ class SecretRedactingFilter(logging.Filter):
             if record.exc_text:
                 record.exc_text = redact_secrets(record.exc_text)
         except Exception:
-            pass
+            record.msg = "[LOG_REDACTION_ERROR]"
+            record.args = ()
+            record.exc_text = None
+            record.exc_info = None
         return True
 
 

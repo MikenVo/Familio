@@ -391,20 +391,20 @@ class LocalStorage:
 
     def get_device_identity(self) -> tuple[str, int] | None:
         """
-        Đọc nhanh `(device_id, child_id)` từ `device_config` mà KHÔNG giải mã DPAPI
-        `refresh_token`/`policy_secret`, giảm chi phí syscall và tránh đưa bí mật lên RAM
-        trên vòng lặp ghi sự kiện tần suất cao (DNS/App/ScreenTime/IPC).
+        Đọc nhanh `(device_id, child_id)` từ `device_config` (chỉ khi chưa bị thu hồi)
+        mà KHÔNG giải mã DPAPI `refresh_token`/`policy_secret`, giảm chi phí syscall và
+        tránh đưa bí mật lên RAM trên vòng lặp ghi sự kiện / IPC tần suất cao.
         """
         with self._lock:
             conn = self._get_connection()
             try:
                 row = conn.execute(
-                    "SELECT device_id, child_id FROM device_config WHERE id = 1;"
+                    "SELECT device_id, child_id, is_revoked FROM device_config WHERE id = 1;"
                 ).fetchone()
             finally:
                 conn.close()
 
-        if row is None:
+        if row is None or bool(row["is_revoked"]):
             return None
         return str(row["device_id"]), int(row["child_id"])
 

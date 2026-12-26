@@ -37,6 +37,116 @@ def validate_enroll_inputs(server_url: str, enroll_code: str) -> tuple[str | Non
     return None, url, code
 
 
+_TECH_MARKERS = (
+    "certificate pinning",
+    "root ca",
+    "sha-256",
+    "sha256",
+    "tls",
+    "ssl",
+    "handshake",
+    "http ",
+    "https://",
+    "http://",
+    "traceback",
+    "errno",
+    "winerror",
+    "dpapi",
+    "named pipe",
+    "sqlite",
+    "websocket",
+    "connectionrefused",
+    "connectionerror",
+    "connecterror",
+    "runtimeerror",
+    "oserror",
+    "valueerror",
+    "timeout",
+    "timed out",
+    "getaddrinfo",
+    "socket",
+    "exception",
+)
+
+
+def _friendly_enroll_error(raw: str, code: str = "") -> str:
+    """Chuyển đổi mọi thông báo lỗi kỹ thuật sang tiếng Việt thân thiện, dễ hiểu."""
+    text = f"{code or ''} {raw or ''}".strip()
+    low = text.lower()
+    if any(
+        tok in low
+        for tok in (
+            "certificate pinning",
+            "root ca",
+            "sha-256",
+            "sha256",
+            "certificate",
+            "pinning",
+            "tls",
+            "ssl",
+            "handshake",
+            "chứng chỉ",
+        )
+    ):
+        return (
+            "Không thể xác minh kết nối an toàn tới máy chủ gia đình. "
+            "Hãy kiểm tra lại chứng chỉ bảo mật hoặc nhờ bố mẹ hỗ trợ."
+        )
+    if any(
+        tok in low
+        for tok in (
+            "invalid_code",
+            "expired",
+            "already_used",
+            "enroll_code",
+            "mã ghép đôi",
+            "hết hạn",
+            "không hợp lệ",
+            "http 400",
+            "http 404",
+            "http 409",
+            "http 410",
+            " 400",
+            " 404",
+            " 410",
+            "invalid",
+        )
+    ):
+        return "Mã ghép đôi không đúng hoặc đã hết hạn. Hãy nhờ bố mẹ tạo mã mới."
+    if any(tok in low for tok in ("rate_limit", "429", "too many", "quá nhiều")):
+        return "Bạn đã thử quá nhiều lần. Vui lòng chờ một lát rồi thử lại nhé."
+    if any(tok in low for tok in ("revoked", "401", "403", "thu hồi", "không có quyền")):
+        return "Thiết bị chưa được phép ghép đôi lúc này. Hãy nhờ bố mẹ kiểm tra lại."
+    if any(
+        tok in low
+        for tok in (
+            "timeout",
+            "timed out",
+            "connectionrefused",
+            "connection refused",
+            "connectionerror",
+            "connecterror",
+            "errno",
+            "winerror",
+            "unreachable",
+            "disconnected",
+            "network",
+            "socket",
+            "getaddrinfo",
+            "name or service",
+            "dns",
+            "failed to establish",
+            "http 50",
+            "kết nối",
+        )
+    ):
+        return "Không thể kết nối tới máy chủ gia đình lúc này. Hãy kiểm tra mạng và địa chỉ kết nối."
+    clean = (raw or "").strip()
+    if not clean or any(tok in clean.lower() for tok in _TECH_MARKERS):
+        return "Không thể ghép đôi thiết bị lúc này. Hãy kiểm tra lại mã ghép đôi hoặc nhờ bố mẹ hỗ trợ."
+    return clean
+
+
 def default_live_enroll(server_url: str, enroll_code: str) -> dict:
     """Invoke Agent AuthManager.enroll() lazily (Windows live mode only)."""
     from agent.network.auth_manager import AuthError, AuthManager, DeviceRevokedError
@@ -46,9 +156,12 @@ def default_live_enroll(server_url: str, enroll_code: str) -> dict:
     try:
         return auth.enroll(server_url=server_url, enroll_code=enroll_code)
     except CertificatePinningError as exc:
-        raise RuntimeError(f"Chứng chỉ máy chủ không khớp Root CA đã ghim: {exc}") from exc
+        raise RuntimeError(
+            "Không thể xác minh kết nối an toàn tới máy chủ gia đình. "
+            "Hãy kiểm tra lại chứng chỉ bảo mật hoặc nhờ bố mẹ hỗ trợ."
+        ) from exc
     except (AuthError, DeviceRevokedError) as exc:
-        raise RuntimeError(str(exc)) from exc
+        raise RuntimeError(_friendly_enroll_error(str(exc))) from exc
     finally:
         auth.close()
 
@@ -70,7 +183,8 @@ class EnrollmentDialog(QDialog):
         super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
         self.setWindowModality(Qt.WindowModal)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedSize(460, 430)
+        self.setFixedSize(460, 476)
+        self._feedback_tone = "default"
         self.apply_theme(current_theme())
         self.setWindowTitle("Familio · Ghép đôi thiết bị")
 
@@ -133,19 +247,20 @@ class EnrollmentDialog(QDialog):
             "Chế độ mô phỏng: ghép đôi sẽ được xác nhận cục bộ." if is_demo else "Mã ghép đôi có hiệu lực trong 10 phút.",
             "hint",
             29,
-            328,
+            326,
             402,
-            26,
+            64,
         )
         self.status_label.setWordWrap(True)
+        self.status_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
 
         self.secondary = QPushButton("Hủy", panel)
-        self.secondary.setGeometry(29, 366, 195, 40)
+        self.secondary.setGeometry(29, 404, 195, 40)
         self.secondary.clicked.connect(self.reject)
 
         self.primary = QPushButton("Ghép đôi ngay", panel)
         self.primary.setObjectName("primary")
-        self.primary.setGeometry(236, 366, 195, 40)
+        self.primary.setGeometry(236, 404, 195, 40)
         self.primary.clicked.connect(self.submit)
 
         for btn in (close, self.secondary, self.primary):
@@ -154,7 +269,20 @@ class EnrollmentDialog(QDialog):
         self.code_input.returnPressed.connect(self.submit)
 
     def apply_theme(self, mode: str | None = None):
-        self.setStyleSheet(stylesheet("child_alert.qss", mode))
+        active = (mode or current_theme()).strip().lower()
+        self.setStyleSheet(stylesheet("child_alert.qss", active))
+        if hasattr(self, "status_label"):
+            self._apply_feedback_color(getattr(self, "_feedback_tone", "default"), active)
+
+    def _apply_feedback_color(self, tone: str, theme: str | None = None):
+        is_dark = (theme or current_theme()).strip().lower() == "dark"
+        palette = (
+            {"danger": "#fca5a5", "success": "#6ee7b7", "default": "#94a3b8"}
+            if is_dark
+            else {"danger": "#b91c1c", "success": "#15803d", "default": "#64748b"}
+        )
+        color = palette.get(tone, palette["default"])
+        self.status_label.setStyleSheet(f"color: {color};")
 
     def open(self):
         self.apply_theme(current_theme())
@@ -173,9 +301,9 @@ class EnrollmentDialog(QDialog):
             self._formatting = False
 
     def _set_feedback(self, message: str, tone: str = "default"):
+        self._feedback_tone = tone
         self.status_label.setText(message)
-        color = {"danger": "#b91c1c", "success": "#15803d"}.get(tone, "#64748b")
-        self.status_label.setStyleSheet(f"color: {color};")
+        self._apply_feedback_color(tone)
 
     def _on_ipc_enroll_finished(self, ok: bool, body: object):
         if not self._awaiting_ipc:
@@ -188,8 +316,9 @@ class EnrollmentDialog(QDialog):
             self.enrolled.emit(info)
             self.accept()
         else:
-            msg = str(info.get("message") or "Không thể ghép đôi thiết bị lúc này. Vui lòng thử lại.")
-            self._set_feedback(msg, "danger")
+            raw_msg = str(info.get("message") or "")
+            err_code = str(info.get("code") or "")
+            self._set_feedback(_friendly_enroll_error(raw_msg, err_code), "danger")
 
     def submit(self):
         err, clean_url, clean_code = validate_enroll_inputs(
@@ -223,7 +352,7 @@ class EnrollmentDialog(QDialog):
                 result = default_live_enroll(clean_url, clean_code)
         except Exception as exc:
             self.primary.setEnabled(True)
-            self._set_feedback(f"Ghép đôi thất bại: {exc}", "danger")
+            self._set_feedback(_friendly_enroll_error(str(exc)), "danger")
             return
 
         self.primary.setEnabled(True)

@@ -9,6 +9,7 @@ from parent_ui.api.remote_demo import Notification, RequestStatus
 from parent_ui.api.ws_client import ParentWsClient
 from parent_ui.components.toast import ParentToast
 from parent_ui.components.widgets import Card, Dropdown, PendingBadge, Sidebar, button, label
+from parent_ui.dialogs.devices import friendly_error
 
 from parent_ui.pages.overview import Overview
 from parent_ui.pages.insights import Insights
@@ -186,6 +187,13 @@ class Dashboard(QWidget):
             except ApiError as err:
                 if err.code == "SESSION_EXPIRED":
                     self.devices.expired.emit()
+                else:
+                    self.toast.show_notification(
+                        "Chưa thể thay đổi tạm nghỉ",
+                        friendly_error(err.code),
+                        category="security",
+                        target_index=0,
+                    )
         pause_btn.clicked.connect(_toggle_pause)
         pl.addWidget(pause_btn)
         page_layout.insertWidget(page_layout.count() - 1, pause_card)
@@ -207,6 +215,13 @@ class Dashboard(QWidget):
             except ApiError as err:
                 if err.code == "SESSION_EXPIRED":
                     self.devices.expired.emit()
+                else:
+                    self.toast.show_notification(
+                        "Chưa thể gửi lệnh điều khiển",
+                        friendly_error(err.code),
+                        category="security",
+                        target_index=0,
+                    )
 
         lock_btn = button("Khóa ngay", "danger")
         lock_btn.clicked.connect(lambda: _run_emerg(lambda: self.remote.command(dev_id, True)))
@@ -378,7 +393,15 @@ class Dashboard(QWidget):
                 self.categories.render()
             elif ev_type in ("quota_updated", "device_status_updated"):
                 try:
-                    self.refresh_insights()
+                    if self._is_live:
+                        self.family.refresh(self.family.child_id)
+                    else:
+                        self.build_overview()
+                        self.devices.render()
+                        self.refresh_insights()
+                except ApiError as err:
+                    if err.code == "SESSION_EXPIRED":
+                        self.devices.expired.emit()
                 except Exception as exc:
                     logger.warning("Lỗi làm mới số liệu nền trên Parentio: %s", exc)
             return
@@ -450,9 +473,10 @@ class Dashboard(QWidget):
             self.ws_client.stop()
         if hasattr(self, "toast") and self.toast is not None:
             self.toast.close()
+            self.toast.deleteLater()
+            self.toast = None
         for page in self.insights.values():
-            if page.dialog:
-                page.dialog.reject()
+            page.shutdown()
         self.clock.stop()
         self.categories.job.stop()
         if self.categories.dialog:

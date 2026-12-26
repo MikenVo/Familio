@@ -48,9 +48,9 @@ def overlaps(left, right):
 def make_rule(name, digest, original=None):
     name, digest = name.strip(), digest.strip().lower()
     if digest and not HASH.fullmatch(digest):
-        raise ValueError("SHA-256 phải gồm đúng 64 ký tự hệ mười sáu.")
+        raise ValueError("Mã nhận diện ứng dụng phải gồm đúng 64 ký tự hợp lệ.")
     if name and (PureWindowsPath(name).name != name or "/" in name):
-        raise ValueError("Nhập tên tệp Windows, ví dụ paint.exe.")
+        raise ValueError("Nhập tên tệp ứng dụng hợp lệ, ví dụ paint.exe.")
     rule = deepcopy(original) if isinstance(original, dict) else {}
     if name:
         rule["name"] = name
@@ -65,18 +65,18 @@ def make_rule(name, digest, original=None):
         rule.pop("sha256", None)
     hashes, names, _ = identity(rule)
     if not hashes and not names:
-        raise ValueError("Cần tên executable .exe hoặc SHA-256 để Agent nhận diện.")
+        raise ValueError("Cần nhập tên tệp ứng dụng hoặc mã nhận diện để hệ thống áp dụng quy tắc.")
     return rule
 
 
 def add_group(groups, group_id, limit):
     key = group_id.strip()
     if not key or any(g["group_id"].strip() == key for g in groups):
-        raise ValueError("ID danh mục phải có nội dung và chưa được sử dụng.")
+        raise ValueError("Tên danh mục không được để trống và chưa được sử dụng.")
     group = {"group_id": key, "daily_limit_min": limit, "apps": []}
     hits = conflicts(groups, direct_rule(group))
     if hits:
-        raise ValueError("ID này cũng khớp executable trong danh mục " + ", ".join(hits))
+        raise ValueError("Tên danh mục này đang trùng với ứng dụng trong nhóm " + ", ".join(hits))
     groups.append(group)
     return group
 

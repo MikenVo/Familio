@@ -13,6 +13,7 @@ from parent_ui.dialogs.devices import (
     RenameChild,
     RenameDevice,
     Revoke,
+    friendly_error,
 )
 from parent_ui.models import ApiError, DeviceStatus
 
@@ -58,7 +59,7 @@ class Devices(QWidget):
         self.refresh()
 
     def handle_error(self, error):
-        self.notice.setText(ERRORS.get(error.code, error.code))
+        self.notice.setText(friendly_error(error.code))
         if error.code == "SESSION_EXPIRED":
             self.expired.emit()
 

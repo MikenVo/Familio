@@ -5,6 +5,94 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from ..resources import current_theme
+
+_LIGHT_QSS = """
+QFrame#eyeCareCard {
+    background-color: #FFFFFF;
+    border: 1px solid #99F6E4;
+    border-left: 5px solid #0D9488;
+    border-radius: 14px;
+}
+QLabel#eyeBadge {
+    color: #0F766E;
+    background-color: #F0FDFA;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+QLabel#eyeTitle {
+    color: #1E293B;
+    font-size: 14px;
+    font-weight: 700;
+}
+QLabel#eyeBody {
+    color: #475569;
+    font-size: 12.5px;
+}
+QLabel#eyeCountdown {
+    color: #0D9488;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#eyeDismiss {
+    background-color: #0D9488;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+QPushButton#eyeDismiss:hover {
+    background-color: #0F766E;
+}
+"""
+
+_DARK_QSS = """
+QFrame#eyeCareCard {
+    background-color: #1E293B;
+    border: 1px solid #334155;
+    border-left: 5px solid #14B8A6;
+    border-radius: 14px;
+}
+QLabel#eyeBadge {
+    color: #5EEAD4;
+    background-color: #134E4A;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+QLabel#eyeTitle {
+    color: #F8FAFC;
+    font-size: 14px;
+    font-weight: 700;
+}
+QLabel#eyeBody {
+    color: #CBD5E1;
+    font-size: 12.5px;
+}
+QLabel#eyeCountdown {
+    color: #2DD4BF;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#eyeDismiss {
+    background-color: #0D9488;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+QPushButton#eyeDismiss:hover {
+    background-color: #14B8A6;
+}
+"""
+
 
 class EyeCareToast(QWidget):
     """
@@ -43,50 +131,8 @@ class EyeCareToast(QWidget):
 
         card = QFrame(self)
         card.setObjectName("eyeCareCard")
-        card.setStyleSheet(
-            """
-            QFrame#eyeCareCard {
-                background-color: #FFFFFF;
-                border: 1px solid #99F6E4;
-                border-left: 5px solid #0D9488;
-                border-radius: 14px;
-            }
-            QLabel#eyeBadge {
-                color: #0F766E;
-                background-color: #F0FDFA;
-                border-radius: 6px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QLabel#eyeTitle {
-                color: #1E293B;
-                font-size: 14px;
-                font-weight: 700;
-            }
-            QLabel#eyeBody {
-                color: #475569;
-                font-size: 12.5px;
-            }
-            QLabel#eyeCountdown {
-                color: #0D9488;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QPushButton#eyeDismiss {
-                background-color: #0D9488;
-                color: #FFFFFF;
-                border: none;
-                border-radius: 8px;
-                padding: 6px 14px;
-                font-size: 12.5px;
-                font-weight: 600;
-            }
-            QPushButton#eyeDismiss:hover {
-                background-color: #0F766E;
-            }
-            """
-        )
+        self._card = card
+        self._applied_theme: str | None = None
         outer.addWidget(card)
 
         layout = QVBoxLayout(card)
@@ -124,9 +170,22 @@ class EyeCareToast(QWidget):
         self.dismiss_btn.clicked.connect(self.dismiss)
         bottom.addWidget(self.dismiss_btn)
         layout.addLayout(bottom)
+        self.apply_theme(current_theme())
+
+    def apply_theme(self, mode: str | None = None) -> None:
+        active = "dark" if str(mode or current_theme()).strip().lower() == "dark" else "light"
+        if active == self._applied_theme and self.styleSheet():
+            return
+        self._applied_theme = active
+        self.setStyleSheet(_DARK_QSS if active == "dark" else _LIGHT_QSS)
+
+    def showEvent(self, event) -> None:
+        self.apply_theme(current_theme())
+        super().showEvent(event)
 
     def show_reminder(self, child_name: str = "", break_sec: int | None = None) -> None:
         """Hiển thị thông báo nghỉ mắt 20-20-20 ở góc dưới phải màn hình mà không cướp focus."""
+        self.apply_theme(current_theme())
         self._remaining = max(5, int(break_sec if break_sec is not None else self._break_sec))
         clean_name = (child_name or "").strip()
         prefix = f"{clean_name} ơi, cho" if clean_name and clean_name.lower() != "em" else "Cho"

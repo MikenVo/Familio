@@ -1097,6 +1097,8 @@ class AppController:
         self._last_scan_mono: float | None = None
         self._last_persist_mono: float = now_mono
         self._prev_lock_active: bool = False
+        self._prev_pause_active: bool = False
+        self._last_proc_iter_err_mono: float = -1e9
         self._active_groups_last_scan: set[str] = set()
         self._active_monitored_sessions: dict[int, MonitoredSession] = {}
         self._last_monitored_apps_summary: list[dict[str, Any]] = []
@@ -1166,6 +1168,17 @@ class AppController:
         elapsed = max(0.0, curr_mono - start_mono)
         return max(0.0, float(g_cfg.grace_period_sec) - elapsed)
 
+    def _log_process_iter_error(self, exc: Exception, context: str) -> None:
+        """Ghi cảnh báo có giới hạn tần suất (30s/lần) khi quét danh sách tiến trình gặp lỗi."""
+        now_m = float(self.monotonic_fn())
+        if (now_m - getattr(self, "_last_proc_iter_err_mono", -1e9)) >= 30.0:
+            self._last_proc_iter_err_mono = now_m
+            logger.warning(
+                "[APP_CTRL] Lỗi khi liệt kê tiến trình (%s): %s",
+                context,
+                exc,
+            )
+
     def collect_user_apps(self, now_ts: int | None = None) -> list[dict[str, Any]]:
         """
         Thu thập danh sách ứng dụng người dùng đang mở / vừa dùng gần đây (tên thân thiện + exe gốc),
@@ -1176,7 +1189,8 @@ class AppController:
         running_now: dict[str, tuple[str, str | None]] = {}
         try:
             raw_iter = self.process_iter_fn()
-        except Exception:
+        except Exception as exc:
+            self._log_process_iter_error(exc, "collect_user_apps")
             raw_iter = []
 
         for raw_proc in raw_iter:
@@ -1507,7 +1521,10 @@ class AppController:
         return self.pause_until > ts_now
 
     def set_pause_until(self, pause_until_ts: int) -> None:
-        self.pause_until = max(0, int(pause_until_ts))
+        new_ts = max(0, int(pause_until_ts))
+        if new_ts == self.pause_until:
+            return
+        self.pause_until = new_ts
         self._group_grace_start_mono.clear()
         self._group_exhausted_today.clear()
 
@@ -1841,15 +1858,20 @@ class AppController:
         just_entered_lock = lock_active_b and not self._prev_lock_active
         self._prev_lock_active = lock_active_b
 
-        effective_tick_delta = (
-            raw_delta_f
-            if (bool(is_counting) and not is_sleep_jump and not lock_active_b)
-            else 0.0
-        )
-
         wall_dt = _to_utc7_datetime(self.wall_time_fn())
         now_utc_ts = int(wall_dt.timestamp())
         clean_today = str(today_str).strip() or wall_dt.strftime("%Y-%m-%d")
+
+        # 2a. Xác định trạng thái Tạm nghỉ (pause_until) tách biệt hoàn toàn với Fail-Open
+        if self.pause_until > 0 and now_utc_ts >= self.pause_until:
+            self.pause_until = 0
+        paused = self.is_paused(now_utc_ts)
+
+        effective_tick_delta = (
+            raw_delta_f
+            if (bool(is_counting) and not is_sleep_jump and not lock_active_b and not paused)
+            else 0.0
+        )
 
         state_changed_should_persist = False
         events_this_tick: list[dict[str, Any]] = []
@@ -1859,16 +1881,21 @@ class AppController:
             self.reset_usage(clean_today)
             state_changed_should_persist = False
 
-        # 2. Kiểm tra chuyển đổi trạng thái Fail-Open (> 4 ngày) hoặc Tạm nghỉ (pause_until)
-        if self.pause_until > 0 and now_utc_ts >= self.pause_until:
-            self.pause_until = 0
-        new_fail_open = bool(fail_open) or self.is_paused(now_utc_ts)
+        # 2. Kiểm tra chuyển đổi trạng thái Fail-Open (> 4 ngày) và Tạm nghỉ độc lập nhau
+        if paused != getattr(self, "_prev_pause_active", False):
+            self._prev_pause_active = paused
+            self._group_grace_start_mono.clear()
+            self._group_exhausted_today.clear()
+
+        new_fail_open = bool(fail_open)
         if new_fail_open != self.fail_open_active:
             self.fail_open_active = new_fail_open
-            # Khi vào hoặc thoát khỏi Fail-Open/Tạm nghỉ, xóa mốc ân hạn & cờ exhausted để cấp lại đủ ân hạn mới
+            # Khi vào hoặc thoát khỏi Fail-Open, xóa mốc ân hạn & cờ exhausted để cấp lại đủ ân hạn mới
             self._group_grace_start_mono.clear()
             self._group_exhausted_today.clear()
             state_changed_should_persist = True
+
+        enforcement_suspended = self.fail_open_active or paused
 
         if is_sleep_jump and self._last_scan_mono is not None:
             self._last_scan_mono = now_mono_f
@@ -1884,7 +1911,7 @@ class AppController:
 
         # Kiểm tra xem có nhóm đang hoạt động nào vừa chạm ngưỡng limit_sec hoặc vừa hết ân hạn ở đúng nhịp này
         urgent_threshold_reached = just_entered_lock
-        if not self.fail_open_active and not urgent_threshold_reached:
+        if not enforcement_suspended and not urgent_threshold_reached:
             for g_name in self._active_groups_last_scan:
                 g_cfg = self.group_budgets.get(g_name)
                 if g_cfg is None or g_cfg.limit_sec is None:
@@ -1931,7 +1958,8 @@ class AppController:
             seen_pids: set[int] = set()
             try:
                 raw_iter = self.process_iter_fn()
-            except Exception:
+            except Exception as exc:
+                self._log_process_iter_error(exc, "tick")
                 raw_iter = []
 
             for raw_proc in raw_iter:
@@ -1984,8 +2012,8 @@ class AppController:
                         )
                         break
 
-            # 4. Xử lý Blacklist / Allowlist (đóng ngay lập tức nếu không ở trạng thái Fail-Open)
-            if blacklist_targets and not self.fail_open_active:
+            # 4. Xử lý Blacklist / Allowlist (đóng ngay lập tức nếu không ở trạng thái Fail-Open / Tạm nghỉ)
+            if blacklist_targets and not enforcement_suspended:
                 snaps_to_kill = [t[0] for t in blacklist_targets]
                 term_results = {
                     r["pid"]: r for r in self.terminate_processes(snaps_to_kill)
@@ -2054,7 +2082,7 @@ class AppController:
                 if has_running:
                     active_groups_now.add(g_name)
                     # Quy tắc Hợp đồng 1: Dù mở >= 1 tiến trình cùng nhóm, chỉ cộng đúng 1 lần scan_delta
-                    if scan_delta > 0.0 and g_name not in self._group_exhausted_today:
+                    if scan_delta > 0.0 and not paused and g_name not in self._group_exhausted_today:
                         self._group_used_float[g_name] = (
                             self._group_used_float.get(g_name, 0.0) + scan_delta
                         )
@@ -2064,8 +2092,8 @@ class AppController:
                     g_cfg.limit_sec is not None and used_sec >= g_cfg.limit_sec
                 )
 
-                if self.fail_open_active:
-                    # Trong chế độ Fail-Open: chỉ theo dõi vòng đời và cộng giờ, không đóng ứng dụng
+                if enforcement_suspended:
+                    # Trong chế độ Fail-Open hoặc Tạm nghỉ: chỉ theo dõi vòng đời, không đóng ứng dụng
                     self._group_grace_start_mono.pop(g_name, None)
                     self._group_exhausted_today.discard(g_name)
                     for snap, rule, match_by in matched_list:
@@ -2468,8 +2496,9 @@ class AppController:
             "scanned": should_scan,
             "scan_count": self.scan_count,
             "pending_delta": self._pending_counting_delta,
-            "is_counting": bool(is_counting) and not is_sleep_jump,
+            "is_counting": bool(is_counting) and not is_sleep_jump and not paused,
             "fail_open_active": self.fail_open_active,
+            "pause_active": paused,
             "group_used_sec": self.group_used_sec,
             "group_status": group_status,
             "active_monitored_apps": list(self._last_monitored_apps_summary),
@@ -2687,7 +2716,7 @@ class EnforcerCoordinator:
             now_mono=now_mono,
             delta=delta,
             is_counting=is_counting,
-            fail_open=fail_open or pause_active,
+            fail_open=fail_open,
             today_str=today_str,
             lock_active=lock_active,
             idle_sec=float(screen_snap.get("idle_sec") or 0.0),

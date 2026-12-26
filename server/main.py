@@ -10,15 +10,19 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
+import re
 import secrets
+import sqlite3
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -43,12 +47,18 @@ from auth_web import (
     create_web_session,
     get_current_parent,
     hash_password_scrypt,
+    lookup_web_session,
     record_login_failure,
     require_parent_or_admin,
+    revoke_other_sessions,
     revoke_web_session,
     verify_child_ownership,
     verify_password_scrypt,
 )
+try:
+    from crypto_utils import decrypt_secret, encrypt_secret
+except ImportError:
+    from server.crypto_utils import decrypt_secret, encrypt_secret
 from rate_limit import RateLimitMiddleware
 from ws_manager import (
     dispatch_command,
@@ -127,7 +137,11 @@ async def push_parent_event(
         "data": data or {},
         "ts": int(ts if ts is not None else time.time()),
     }
-    return await ws_manager.broadcast_parent_event(target_parent_id, payload)
+    return await ws_manager.broadcast_parent_event(
+        target_parent_id,
+        payload,
+        child_id=target_child_id,
+    )
 
 
 @asynccontextmanager
@@ -149,6 +163,61 @@ app = FastAPI(title="OGK-Server (OpenGuard Kids)", version="1.0.0", lifespan=lif
 _default_cors = "http://localhost:5173,https://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,https://localhost:8443,https://127.0.0.1:8443"
 _cors_origins = [o.strip() for o in os.getenv("OGK_CORS_ORIGINS", _default_cors).split(",") if o.strip()]
 _COOKIE_SECURE = os.getenv("OGK_COOKIE_SECURE", "true").strip().lower() not in ("0", "false", "no")
+
+
+def _normalize_origin(origin: str) -> str:
+    raw = str(origin or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    host = parsed.hostname.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+
+
+def _get_allowed_origins() -> set[str]:
+    raw_origins = os.getenv("OGK_CORS_ORIGINS", _default_cors)
+    allowed: set[str] = set()
+    for item in raw_origins.split(","):
+        norm = _normalize_origin(item)
+        if norm:
+            allowed.add(norm)
+    return allowed
+
+
+def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
+    """Kiểm tra header Origin cho /api/v1/ws/parent (chống CSWSH; cho phép non-browser không gửi Origin)."""
+    origin = (websocket.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    norm_origin = _normalize_origin(origin)
+    if not norm_origin:
+        return False
+    parsed = urlparse(norm_origin)
+    origin_host = (parsed.hostname or "").lower()
+    if origin_host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    req_host = (websocket.headers.get("host") or "").strip().lower()
+    if req_host:
+        if parsed.netloc.lower() == req_host:
+            return True
+        req_norm = _normalize_origin(f"{parsed.scheme}://{req_host}")
+        if req_norm and req_norm == norm_origin:
+            return True
+    return norm_origin in _get_allowed_origins()
 # Thêm RateLimitMiddleware trước CORSMiddleware để CORSMiddleware bọc ngoài cùng
 # và vẫn gắn đầy đủ header CORS + Retry-After ngay cả khi bị trả về HTTP 429.
 app.add_middleware(RateLimitMiddleware)
@@ -294,9 +363,22 @@ async def download_public_root_ca() -> Response:
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    logger.debug("Request validation error: %s", exc.errors())
+    field_names: list[str] = []
+    for err in exc.errors():
+        loc = err.get("loc") or ()
+        parts = [str(p) for p in loc if p not in ("body", "query", "path")]
+        if parts:
+            name = parts[-1]
+            if name not in field_names:
+                field_names.append(name)
+    if field_names:
+        msg = f"Dữ liệu đầu vào chưa hợp lệ ({', '.join(field_names[:3])}). Vui lòng kiểm tra lại."
+    else:
+        msg = "Dữ liệu gửi lên không hợp lệ. Vui lòng kiểm tra lại và thử lại."
     return JSONResponse(
         status_code=422,
-        content={"error_code": "VALIDATION_ERROR", "message": str(exc.errors())},
+        content={"error_code": "VALIDATION_ERROR", "message": msg},
     )
 
 
@@ -436,6 +518,102 @@ def _generate_enroll_code_str() -> str:
     return f"{part1}-{part2}"
 
 
+_COMPOUND_TLDS: frozenset[str] = frozenset(
+    {
+        "com.vn", "edu.vn", "gov.vn", "org.vn", "net.vn", "int.vn", "ac.vn", "biz.vn", "info.vn", "name.vn", "pro.vn", "health.vn",
+        "co.uk", "ac.uk", "gov.uk", "org.uk", "me.uk", "net.uk", "sch.uk", "nhs.uk", "police.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp",
+        "co.kr", "or.kr", "ac.kr", "go.kr", "ne.kr",
+        "com.sg", "edu.sg", "gov.sg", "org.sg", "net.sg",
+        "co.in", "net.in", "org.in", "ac.in", "gov.in", "edu.in",
+        "com.br", "org.br", "gov.br", "edu.br", "net.br",
+        "com.cn", "org.cn", "gov.cn", "edu.cn", "net.cn",
+        "com.tw", "org.tw", "gov.tw", "edu.tw", "net.tw",
+        "com.hk", "org.hk", "gov.hk", "edu.hk", "net.hk",
+        "com.my", "edu.my", "gov.my", "org.my",
+        "co.th", "ac.th", "go.th", "or.th",
+        "co.id", "ac.id", "go.id", "or.id",
+        "com.ph", "edu.ph", "gov.ph", "org.ph",
+        "co.za", "org.za", "gov.za", "ac.za",
+        "com.mx", "org.mx", "gob.mx", "edu.mx",
+        "com.tr", "org.tr", "gov.tr", "edu.tr",
+        "com.ua", "org.ua", "gov.ua", "edu.ua",
+        "co.il", "org.il", "gov.il", "ac.il",
+    }
+)
+_URL_SCHEME_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s]+")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _extract_sld(raw: str) -> str:
+    """Chuẩn hóa URL/domain về SLD (bỏ path/query/fragment, hỗ trợ compound TLD như .com.vn, .edu.vn, .co.uk)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    candidate = s if "://" in s else f"https://{s}"
+    host = ""
+    try:
+        parsed = urlparse(candidate)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        host = ""
+    if not host:
+        host = (
+            s.split("://", 1)[-1]
+            .split("/", 1)[0]
+            .split("?", 1)[0]
+            .split("#", 1)[0]
+            .split(":", 1)[0]
+            .strip()
+            .lower()
+            .rstrip(".")
+        )
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    last_two = f"{parts[-2]}.{parts[-1]}"
+    if last_two in _COMPOUND_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
+def _sanitize_event_subject(event_type: str, raw_subject: str) -> str:
+    """Bảo đảm không bao giờ lưu URL đầy đủ (path/query/fragment) vào events.subject (mục F3 / C4)."""
+    subj = str(raw_subject or "").strip()
+    if event_type in ("domain_query", "blocked_domain"):
+        return _extract_sld(subj) or subj
+    if "://" in subj:
+        return _URL_SCHEME_RE.sub(lambda m: _extract_sld(m.group(0)), subj)
+    return subj
+
+
+def _sanitize_csv_cell(value: Any) -> Any:
+    """Chống CSV Formula Injection khi mở file báo cáo bằng Excel/LibreOffice."""
+    if isinstance(value, str) and value and value[0] in _CSV_FORMULA_PREFIXES:
+        return f"'{value}"
+    return value
+
+
+def _deep_merge(base: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+    """Gộp đệ quy các dict lồng nhau; thay thế list/scalar để cập nhật một phần giữ nguyên các key anh em."""
+    merged = dict(base)
+    for key, val in updates.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
 def sign_policy(policy_obj: dict[str, Any], policy_secret: str) -> str:
     canonical = json.dumps(
         policy_obj,
@@ -443,7 +621,8 @@ def sign_policy(policy_obj: dict[str, Any], policy_secret: str) -> str:
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
-    return hmac.new(bytes.fromhex(policy_secret), canonical, hashlib.sha256).hexdigest()
+    plain_secret = decrypt_secret(policy_secret)
+    return hmac.new(bytes.fromhex(plain_secret), canonical, hashlib.sha256).hexdigest()
 
 
 # --- 6 REST Endpoints ---
@@ -451,12 +630,23 @@ def sign_policy(policy_obj: dict[str, Any], policy_secret: str) -> str:
 async def enroll(body: EnrollRequest) -> dict[str, Any]:
     now = int(time.time())
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         code_row = conn.execute(
             "SELECT * FROM enroll_codes WHERE code = ?",
             (body.enroll_code,),
         ).fetchone()
 
         if code_row is None or code_row["used"] != 0 or code_row["expires_at"] < now:
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "INVALID_ENROLL_CODE", "message": "Enroll code is invalid or expired"},
+            )
+
+        claim_cur = conn.execute(
+            "UPDATE enroll_codes SET used = 1 WHERE code = ? AND used = 0",
+            (body.enroll_code,),
+        )
+        if claim_cur.rowcount != 1:
             raise HTTPException(
                 status_code=403,
                 detail={"error_code": "INVALID_ENROLL_CODE", "message": "Enroll code is invalid or expired"},
@@ -470,6 +660,7 @@ async def enroll(body: EnrollRequest) -> dict[str, Any]:
         ).fetchone()
         child_name = str(child_row["name"]) if child_row is not None else ""
         policy_secret = create_policy_secret()
+        encrypted_policy_secret = encrypt_secret(policy_secret)
         temp_id = f"pending-{uuid.uuid4()}"
 
         cursor = conn.execute(
@@ -487,14 +678,13 @@ async def enroll(body: EnrollRequest) -> dict[str, Any]:
                 preset_display_name,
                 body.os_version,
                 body.agent_version,
-                policy_secret,
+                encrypted_policy_secret,
                 now,
             ),
         )
         seq_id = cursor.lastrowid
         device_id = f"{seq_id}-{uuid.uuid4()}"
         conn.execute("UPDATE devices SET device_id = ? WHERE seq_id = ?", (device_id, seq_id))
-        conn.execute("UPDATE enroll_codes SET used = 1 WHERE code = ?", (body.enroll_code,))
 
         access_token, access_expires_at = create_access_token(device_id, child_id)
         refresh_token, refresh_expires_at = create_refresh_token()
@@ -816,7 +1006,7 @@ async def events_batch(
             )
 
     now = int(time.time())
-    inserted_events: list[tuple[int, EventItem]] = []
+    inserted_events: list[tuple[int, EventItem, str]] = []
     with get_connection() as conn:
         existing = conn.execute(
             "SELECT 1 FROM event_batches WHERE idempotency_key = ?",
@@ -825,14 +1015,19 @@ async def events_batch(
         if existing is not None:
             return {"accepted": 0, "duplicate": True}
 
-        conn.execute(
-            """
-            INSERT INTO event_batches (idempotency_key, device_id, accepted_count, created_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (body.idempotency_key, current_device["device_id"], len(body.events), now),
-        )
+        try:
+            conn.execute(
+                """
+                INSERT INTO event_batches (idempotency_key, device_id, accepted_count, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (body.idempotency_key, current_device["device_id"], len(body.events), now),
+            )
+        except sqlite3.IntegrityError:
+            return {"accepted": 0, "duplicate": True}
+
         for e in body.events:
+            clean_subject = _sanitize_event_subject(e.type, e.subject)
             cur = conn.execute(
                 """
                 INSERT INTO events (batch_key, ts, device_id, child_id, type, subject, duration_sec, policy_id)
@@ -844,19 +1039,19 @@ async def events_batch(
                     e.device_id,
                     e.child_id,
                     e.type,
-                    e.subject,
+                    clean_subject,
                     e.duration_sec,
                     e.policy_id,
                 ),
             )
-            inserted_events.append((int(cur.lastrowid), e))
+            inserted_events.append((int(cur.lastrowid), e, clean_subject))
 
     # Đẩy thông báo real-time tới Parentio cho các sự kiện quan trọng từ máy trẻ
     parent_id, _, dev_name = resolve_owner_for_device(current_device["device_id"])
     seen_launched_in_batch: set[tuple[int, str]] = set()
-    for ev_id, e in inserted_events:
+    for ev_id, e, clean_subject in inserted_events:
         if e.type == "unlock_request":
-            client_req_id, req_min, reason_text = _parse_unlock_request_subject(e.subject, int(e.duration_sec))
+            client_req_id, req_min, reason_text = _parse_unlock_request_subject(clean_subject, int(e.duration_sec))
             reason_suffix = f" — Lý do: {reason_text}" if reason_text else ""
             await push_parent_event(
                 event="unlock_request",
@@ -876,7 +1071,7 @@ async def events_batch(
                 ts=e.ts,
             )
         elif e.type == "blocked_app":
-            clean_app = _friendly_subject_app_name(e.subject)
+            clean_app = _friendly_subject_app_name(clean_subject)
             await push_parent_event(
                 event="blocked_app",
                 category="activity",
@@ -896,12 +1091,12 @@ async def events_batch(
                 child_id=int(e.child_id),
                 device_id=e.device_id,
                 title="Đã chặn trang web",
-                message=f"{dev_name}: đã chặn truy cập {e.subject}.",
-                data={"subject": e.subject, "device_name": dev_name},
+                message=f"{dev_name}: đã chặn truy cập {clean_subject}.",
+                data={"subject": clean_subject, "device_name": dev_name},
                 ts=e.ts,
             )
         elif e.type == "quota_warning":
-            q_title, q_msg = _format_friendly_device_event("quota_warning", dev_name, e.subject, e.duration_sec)
+            q_title, q_msg = _format_friendly_device_event("quota_warning", dev_name, clean_subject, e.duration_sec)
             await push_parent_event(
                 event="quota_warning",
                 category="activity",
@@ -914,7 +1109,7 @@ async def events_batch(
                 ts=e.ts,
             )
         elif e.type == "locked":
-            l_title, l_msg = _format_friendly_device_event("locked", dev_name, e.subject, e.duration_sec)
+            l_title, l_msg = _format_friendly_device_event("locked", dev_name, clean_subject, e.duration_sec)
             await push_parent_event(
                 event="locked",
                 category="activity",
@@ -927,7 +1122,7 @@ async def events_batch(
                 ts=e.ts,
             )
         elif e.type == "override_granted":
-            u_title, u_msg = _format_friendly_device_event("unlocked", dev_name, e.subject, e.duration_sec)
+            u_title, u_msg = _format_friendly_device_event("unlocked", dev_name, clean_subject, e.duration_sec)
             await push_parent_event(
                 event="unlocked",
                 category="activity",
@@ -940,7 +1135,7 @@ async def events_batch(
                 ts=e.ts,
             )
         elif e.type == "app_start":
-            clean_app = _friendly_subject_app_name(e.subject)
+            clean_app = _friendly_subject_app_name(clean_subject)
             dedup_key = (int(e.child_id), clean_app.lower())
             if (
                 clean_app
@@ -1115,6 +1310,7 @@ async def command_ack(
             status_code=404,
             detail={"error_code": "COMMAND_NOT_FOUND", "message": "Command not found for this device"},
         )
+    ws_manager.notify_command_ack(command_id)
     cmd_type = ""
     with get_connection() as conn:
         row = conn.execute(
@@ -1676,9 +1872,8 @@ async def web_setup_initial_parent(
 
 @app.post("/api/v1/web/auth/login")
 async def web_login(body: WebLoginRequest, request: Request, response: Response) -> dict[str, Any]:
-    client_ip = request.client.host if request.client else "unknown"
     email_norm = body.email.strip().lower()
-    lock_key = f"{client_ip}:{email_norm}"
+    lock_key = email_norm
     check_login_lockout(lock_key)
 
     with get_connection() as conn:
@@ -1720,6 +1915,7 @@ async def web_logout(
     current_parent: dict[str, Any] = Depends(get_current_parent),
 ) -> dict[str, Any]:
     revoke_web_session(current_parent["session_id"])
+    await ws_manager.close_session_sockets(current_parent["session_id"], code=4001)
     response.delete_cookie(
         key="ogk_session",
         httponly=True,
@@ -1747,34 +1943,37 @@ async def web_change_password(
     request: Request,
     current_parent: dict[str, Any] = Depends(get_current_parent),
 ) -> dict[str, Any]:
-    """Đổi mật khẩu tài khoản Web (kiểm tra mật khẩu hiện tại, ≥ 10 ký tự, hủy các phiên cũ khác)."""
+    """Đổi mật khẩu tài khoản Web (khóa 15 phút sau 5 lần sai, ≥ 10 ký tự, hủy và đóng WS các phiên khác)."""
     parent_id = int(current_parent["parent_id"])
+    lock_key = f"change_password:{parent_id}"
+    check_login_lockout(lock_key)
+
     with get_connection() as conn:
         row = conn.execute(
             "SELECT password_hash FROM parents WHERE parent_id = ?",
             (parent_id,),
         ).fetchone()
-        if row is None or not verify_password_scrypt(body.current_password, row["password_hash"]):
-            raise HTTPException(
-                status_code=400,
-                detail={"error_code": "INVALID_CURRENT_PASSWORD", "message": "Mật khẩu hiện tại không đúng"},
-            )
-        if body.new_password == body.current_password:
-            raise HTTPException(
-                status_code=400,
-                detail={"error_code": "PASSWORD_UNCHANGED", "message": "Mật khẩu mới phải khác mật khẩu hiện tại"},
-            )
 
-        now = int(time.time())
-        client_ip = request.client.host if request.client else "unknown"
+    if row is None or not verify_password_scrypt(body.current_password, row["password_hash"]):
+        record_login_failure(lock_key)
+        raise HTTPException(
+            status_code=400,
+            detail={"error_code": "INVALID_CURRENT_PASSWORD", "message": "Mật khẩu hiện tại không đúng"},
+        )
+
+    clear_login_failures(lock_key)
+    if body.new_password == body.current_password:
+        raise HTTPException(
+            status_code=400,
+            detail={"error_code": "PASSWORD_UNCHANGED", "message": "Mật khẩu mới phải khác mật khẩu hiện tại"},
+        )
+
+    now = int(time.time())
+    client_ip = request.client.host if request.client else "unknown"
+    with get_connection() as conn:
         conn.execute(
             "UPDATE parents SET password_hash = ? WHERE parent_id = ?",
             (hash_password_scrypt(body.new_password), parent_id),
-        )
-        # Hủy toàn bộ phiên đăng nhập cũ khác của tài khoản này, giữ phiên hiện tại
-        conn.execute(
-            "UPDATE web_sessions SET revoked = 1 WHERE parent_id = ? AND session_id != ?",
-            (parent_id, current_parent["session_id"]),
         )
         conn.execute(
             """
@@ -1790,6 +1989,14 @@ async def web_change_password(
                 now,
             ),
         )
+
+    # Hủy toàn bộ phiên đăng nhập cũ khác của tài khoản này và đóng ngay các WS thuộc phiên cũ
+    revoke_other_sessions(parent_id, current_parent["session_id"])
+    await ws_manager.close_other_parent_sessions(
+        parent_id,
+        keep_session_id_hash=current_parent["session_id"],
+        code=4001,
+    )
     return {"ok": True}
 
 
@@ -2398,6 +2605,11 @@ async def web_resume_device(
                 status_code=403,
                 detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
             )
+        if row["status"] == "REVOKED":
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "DEVICE_REVOKED", "message": "Thiết bị đã bị thu hồi, không thể tiếp tục."},
+            )
         eff_name = _effective_device_name(row["device_name"], row["display_name"], device_id)
         old_pause = int(row["pause_until"] or 0)
         conn.execute("UPDATE devices SET pause_until = 0 WHERE device_id = ?", (device_id,))
@@ -2558,6 +2770,7 @@ async def web_complete_reward_task(
     client_ip = request.client.host if request.client else "unknown"
 
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             """
             SELECT t.task_id, t.child_id, t.title, t.reward_min, t.status, c.parent_id, c.name AS child_name
@@ -2573,7 +2786,11 @@ async def web_complete_reward_task(
                 detail={"error_code": "TASK_NOT_FOUND", "message": "Không tìm thấy nhiệm vụ"},
             )
         child_id = int(row["child_id"])
-        verify_child_ownership(child_id, current_parent)
+        if current_parent["role"] != "admin" and int(row["parent_id"]) != int(current_parent["parent_id"]):
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "FORBIDDEN_CHILD", "message": "Bạn không có quyền truy cập hồ sơ trẻ này"},
+            )
         old_status = str(row["status"] or "PENDING").upper()
         if old_status == "COMPLETED":
             raise HTTPException(
@@ -2583,10 +2800,15 @@ async def web_complete_reward_task(
         title = str(row["title"])
         reward_min = int(row["reward_min"])
         child_name = str(row["child_name"] or "")
-        conn.execute(
-            "UPDATE reward_tasks SET status = 'COMPLETED', completed_at = ? WHERE task_id = ?",
+        upd = conn.execute(
+            "UPDATE reward_tasks SET status = 'COMPLETED', completed_at = ? WHERE task_id = ? AND status != 'COMPLETED'",
             (now, task_id),
         )
+        if upd.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "ALREADY_DONE", "message": "Nhiệm vụ này đã được hoàn thành và thưởng giờ"},
+            )
         active_devices = [
             str(r["device_id"])
             for r in conn.execute(
@@ -2764,6 +2986,29 @@ async def web_refresh_child_apps(
     return {"ok": True, "dispatched_count": len(dispatched), "dispatched_commands": dispatched}
 
 
+def _fetch_active_device_ids_for_child(child_id: int) -> list[str]:
+    with get_connection() as conn:
+        return [
+            str(r["device_id"])
+            for r in conn.execute(
+                "SELECT device_id FROM devices WHERE child_id = ? AND status = 'ACTIVE'",
+                (child_id,),
+            ).fetchall()
+        ]
+
+
+def _count_acked_commands(cmd_ids: list[int]) -> int:
+    if not cmd_ids:
+        return 0
+    placeholders = ",".join("?" for _ in cmd_ids)
+    with get_connection() as conn:
+        done_row = conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM commands WHERE command_id IN ({placeholders}) AND status != 'PENDING'",
+            tuple(cmd_ids),
+        ).fetchone()
+        return int(done_row["cnt"]) if done_row else 0
+
+
 @app.post("/api/v1/web/children/{child_id}/refresh")
 async def web_refresh_child_telemetry(
     child_id: int,
@@ -2772,42 +3017,40 @@ async def web_refresh_child_telemetry(
     """
     Phụ huynh chủ động bấm 'Cập nhật' ở tab Báo cáo:
     - Gửi lệnh REFRESH_STATUS tới các thiết bị đang trực tuyến của bé để đẩy trạng thái + hàng đợi sự kiện ngay.
-    - Chờ ngắn tối đa 1.8 giây để nhận ACK trước khi trả về; nếu thiết bị ngoại tuyến thì trả về ngay, không báo lỗi.
+    - Chờ bất đồng bộ (asyncio.Event + asyncio.to_thread, không block event loop) tối đa 1.8 giây để nhận ACK.
     """
     require_parent_or_admin(current_parent)
     verify_child_ownership(child_id, current_parent)
-    with get_connection() as conn:
-        active_devices = [
-            str(r["device_id"])
-            for r in conn.execute(
-                "SELECT device_id FROM devices WHERE child_id = ? AND status = 'ACTIVE'",
-                (child_id,),
-            ).fetchall()
-        ]
+    active_devices = await asyncio.to_thread(_fetch_active_device_ids_for_child, child_id)
 
     online_devices = [did for did in active_devices if ws_manager.is_online(did)]
     dispatched: list[dict[str, Any]] = []
     ws_cmd_ids: list[int] = []
-    for did in online_devices:
-        res = await dispatch_command(did, "REFRESH_STATUS", {"requested_by": "parent_refresh"})
-        dispatched.append({"device_id": did, **res})
-        if res.get("delivered_ws") and res.get("command_id"):
-            ws_cmd_ids.append(int(res["command_id"]))
+    waiters: list[tuple[int, asyncio.Event]] = []
+    try:
+        for did in online_devices:
+            res = await dispatch_command(did, "REFRESH_STATUS", {"requested_by": "parent_refresh"})
+            dispatched.append({"device_id": did, **res})
+            if res.get("delivered_ws") and res.get("command_id"):
+                cid_int = int(res["command_id"])
+                ws_cmd_ids.append(cid_int)
+                waiters.append((cid_int, ws_manager.register_command_waiter(cid_int)))
 
-    acked_count = 0
-    if ws_cmd_ids:
-        deadline = time.monotonic() + 1.8
-        placeholders = ",".join("?" for _ in ws_cmd_ids)
-        while time.monotonic() < deadline:
-            with get_connection() as conn:
-                done_row = conn.execute(
-                    f"SELECT COUNT(*) AS cnt FROM commands WHERE command_id IN ({placeholders}) AND status != 'PENDING'",
-                    tuple(ws_cmd_ids),
-                ).fetchone()
-                acked_count = int(done_row["cnt"]) if done_row else 0
-            if acked_count >= len(ws_cmd_ids):
-                break
-            await asyncio.sleep(0.15)
+        acked_count = 0
+        if ws_cmd_ids:
+            acked_count = await asyncio.to_thread(_count_acked_commands, ws_cmd_ids)
+            if acked_count < len(ws_cmd_ids):
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*(ev.wait() for _, ev in waiters)),
+                        timeout=1.8,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+                acked_count = await asyncio.to_thread(_count_acked_commands, ws_cmd_ids)
+    finally:
+        for cid_int, ev in waiters:
+            ws_manager.unregister_command_waiter(cid_int, ev)
 
     return {
         "ok": True,
@@ -2995,6 +3238,20 @@ async def web_update_policy(
                             "message": f"daily_quota_min.{k} phải nằm trong khoảng 0..1440 phút",
                         },
                     )
+    if body.offline_fail_open_days is not None:
+        if (
+            isinstance(body.offline_fail_open_days, bool)
+            or not isinstance(body.offline_fail_open_days, int)
+            or body.offline_fail_open_days < 1
+            or body.offline_fail_open_days > 30
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_code": "INVALID_OFFLINE_FAIL_OPEN_DAYS",
+                    "message": "Số ngày dự phòng ngoại tuyến (offline_fail_open_days) phải từ 1 đến 30 ngày.",
+                },
+            )
     if body.app_control is not None and "mode" in body.app_control:
         raw_mode = str(body.app_control.get("mode") or "").strip().upper()
         if raw_mode == "BLACKLIST":
@@ -3039,9 +3296,8 @@ async def web_update_policy(
             )
 
         old_body = json.loads(row["policy_json"])
-        new_body = dict(old_body)
         updates = body.model_dump(exclude_none=True, exclude={"expected_version"})
-        new_body.update(updates)
+        new_body = _deep_merge(old_body, updates)
         new_version = current_version + 1
 
         cursor = conn.execute(
@@ -3099,7 +3355,7 @@ async def web_dispatch_command(
     with get_connection() as conn:
         row = conn.execute(
             """
-            SELECT d.device_id, d.child_id, c.parent_id
+            SELECT d.device_id, d.child_id, d.status, c.parent_id
             FROM devices d
             JOIN children c ON d.child_id = c.child_id
             WHERE d.device_id = ?
@@ -3110,6 +3366,11 @@ async def web_dispatch_command(
         raise HTTPException(
             status_code=403,
             detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
+        )
+    if row["status"] == "REVOKED":
+        raise HTTPException(
+            status_code=409,
+            detail={"error_code": "DEVICE_REVOKED", "message": "Thiết bị đã bị thu hồi, không thể gửi lệnh."},
         )
 
     now = int(time.time())
@@ -3287,11 +3548,13 @@ async def web_decide_unlock_request(
     """Phụ huynh duyệt/từ chối yêu cầu xin thêm giờ (chống duyệt trùng 409 ALREADY_DONE; duyệt tự bắn ADD_TIME)."""
     require_parent_or_admin(current_parent)
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         ev = conn.execute(
             """
-            SELECT id, child_id, device_id, subject, duration_sec
-            FROM events
-            WHERE id = ? AND type = 'unlock_request'
+            SELECT e.id, e.child_id, e.device_id, e.subject, e.duration_sec, c.parent_id
+            FROM events e
+            JOIN children c ON e.child_id = c.child_id
+            WHERE e.id = ? AND e.type = 'unlock_request'
             """,
             (request_id,),
         ).fetchone()
@@ -3301,7 +3564,11 @@ async def web_decide_unlock_request(
                 detail={"error_code": "REQUEST_NOT_FOUND", "message": "Unlock request not found"},
             )
         child_id = int(ev["child_id"])
-        verify_child_ownership(child_id, current_parent)
+        if current_parent["role"] != "admin" and int(ev["parent_id"]) != int(current_parent["parent_id"]):
+            raise HTTPException(
+                status_code=403,
+                detail={"error_code": "FORBIDDEN_CHILD", "message": "Bạn không có quyền truy cập hồ sơ trẻ này"},
+            )
 
         existing = conn.execute(
             "SELECT status FROM unlock_request_decisions WHERE event_id = ?",
@@ -3317,24 +3584,30 @@ async def web_decide_unlock_request(
         status = "APPROVED" if body.approve else "REJECTED"
         req_minutes_val = body.minutes if body.minutes is not None else (body.granted_minutes if body.granted_minutes is not None and body.granted_minutes > 0 else 15)
         granted_minutes = int(req_minutes_val) if body.approve else 0
-        conn.execute(
-            """
-            INSERT INTO unlock_request_decisions (
-                event_id, child_id, device_id, status, granted_minutes,
-                decided_by, decided_at, command_id, note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
-            """,
-            (
-                request_id,
-                child_id,
-                ev["device_id"],
-                status,
-                granted_minutes,
-                int(current_parent["parent_id"]),
-                now,
-                body.note.strip(),
-            ),
-        )
+        try:
+            conn.execute(
+                """
+                INSERT INTO unlock_request_decisions (
+                    event_id, child_id, device_id, status, granted_minutes,
+                    decided_by, decided_at, command_id, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    request_id,
+                    child_id,
+                    ev["device_id"],
+                    status,
+                    granted_minutes,
+                    int(current_parent["parent_id"]),
+                    now,
+                    body.note.strip(),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "ALREADY_DONE", "message": "Request already decided"},
+            ) from exc
 
     command_id = None
     delivered_ws = False
@@ -3481,10 +3754,10 @@ def _compute_child_today_usage_and_quota(
                 key = "weekend" if is_weekend else "weekday"
                 raw_base = dq.get(key)
                 if raw_base is not None:
-                    base_min = max(1, int(raw_base))
+                    base_min = max(0, int(raw_base))
         except (ValueError, TypeError):
             pass
-    base_daily_quota_sec = max(60, int(base_min) * 60)
+    base_daily_quota_sec = max(0, int(base_min) * 60)
 
     add_rows = conn.execute(
         """
@@ -3492,6 +3765,7 @@ def _compute_child_today_usage_and_quota(
         FROM commands c
         JOIN devices d ON c.device_id = d.device_id
         WHERE d.child_id = ?
+          AND d.status = 'ACTIVE'
           AND c.type = 'ADD_TIME'
           AND c.status != 'FAILED'
           AND c.issued_at >= ?
@@ -3722,7 +3996,17 @@ async def web_export_child_report_csv(
     writer = csv.writer(buf)
     writer.writerow(["ts", "device_id", "child_id", "type", "subject", "duration_sec", "policy_id"])
     for r in rows:
-        writer.writerow([r["ts"], r["device_id"], r["child_id"], r["type"], r["subject"], r["duration_sec"], r["policy_id"]])
+        writer.writerow(
+            [
+                _sanitize_csv_cell(r["ts"]),
+                _sanitize_csv_cell(r["device_id"]),
+                _sanitize_csv_cell(r["child_id"]),
+                _sanitize_csv_cell(r["type"]),
+                _sanitize_csv_cell(r["subject"]),
+                _sanitize_csv_cell(r["duration_sec"]),
+                _sanitize_csv_cell(r["policy_id"]),
+            ]
+        )
 
     return PlainTextResponse(
         content=buf.getvalue(),
@@ -3786,8 +4070,12 @@ async def web_wipe_child_data(
         conn.execute("DELETE FROM unlock_request_decisions WHERE child_id = ?", (child_id,))
         del_events_cur = conn.execute("DELETE FROM events WHERE child_id = ?", (child_id,))
         deleted_events = del_events_cur.rowcount
+        conn.execute("UPDATE devices SET quota_used_sec = 0 WHERE child_id = ?", (child_id,))
+        conn.execute("DELETE FROM device_apps WHERE child_id = ?", (child_id,))
         for did in device_ids:
             conn.execute("DELETE FROM event_batches WHERE device_id = ?", (did,))
+            conn.execute("DELETE FROM device_apps WHERE device_id = ?", (did,))
+            conn.execute("DELETE FROM commands WHERE device_id = ? AND type = 'ADD_TIME'", (did,))
 
         conn.execute(
             """
@@ -3839,7 +4127,7 @@ async def admin_dispatch(
     with get_connection() as conn:
         row = conn.execute(
             """
-            SELECT d.device_id, d.child_id, c.parent_id
+            SELECT d.device_id, d.child_id, d.status, c.parent_id
             FROM devices d
             JOIN children c ON d.child_id = c.child_id
             WHERE d.device_id = ?
@@ -3850,6 +4138,11 @@ async def admin_dispatch(
         raise HTTPException(
             status_code=403,
             detail={"error_code": "DEVICE_ACCESS_DENIED", "message": "Access denied for this device"},
+        )
+    if row["status"] == "REVOKED":
+        raise HTTPException(
+            status_code=409,
+            detail={"error_code": "DEVICE_REVOKED", "message": "Thiết bị đã bị thu hồi, không thể gửi lệnh."},
         )
 
     result = await dispatch_command(body.device_id, body.type, body.payload)
@@ -3888,7 +4181,7 @@ async def ws_agent(websocket: WebSocket) -> None:
     device_id = device["device_id"]
     child_id = int(device["child_id"])
     await websocket.accept()
-    ws_manager.register(device_id, websocket)
+    await ws_manager.connect_device(device_id, websocket)
     _, _, dev_name = resolve_owner_for_device(device_id)
     await push_parent_event(
         event="device_online",
@@ -3922,6 +4215,7 @@ async def ws_agent(websocket: WebSocket) -> None:
                         executed_at=exec_at,
                         detail=detail_txt,
                     ):
+                        ws_manager.notify_command_ack(cmd_id)
                         cmd_type = ""
                         with get_connection() as conn:
                             crow = conn.execute(
@@ -3950,38 +4244,33 @@ async def ws_agent(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     finally:
-        ws_manager.unregister(device_id, websocket)
-        await push_parent_event(
-            event="device_offline",
-            category="activity",
-            child_id=child_id,
-            device_id=device_id,
-            title="Thiết bị đã ngắt kết nối",
-            message=f"Thiết bị {dev_name} vừa chuyển sang trạng thái ngoại tuyến.",
-            data={"device_name": dev_name},
-        )
+        if ws_manager.disconnect_device(device_id, websocket):
+            await push_parent_event(
+                event="device_offline",
+                category="activity",
+                child_id=child_id,
+                device_id=device_id,
+                title="Thiết bị đã ngắt kết nối",
+                message=f"Thiết bị {dev_name} vừa chuyển sang trạng thái ngoại tuyến.",
+                data={"device_name": dev_name},
+            )
 
 
 @app.websocket("/api/v1/ws/parent")
 async def ws_parent(websocket: WebSocket) -> None:
-    """Kênh WebSocket push thông báo real-time tới Parentio (xác thực qua cookie ogk_session)."""
+    """Kênh WebSocket push thông báo real-time tới Parentio (kiểm tra Origin + xác thực qua cookie ogk_session)."""
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.accept()
+        await websocket.close(code=4003)
+        return
+
     ogk_session = websocket.cookies.get("ogk_session")
     parent_row = None
     if ogk_session:
         now = int(time.time())
-        with get_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT ws.session_id, ws.expires_at, ws.revoked,
-                       p.parent_id, p.role
-                FROM web_sessions ws
-                JOIN parents p ON ws.parent_id = p.parent_id
-                WHERE ws.session_id = ?
-                """,
-                (ogk_session,),
-            ).fetchone()
-        if row is not None and row["revoked"] == 0 and int(row["expires_at"]) >= now:
-            parent_row = dict(row)
+        session_data = lookup_web_session(ogk_session)
+        if session_data is not None and session_data["revoked"] == 0 and int(session_data["expires_at"]) >= now:
+            parent_row = session_data
 
     if parent_row is None:
         await websocket.accept()
@@ -3990,8 +4279,18 @@ async def ws_parent(websocket: WebSocket) -> None:
 
     parent_id = int(parent_row["parent_id"])
     role = str(parent_row["role"])
+    session_id_hash = str(parent_row["session_id"])
+    linked_child_id = (
+        int(parent_row["linked_child_id"]) if parent_row.get("linked_child_id") is not None else None
+    )
     await websocket.accept()
-    ws_manager.register_parent(parent_id, role, websocket)
+    ws_manager.register_parent(
+        parent_id,
+        role,
+        websocket,
+        session_id_hash=session_id_hash,
+        linked_child_id=linked_child_id,
+    )
     try:
         await websocket.send_json(
             {

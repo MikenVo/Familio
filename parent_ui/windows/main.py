@@ -94,8 +94,13 @@ class ParentWindow(QMainWindow):
             return
         if form.setup and self.is_live:
             form.set_setup(False)
+        try:
+            family = FamilyState(self.client)
+        except ApiError as err:
+            form.error(err)
+            return
         form.clear_secrets()
-        self.dashboard = Dashboard(self.auth.state.current, FamilyState(self.client))
+        self.dashboard = Dashboard(self.auth.state.current, family)
         self.dashboard.logout.connect(self.logout)
         self.dashboard.tray_notify.connect(self._notify_tray)
         self.dashboard.devices.expired.connect(self.expire)

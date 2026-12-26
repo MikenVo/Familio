@@ -649,11 +649,6 @@ class CommandDispatcher:
             self.execution_counts["REFRESH_STATUS"] = (
                 self.execution_counts.get("REFRESH_STATUS", 0) + 1
             )
-            if callable(self.on_refresh_status):
-                try:
-                    self.on_refresh_status()
-                except Exception as exc:
-                    logger.warning("Lỗi khi chạy callback on_refresh_status: %s", exc)
             return "EXECUTED", "Refreshed device telemetry and events"
 
         raise ValueError(f"Loại lệnh khẩn không được hỗ trợ: {cmd_type!r}")
@@ -692,6 +687,7 @@ class CommandDispatcher:
         )
         exec_ts = int(self._now_fn())
 
+        trigger_refresh_status = False
         with self._lock:
             existing = self.storage.get_processed_command(command_id)
             if existing is not None:
@@ -735,7 +731,7 @@ class CommandDispatcher:
                 executed_at=exec_ts,
             )
 
-            return self._build_result(
+            result = self._build_result(
                 command_id=command_id,
                 cmd_type=cmd_type,
                 status=status,
@@ -743,6 +739,29 @@ class CommandDispatcher:
                 detail=detail,
                 already_processed=False,
             )
+            if (
+                cmd_type == "REFRESH_STATUS"
+                and status == "EXECUTED"
+                and callable(self.on_refresh_status)
+            ):
+                trigger_refresh_status = True
+
+        if trigger_refresh_status and callable(self.on_refresh_status):
+            refresh_cb = self.on_refresh_status
+
+            def _bg_refresh_status() -> None:
+                try:
+                    refresh_cb()
+                except Exception as exc:
+                    logger.warning("Lỗi khi chạy callback on_refresh_status: %s", exc)
+
+            threading.Thread(
+                target=_bg_refresh_status,
+                name=f"FamilioCmdRefreshStatus-{command_id}",
+                daemon=True,
+            ).start()
+
+        return result
 
     handle_command = dispatch
     execute = dispatch

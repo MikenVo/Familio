@@ -13,7 +13,7 @@
 #childAlert #tag[tone="success"] { background: #064e3b; color: #6ee7b7; }
 #childAlert #tag[tone="warning"] { background: #451a03; color: #fcd34d; }
 #childAlert #tag[tone="danger"] { background: #450a0a; color: #fca5a5; }
-#childAlert #highlight { background: #0f172a; color: #f1f5f9; padding-left: 14px; font-size: 14px; font-weight: 600; border-radius: 10px; }
+#childAlert #highlight { background: #0f172a; color: #f1f5f9; padding: 6px 14px; font-size: 13px; font-weight: 600; border-radius: 10px; }
 #childAlert QLineEdit, #childAlert QSpinBox, #childAlert QPushButton {
     background: #0f172a; color: #f1f5f9; border: 1px solid #334155; border-radius: 10px; padding: 0 14px;
 }

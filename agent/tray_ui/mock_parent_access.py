@@ -16,6 +16,7 @@ _TEST_VECTOR = "d26c22f7376c664037781c4dda49cf2a7a03f4ed5fe6a7e4f1b4377a6d3a1d37
 class MockParentAccess(QObject):
     updated = Signal()
     uninstall_event = Signal(str)
+    quit_authorized = Signal()
     minimum = 10
     limit = 5
     lock_seconds = 15 * 60
@@ -56,7 +57,7 @@ class MockParentAccess(QObject):
             self._set("offline")
 
     def begin(self, purpose):
-        if purpose not in ("manage", "uninstall"):
+        if purpose not in ("manage", "uninstall", "quit"):
             raise ValueError("Thao tác không hợp lệ")
         self.refresh()
         self.purpose = purpose
@@ -76,7 +77,13 @@ class MockParentAccess(QObject):
         del password
         if valid:
             self.attempts_left = self.limit
-            self._set("confirm" if self.purpose == "uninstall" else "authenticated")
+            if self.purpose == "uninstall":
+                self._set("confirm")
+            elif self.purpose == "quit":
+                self._set("authenticated")
+                self.quit_authorized.emit()
+            else:
+                self._set("authenticated")
         else:
             self.attempts_left -= 1
             if self.attempts_left:

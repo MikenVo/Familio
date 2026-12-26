@@ -69,16 +69,24 @@ class ParentioDialog(QDialog):
 
 
 class ConfirmDialog(ParentioDialog):
-    def __init__(self, parent, description):
-        super().__init__(parent, "Xác nhận thay đổi", "warning")
+    def __init__(self, parent, description, title="Xác nhận thay đổi", ok_label="Xác nhận"):
+        super().__init__(parent, title, "warning")
         self.body.addWidget(label(description))
         actions = QHBoxLayout()
         self.body.addLayout(actions)
         back = button("Quay lại", "outline")
         back.clicked.connect(self.reject)
         actions.addWidget(back)
-        confirm = button("Xác nhận", "primary")
+        confirm = button(ok_label, "primary")
         confirm.clicked.connect(self.accept)
         actions.addWidget(confirm)
         back.setDefault(True)
         back.setFocus()
+
+    @classmethod
+    def ask(cls, parent, title: str, body: str, ok_label: str = "Xác nhận") -> bool:
+        dlg = cls(parent, body, title=title, ok_label=ok_label)
+        try:
+            return dlg.exec() == QDialog.Accepted
+        finally:
+            dlg.deleteLater()

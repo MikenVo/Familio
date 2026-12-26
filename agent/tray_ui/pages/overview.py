@@ -34,7 +34,7 @@ def allowed_time(value):
         moment = datetime.fromisoformat(value)
         if moment.tzinfo is not None:
             moment = moment.astimezone(timezone(timedelta(hours=7)))
-        return moment.strftime("%H:%M %d/%m/%Y (UTC+7)")
+        return f"{moment.strftime('%H:%M %d/%m/%Y')} (giờ Việt Nam)"
     except (TypeError, ValueError):
         return "Chưa xác định"
 

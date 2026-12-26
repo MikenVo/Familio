@@ -122,12 +122,20 @@ class Overview(QWidget):
         row = self.rows[index]
         self.selector.setIcon(QIcon(str(ROOT / "assets/avatar.png")) if index == 0 else QIcon())
         used = row.report.days[today().weekday()]
+        rem_min = getattr(row.report, "remaining_min", None)
+        if rem_min is not None:
+            remaining_text = duration(max(0, int(rem_min)))
+        elif used is not None:
+            remaining_text = duration(max(0, row.quota - used))
+        else:
+            remaining_text = "Chưa có dữ liệu"
+        used_text = duration(used) if used is not None else ("0 phút" if rem_min is not None else "Chưa có dữ liệu")
         waiting = [r for r in row.requests if r.status == RequestStatus.PENDING]
         pending = bool(waiting)
         self.current_request = waiting[0] if waiting else None
         pairs = [(f"{len(row.devices)} thiết bị", "Trong hồ sơ"),
-                 (duration(used) if used is not None else "Chưa có dữ liệu", "Trong hôm nay"),
-                 (duration(max(0, row.quota - used)) if used is not None else "Chưa có dữ liệu", "Trong hạn mức " + duration(row.quota)),
+                 (used_text, "Trong hôm nay"),
+                 (remaining_text, "Trong hạn mức " + duration(row.quota)),
                  (f"{len(waiting)} yêu cầu", "Cần phản hồi" if pending else "Đã xử lý hết")]
         for (_, value, note), (text, detail) in zip(self.values, pairs):
             value.setText(text)

@@ -13,8 +13,8 @@
 #childAlert #tag[tone="success"] { background: #f0fdf4; color: #15803d; }
 #childAlert #tag[tone="warning"] { background: #fffbeb; color: #b45309; }
 #childAlert #tag[tone="danger"] { background: #fef2f2; color: #b91c1c; }
-#childAlert #highlight { background: #f8fafc; padding-left: 14px; font-size: 14px; font-weight: 600; border-radius: 10px; }
-#childAlert QLineEdit, #childAlert QPushButton {
+#childAlert #highlight { background: #f8fafc; padding: 6px 14px; font-size: 13px; font-weight: 600; border-radius: 10px; }
+#childAlert QLineEdit, #childAlert QSpinBox, #childAlert QPushButton {
     background: white; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0 14px;
 }
 #childAlert QLineEdit { placeholder-text-color: #94a3b8; }

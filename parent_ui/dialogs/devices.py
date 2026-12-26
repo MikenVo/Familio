@@ -15,8 +15,32 @@ ERRORS = {
     "INVALID_CHILD_NAME": "Tên bé phải từ 1 đến 100 ký tự.",
     "CHILD_HAS_ACTIVE_DEVICES": "Hồ sơ đang còn thiết bị hoạt động.",
     "CODE_EXPIRED": "Mã đã hết hạn hoặc đã được sử dụng.",
-    "SESSION_EXPIRED": "Phiên đã hết hạn.",
+    "SESSION_EXPIRED": "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+    "INVALID_CREDENTIALS": "Thông tin đăng nhập hoặc mật khẩu hiện tại không đúng.",
+    "INVALID_NEW_PASSWORD": "Mật khẩu mới chưa hợp lệ (cần ít nhất 10 ký tự và khác mật khẩu cũ).",
+    "PASSWORD_UNCHANGED": "Mật khẩu mới phải khác mật khẩu hiện tại.",
+    "PASSWORD_TOO_SHORT": "Mật khẩu mới cần ít nhất 10 ký tự.",
+    "INVALID_QUOTA": "Hạn mức thời gian không hợp lệ. Vui lòng nhập từ 0 đến 1440 phút.",
+    "INVALID_SCHEDULE": "Khung giờ sử dụng không hợp lệ. Vui lòng kiểm tra lại.",
+    "INVALID_POLICY": "Quy tắc sử dụng chưa hợp lệ. Vui lòng kiểm tra lại.",
+    "VALIDATION_ERROR": "Thông tin nhập chưa hợp lệ. Vui lòng kiểm tra lại.",
+    "INVALID_REQUEST": "Yêu cầu chưa hợp lệ. Vui lòng kiểm tra lại thông tin.",
+    "RATE_LIMIT": "Bạn thao tác quá nhanh. Vui lòng chờ một lát rồi thử lại.",
+    "ACCOUNT_LOCKED": "Tài khoản tạm khóa do nhập sai nhiều lần. Vui lòng thử lại sau.",
+    "VERSION_CONFLICT": "Cài đặt vừa thay đổi từ thiết bị khác. Vui lòng tải lại.",
+    "CONFLICT": "Dữ liệu vừa được cập nhật. Vui lòng làm mới và thử lại.",
+    "ALREADY_DONE": "Yêu cầu này đã được xử lý trước đó.",
+    "ALREADY_INITIALIZED": "Hệ thống đã có tài khoản phụ huynh. Vui lòng đăng nhập.",
+    "NOT_FOUND": "Không tìm thấy dữ liệu yêu cầu.",
+    "SAVE_FAILED": "Không thể lưu thay đổi lúc này. Vui lòng thử lại.",
+    "OFFLINE": "Thiết bị đang ngoại tuyến.",
+    "IN_PROGRESS": "Đang có thao tác chờ xử lý.",
+    "NO_COMMAND": "Chưa có lệnh chờ xác nhận.",
 }
+
+
+def friendly_error(code: str, default: str = "Không thể thực hiện thao tác lúc này. Vui lòng thử lại.") -> str:
+    return ERRORS.get(str(code or ""), default)
 
 
 class Form(ParentioDialog):
@@ -52,7 +76,7 @@ class Form(ParentioDialog):
             self.action()
         except ApiError as error:
             self.set_kind("error")
-            self.notice.setText(ERRORS.get(error.code, error.code))
+            self.notice.setText(friendly_error(error.code))
             self.page.handle_error(error)
 
     def done_ok(self, text, preferred=None):
@@ -310,5 +334,5 @@ class Enrollment(Form):
                 self.page.notice.setText("Đã kết nối thiết bị mới.")
         except ApiError as error:
             self.set_kind("error")
-            self.notice.setText(ERRORS.get(error.code, error.code))
+            self.notice.setText(friendly_error(error.code))
             self.page.handle_error(error)

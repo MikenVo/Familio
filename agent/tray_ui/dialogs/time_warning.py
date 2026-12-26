@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QApplication, QFrame, QPushButton, QWidget
 
-from ..resources import stylesheet
+from ..resources import current_theme, stylesheet
 from ..components.dashboard import Picture, label
 from ..mock_records import Notice
 
@@ -32,7 +32,8 @@ class TimeWarning(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setFixedSize(360, 180)
         self.setWindowTitle("Familio")
-        self.setStyleSheet(stylesheet("time_warning.qss"))
+        self._applied_theme = None
+        self.apply_theme(current_theme())
         self.client = client
         self.threshold = None
         self.dismiss = QTimer(self)
@@ -72,6 +73,13 @@ class TimeWarning(QWidget):
             self.watch_screen(screen)
         QApplication.instance().screenAdded.connect(self.watch_screen)
 
+    def apply_theme(self, mode: str | None = None):
+        active = "dark" if str(mode or current_theme()).strip().lower() == "dark" else "light"
+        if active == self._applied_theme and self.styleSheet():
+            return
+        self._applied_theme = active
+        self.setStyleSheet(stylesheet("time_warning.qss", active))
+
     def watch_screen(self, screen):
         screen.availableGeometryChanged.connect(self.reposition)
 
@@ -88,6 +96,7 @@ class TimeWarning(QWidget):
         if self.threshold == threshold:
             return
         self.dismiss.stop()
+        self.apply_theme(current_theme())
         self.threshold = threshold
         title, body, timeout = WARNINGS[threshold]
         self.title.setText(title)
@@ -122,6 +131,10 @@ class TimeWarning(QWidget):
     def open_request(self):
         self.hide()
         self.request_extra.emit()
+
+    def showEvent(self, event):
+        self.apply_theme(current_theme())
+        super().showEvent(event)
 
     def hideEvent(self, event):
         self.dismiss.stop()

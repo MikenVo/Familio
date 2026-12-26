@@ -1,4 +1,5 @@
 from datetime import datetime
+import logging
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
@@ -29,13 +30,16 @@ from .pages.week import WeekPage
 from .resources import apply_app_theme
 from .services.prefs import set_tray_theme
 
+LOG = logging.getLogger(__name__)
+
 
 class MainWindow(QMainWindow):
     """Responsive Child Dashboard — works seamlessly with LiveDashboardClient (IPC V2) or MockAgentClient (--demo)."""
 
-    def __init__(self, data_or_client, now=datetime.now):
+    def __init__(self, data_or_client, now=datetime.now, *, on_uninstall=None):
         super().__init__()
         self.tray = None
+        self._on_uninstall = on_uninstall
         if isinstance(data_or_client, DashboardSample):
             self.client = MockAgentClient(data_or_client, self, now)
         else:
@@ -115,12 +119,20 @@ class MainWindow(QMainWindow):
             self.client.eye_care_reminder.connect(self._on_eye_care_reminder)
         if hasattr(self.client, "eye_care_dismiss"):
             self.client.eye_care_dismiss.connect(self.eye_care_toast.dismiss)
+        parent_access = getattr(self.client, "parent_access", None)
+        if parent_access is not None:
+            if hasattr(parent_access, "uninstall_event"):
+                parent_access.uninstall_event.connect(self._on_uninstall_event)
+            if hasattr(parent_access, "quit_authorized"):
+                parent_access.quit_authorized.connect(self._on_quit_authorized)
 
     def apply_theme(self, mode: str):
         clean = set_tray_theme(mode)
         apply_app_theme(clean)
         self.alert.apply_theme(clean)
         self.tasks_dialog.apply_theme(clean)
+        self.eye_care_toast.apply_theme(clean)
+        self.warning_popup.apply_theme(clean)
         self.settings_page.apply_theme(clean)
         for key in ("activity", "bell", "history"):
             pg = self.pages.get(key)
@@ -159,6 +171,50 @@ class MainWindow(QMainWindow):
     def open_enrollment(self):
         self.navigate("settings")
         self.pages["settings"].open_enrollment()
+
+    def request_parent_quit(self):
+        """Mở hộp thoại xác thực phụ huynh trước khi cho phép thoát Tray UI."""
+        self.navigate("settings")
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.settings_page.dialog.start("quit")
+
+    def _on_quit_authorized(self):
+        LOG.info("Phụ huynh đã xác thực thành công để thoát giao diện khay hệ thống Familio.")
+        if self.settings_page.dialog.isVisible():
+            self.settings_page.dialog.accept()
+        self.exit_application()
+
+    def _on_uninstall_event(self, outcome: str):
+        LOG.info("Sự kiện gỡ cài đặt Familio đã xác thực: %s", outcome)
+        if outcome == "success":
+            notice_text = "Đã xác thực gỡ cài đặt Familio và khôi phục cài đặt mạng."
+            self.settings_page.footer.setText(notice_text)
+            if self.tray is not None:
+                self.tray.notify("Gỡ cài đặt Familio", notice_text)
+            if self._on_uninstall is not None:
+                self._on_uninstall(outcome)
+                return
+            if getattr(self.client, "is_live", False):
+                if self.settings_page.dialog.isVisible():
+                    self.settings_page.dialog.accept()
+                self.exit_application()
+        elif outcome == "cancelled":
+            self.settings_page.footer.setText("Đã hủy thao tác gỡ cài đặt. Familio vẫn đang bảo vệ thiết bị.")
+        elif outcome == "failure":
+            self.settings_page.footer.setText("Chưa thể hoàn tất gỡ cài đặt lúc này. Vui lòng thử lại sau.")
+
+    def exit_application(self):
+        """Ẩn biểu tượng khay, đóng sạch cửa sổ và thoát vòng lặp QApplication."""
+        LOG.info("Đang thoát giao diện khay hệ thống Familio.")
+        if self.tray is not None:
+            self.tray.hide()
+            self.tray = None
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def navigate(self, page):
         self.toast_timer.stop()

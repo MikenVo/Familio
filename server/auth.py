@@ -14,28 +14,49 @@ from typing import Any
 import jwt
 from fastapi import Header, HTTPException
 
-from database import get_connection
+try:
+    from crypto_utils import decrypt_secret
+    from database import get_connection
+except ImportError:
+    from server.crypto_utils import decrypt_secret
+    from server.database import get_connection
 
 ACCESS_TOKEN_TTL_SEC = 900       # 15 phút
 REFRESH_TOKEN_TTL_SEC = 604800   # 7 ngày
 JWT_ALGORITHM = "HS256"
-JWT_SECRET_FILE = Path(__file__).parent / "certs" / "jwt_secret.key"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _get_jwt_secret_file() -> Path:
+    certs_dir = os.environ.get("OGK_CERTS_DIR", "").strip()
+    base = Path(certs_dir) if certs_dir else (REPO_ROOT / ".runtime" / "certs")
+    return base / "jwt_secret.key"
 
 
 def _load_or_create_jwt_secret() -> str:
-    """Đọc JWT secret từ env hoặc file certs/jwt_secret.key (bị .gitignore chặn)."""
-    env_secret = os.getenv("OGK_JWT_SECRET")
+    """Đọc JWT secret từ env OGK_JWT_SECRET hoặc file <OGK_CERTS_DIR|.runtime/certs>/jwt_secret.key."""
+    env_secret = os.getenv("OGK_JWT_SECRET", "").strip()
     if env_secret:
         return env_secret
-    if JWT_SECRET_FILE.exists():
-        return JWT_SECRET_FILE.read_text(encoding="utf-8").strip()
-    JWT_SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+    secret_file = _get_jwt_secret_file()
+    if secret_file.is_file():
+        existing = secret_file.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    secret_file.parent.mkdir(parents=True, exist_ok=True)
     new_secret = secrets.token_hex(32)
-    JWT_SECRET_FILE.write_text(new_secret, encoding="utf-8")
+    secret_file.write_text(new_secret, encoding="utf-8")
+    try:
+        os.chmod(secret_file, 0o600)
+    except OSError:
+        pass
     return new_secret
 
 
-JWT_SECRET = _load_or_create_jwt_secret()
+def __getattr__(name: str) -> Any:
+    if name == "JWT_SECRET":
+        return _load_or_create_jwt_secret()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def hash_token(raw_token: str) -> str:
@@ -53,7 +74,7 @@ def create_access_token(device_id: str, child_id: int) -> tuple[str, int]:
         "exp": expires_at,
         "jti": str(uuid.uuid4()),
     }
-    token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    token = jwt.encode(payload, _load_or_create_jwt_secret(), algorithm=JWT_ALGORITHM)
     return token, expires_at
 
 
@@ -71,7 +92,7 @@ def create_policy_secret() -> str:
 def _decode_jwt(token: str) -> dict[str, Any]:
     """Giải mã và kiểm tra chữ ký/hạn JWT."""
     try:
-        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        return jwt.decode(token, _load_or_create_jwt_secret(), algorithms=[JWT_ALGORITHM])
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
             status_code=401,
@@ -116,7 +137,10 @@ def get_current_device(authorization: str = Header(default="")) -> dict[str, Any
             status_code=403,
             detail={"error_code": "DEVICE_REVOKED", "message": "Device has been revoked"},
         )
-    return dict(row)
+    device = dict(row)
+    if device.get("policy_secret"):
+        device["policy_secret"] = decrypt_secret(str(device["policy_secret"]))
+    return device
 
 
 def verify_device_id(request_device_id: str, current_device: dict[str, Any]) -> None:
@@ -134,7 +158,7 @@ def verify_ws_token(authorization: str) -> tuple[dict[str, Any] | None, int | No
         return None, 4001
     token = authorization.removeprefix("Bearer ").strip()
     try:
-        claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        claims = jwt.decode(token, _load_or_create_jwt_secret(), algorithms=[JWT_ALGORITHM])
     except jwt.PyJWTError:
         return None, 4001
 
@@ -152,4 +176,7 @@ def verify_ws_token(authorization: str) -> tuple[dict[str, Any] | None, int | No
         return None, 4001
     if row["status"] == "REVOKED":
         return None, 4003
-    return dict(row), None
+    device = dict(row)
+    if device.get("policy_secret"):
+        device["policy_secret"] = decrypt_secret(str(device["policy_secret"]))
+    return device, None

@@ -24,6 +24,7 @@ Module Bộ lọc mạng DNS Proxy cục bộ (127.0.0.1:53) và Quản lý DNS 
 import argparse
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass
 import json
@@ -72,6 +73,10 @@ DEFAULT_CATEGORIES_PATH: Path = (
 
 # Đường dẫn mặc định lưu bản sao lưu DNS Windows khi chạy thật (nằm trong .runtime/agent/)
 DEFAULT_DNS_BACKUP_PATH: Path = DATA_DIR / "dns_backup.json"
+
+# Thư mục tạm an toàn bên trong repository phục vụ chạy thử CLI
+REPO_ROOT: Path = Path(__file__).resolve().parents[2]
+DEFAULT_TMP_TEST_DIR: Path = REPO_ROOT / ".tmp_test"
 
 # 6 nhóm tên miền chuẩn theo Hợp đồng 1
 VALID_CATEGORIES: tuple[str, ...] = (
@@ -481,20 +486,45 @@ def default_udp_upstream_resolver(
         return bytes(data)
 
 
-class _ThreadingDNSUDPServer(socketserver.ThreadingUDPServer):
-    """ThreadingUDPServer tùy chỉnh cho phép reuse address và gắn tham chiếu tới LocalDnsProxy."""
+class _ThreadingDNSUDPServer(socketserver.UDPServer):
+    """UDPServer dùng ThreadPoolExecutor giới hạn số luồng (mặc định 32) để xử lý gói DNS an toàn."""
 
     allow_reuse_address = True
-    daemon_threads = True
 
     def __init__(
         self,
         server_address: tuple[str, int],
         RequestHandlerClass: type[socketserver.BaseRequestHandler],
         proxy: "LocalDnsProxy",
+        max_workers: int = 32,
     ) -> None:
         self.proxy = proxy
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(1, int(max_workers)),
+            thread_name_prefix="FamilioDnsWorker",
+        )
         super().__init__(server_address, RequestHandlerClass)
+
+    def _handle_request_worker(self, request: Any, client_address: Any) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        try:
+            self._executor.submit(self._handle_request_worker, request, client_address)
+        except RuntimeError:
+            self.shutdown_request(request)
+
+    def server_close(self) -> None:
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception as exc:
+            logger.warning("Lỗi khi đóng ThreadPoolExecutor của DNS Proxy: %s", exc)
+        super().server_close()
 
 
 class _ThreadingDNSUDPServerV6(_ThreadingDNSUDPServer):
@@ -780,9 +810,12 @@ class LocalDnsProxy:
         return float(self.pause_until) > curr
 
     def set_pause_until(self, pause_until_ts: int) -> None:
-        """Cập nhật mốc tạm nghỉ DNS và xóa bộ nhớ đệm DNS ngay lập tức."""
+        """Cập nhật mốc tạm nghỉ DNS và xóa bộ nhớ đệm DNS ngay lập tức nếu giá trị thay đổi."""
         with self._lock:
-            self.pause_until = max(0, int(pause_until_ts))
+            new_ts = max(0, int(pause_until_ts))
+            if new_ts == self.pause_until:
+                return
+            self.pause_until = new_ts
             self.cache.clear()
 
     def set_fail_open(self, active: bool) -> None:
@@ -905,7 +938,13 @@ class LocalDnsProxy:
                 duration_sec=0,
                 policy_id=policy_id,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "[DNS] Không thể ghi sự kiện %s (%s) vào hàng đợi SQLite: %s",
+                event_type,
+                subject_sld,
+                exc,
+            )
             return None
 
     # -------------------------------------------------------------------------
@@ -1460,8 +1499,12 @@ class LocalDnsProxy:
                     "cache_hit": cache_hit,
                     "client_ip": client_ip,
                 })
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "[DNS] Lỗi trong callback on_decision (%s): %s",
+                    qname,
+                    exc,
+                )
 
     # -------------------------------------------------------------------------
     # Vòng đời máy chủ UDP đa luồng (start / stop / context manager)
@@ -2133,22 +2176,40 @@ ConvertTo-Json -InputObject @($result) -Depth 5
             if not adapters_to_restore and not self._applied and not force:
                 return False
 
+            restore_errors = 0
             for ad in adapters_to_restore:
                 try:
                     self._restore_adapter_fn(ad)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    restore_errors += 1
+                    logger.error(
+                        "[DNS RESTORE] Không thể khôi phục DNS cho card mạng %r: %s",
+                        ad.get("alias", ""),
+                        exc,
+                    )
 
             try:
                 self._flush_dns_fn()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("[DNS RESTORE] Không thể chạy flush DNS sau khi khôi phục: %s", exc)
+
+            if restore_errors > 0:
+                logger.error(
+                    "[DNS RESTORE] Khôi phục DNS thất bại trên %d/%d card mạng; giữ lại tệp sao lưu để thử lại.",
+                    restore_errors,
+                    len(adapters_to_restore),
+                )
+                return False
 
             if self.backup_path.exists():
                 try:
                     self.backup_path.unlink()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning(
+                        "[DNS RESTORE] Không thể xóa tệp sao lưu DNS (%s): %s",
+                        self.backup_path,
+                        exc,
+                    )
 
             self._applied = False
             self._restored = True

@@ -38,8 +38,19 @@ param(
 Set-Location $PSScriptRoot
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 
 $RootDir = $PSScriptRoot
+
+function Format-ProcessArg {
+    param([string]$Value)
+    if ($null -eq $Value -or $Value -eq "") { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
 
 function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -236,16 +247,23 @@ if ($Fresh -and (Test-Path $RuntimeDir)) {
         if (Test-Path $TrayDir)  { Remove-Item -Recurse -Force $TrayDir }
     }
     if (Test-Path $LogsDir) {
+        $logsGlob = Join-Path $LogsDir "*"
         if ($RunServer) {
-            Get-ChildItem -Path $LogsDir -Include "server.*.log", "parent_ui.*.log" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -Path $logsGlob -Include "server.*.log", "parent_ui.*.log" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
         }
         if ($RunChild) {
-            Get-ChildItem -Path $LogsDir -Include "agent.*.log", "child_ui.*.log" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -Path $logsGlob -Include "agent.*.log", "child_ui.*.log" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
         }
     }
-    if ($RegenCa -and (Test-Path $CertsDir)) {
-        Write-Host "[FRESH + REGEN-CA] Đang xóa Root CA & chứng chỉ cũ để tạo mới..." -ForegroundColor Yellow
-        Remove-Item -Recurse -Force $CertsDir
+}
+
+if ($RegenCa -and $RunServer -and (Test-Path $CertsDir)) {
+    Write-Host "[REGEN-CA] Đang xóa Root CA & chứng chỉ TLS cũ để tạo mới..." -ForegroundColor Yellow
+    foreach ($certFile in @("root_ca.crt", "root_ca.key", "root_ca_sha256.txt", "server.crt", "server.key")) {
+        $fp = Join-Path $CertsDir $certFile
+        if (Test-Path $fp) {
+            Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -310,9 +328,7 @@ if ($RunServer) {
     }
 
     $env:OGK_DB_PATH = $ServerDb
-    if (-not $env:OGK_JWT_SECRET) {
-        $env:OGK_JWT_SECRET = "familio_runtime_jwt_secret_key_min_32_bytes_2026"
-    }
+    $env:OGK_CERTS_DIR = $CertsDir
     $env:OGK_COOKIE_SECURE = "true"
 
     $corsList = @(
@@ -372,8 +388,8 @@ try {
             "--app-dir", "server",
             "--host", $BindHost,
             "--port", "$ServerPort",
-            "--ssl-certfile", $ServerCert,
-            "--ssl-keyfile", $ServerKey,
+            "--ssl-certfile", (Format-ProcessArg $ServerCert),
+            "--ssl-keyfile", (Format-ProcessArg $ServerKey),
             "--ws-ping-interval", "30",
             "--ws-ping-timeout", "10"
         )
@@ -393,7 +409,7 @@ except Exception:
 '@
         for ($i = 0; $i -lt 40; $i++) {
             if ($ServerProc.HasExited) {
-                $errText = if (Test-Path $serverErrLog) { Get-Content $serverErrLog -Raw } else { "" }
+                $errText = if (Test-Path $serverErrLog) { Get-Content -LiteralPath $serverErrLog -Raw -Encoding UTF8 } else { "" }
                 throw "OGK-Server dừng sớm (exit $($ServerProc.ExitCode)). Chi tiết:`n$errText"
             }
             $healthProbe | & $VenvPython - "$LocalServerUrl/health" "$RootCaCert"
@@ -419,15 +435,15 @@ except Exception:
         }
         $agentArgs = @(
             "-m", "agent.main",
-            "--server", $TargetServerUrl,
+            "--server", (Format-ProcessArg $TargetServerUrl),
             "--ipc-mode", $IpcMode,
             "--ipc-port", "$IpcPort",
             "--interval", "15",
-            "--db-path", $AgentDb,
-            "--dpapi-path", $DpapiPath,
-            "--cert-path", $TargetCertPath,
-            "--pin-path", $TargetPinPath,
-            "--dns-backup-path", $DnsBackupPath
+            "--db-path", (Format-ProcessArg $AgentDb),
+            "--dpapi-path", (Format-ProcessArg $DpapiPath),
+            "--cert-path", (Format-ProcessArg $TargetCertPath),
+            "--pin-path", (Format-ProcessArg $TargetPinPath),
+            "--dns-backup-path", (Format-ProcessArg $DnsBackupPath)
         )
         if ($SafeMode) {
             $agentArgs += @("--safe-mode", "--dns-port", "$SafeDnsPort")
@@ -441,7 +457,7 @@ except Exception:
 
         Start-Sleep -Seconds 2
         if ($AgentProc.HasExited) {
-            $aErr = if (Test-Path $agentErrLog) { Get-Content $agentErrLog -Raw } else { "" }
+            $aErr = if (Test-Path $agentErrLog) { Get-Content -LiteralPath $agentErrLog -Raw -Encoding UTF8 } else { "" }
             throw "Familio Agent dừng sớm (exit $($AgentProc.ExitCode)). Chi tiết:`n$aErr"
         }
         Write-Host "         -> Familio Agent sẵn sàng (PID $($AgentProc.Id))." -ForegroundColor Green
@@ -450,6 +466,7 @@ except Exception:
         $env:FAMILIO_IPC_PORT   = "$IpcPort"
         $env:FAMILIO_SERVER_URL = $TargetServerUrl
         $env:FAMILIO_CA_CERT    = $TargetCertPath
+        $env:FAMILIO_SAFE_MODE  = if ($SafeMode) { "1" } else { "0" }
 
         Write-Host "[UI] Đang khởi động Child Tray UI..." -ForegroundColor Cyan
         $childOutLog = Join-Path $LogsDir "child_ui.out.log"
@@ -457,6 +474,11 @@ except Exception:
         $ChildUiProc = Start-Process -FilePath $VenvPython -ArgumentList @("-m", "agent.tray_ui", "--agent") `
             -WorkingDirectory $RootDir -PassThru `
             -RedirectStandardOutput $childOutLog -RedirectStandardError $childErrLog
+        Start-Sleep -Milliseconds 1200
+        if ($ChildUiProc.HasExited -and $ChildUiProc.ExitCode -ne 0) {
+            $cErr = if (Test-Path $childErrLog) { Get-Content -LiteralPath $childErrLog -Raw -Encoding UTF8 } else { "" }
+            throw "Child Tray UI dừng sớm (exit $($ChildUiProc.ExitCode)). Chi tiết:`n$cErr"
+        }
     }
 
     if ($RunParentUi) {
@@ -467,10 +489,15 @@ except Exception:
         $parentErrLog = Join-Path $LogsDir "parent_ui.err.log"
         $ParentUiProc = Start-Process -FilePath $VenvPython -ArgumentList @(
             "-m", "parent_ui",
-            "--server", $LocalServerUrl,
-            "--ca-cert", $RootCaCert
+            "--server", (Format-ProcessArg $LocalServerUrl),
+            "--ca-cert", (Format-ProcessArg $RootCaCert)
         ) -WorkingDirectory $RootDir -PassThru `
             -RedirectStandardOutput $parentOutLog -RedirectStandardError $parentErrLog
+        Start-Sleep -Milliseconds 1200
+        if ($ParentUiProc.HasExited -and $ParentUiProc.ExitCode -ne 0) {
+            $pErr = if (Test-Path $parentErrLog) { Get-Content -LiteralPath $parentErrLog -Raw -Encoding UTF8 } else { "" }
+            throw "Parentio Desktop dừng sớm (exit $($ParentUiProc.ExitCode)). Chi tiết:`n$pErr"
+        }
     }
 
     Write-Host ""
@@ -519,6 +546,8 @@ except Exception:
     }
     Write-Host ""
 
+    $childUiWarned = $false
+    $parentUiWarned = $false
     while ($true) {
         Start-Sleep -Milliseconds 500
         if ($ServerProc -and $ServerProc.HasExited) {
@@ -528,6 +557,14 @@ except Exception:
         if ($AgentProc -and $AgentProc.HasExited) {
             Write-Host "[CẢNH BÁO] Familio Agent đã thoát (exit $($AgentProc.ExitCode)). Đang dừng toàn bộ..." -ForegroundColor Yellow
             break
+        }
+        if ($ChildUiProc -and $ChildUiProc.HasExited -and -not $childUiWarned) {
+            $childUiWarned = $true
+            Write-Host "[CẢNH BÁO] Child Tray UI đã thoát sớm (exit $($ChildUiProc.ExitCode)). Xem log tại .runtime\logs\child_ui.err.log." -ForegroundColor Yellow
+        }
+        if ($ParentUiProc -and $ParentUiProc.HasExited -and -not $parentUiWarned) {
+            $parentUiWarned = $true
+            Write-Host "[CẢNH BÁO] Parentio Desktop đã thoát sớm (exit $($ParentUiProc.ExitCode)). Xem log tại .runtime\logs\parent_ui.err.log." -ForegroundColor Yellow
         }
     }
 }
@@ -539,17 +576,27 @@ finally {
     Stop-ProcessTree -Proc $AgentProc    -Label "Familio Agent"
     Stop-ProcessTree -Proc $ServerProc   -Label "OGK-Server"
 
+    $dnsRestoreOk = $true
     if ($RunChild -and -not $SafeMode) {
         if (Test-Path $DnsBackupPath) {
             Write-Host "[DNS SAFETY] Đang khôi phục nguyên trạng DNS Windows từ $DnsBackupPath..." -ForegroundColor Yellow
             try {
                 & $VenvPython -m agent.enforcer.dns_proxy --restore-dns --backup-path $DnsBackupPath
+                if ($LASTEXITCODE -ne 0) {
+                    $dnsRestoreOk = $false
+                    Write-Host "[CẢNH BÁO] Khôi phục DNS thất bại (exit $LASTEXITCODE). Vui lòng kiểm tra cấu hình DNS của máy." -ForegroundColor Red
+                }
             } catch {
+                $dnsRestoreOk = $false
                 Write-Host "[CẢNH BÁO] Không thể tự động gọi --restore-dns: $_" -ForegroundColor Red
             }
         } else {
             Write-Host "[DNS SAFETY] Không còn tệp sao lưu DNS chưa khôi phục." -ForegroundColor Green
         }
     }
-    Write-Host "[HOÀN TẤT] Đã dừng sạch toàn bộ tiến trình Familio." -ForegroundColor Green
+    if ($dnsRestoreOk) {
+        Write-Host "[HOÀN TẤT] Đã dừng sạch toàn bộ tiến trình Familio." -ForegroundColor Green
+    } else {
+        Write-Host "[CẢNH BÁO] Đã dừng các tiến trình Familio nhưng khôi phục DNS gặp lỗi." -ForegroundColor Yellow
+    }
 }

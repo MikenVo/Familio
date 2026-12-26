@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QSpinBox, QVBoxLay
 
 from parent_ui.api.remote_demo import CommandStatus, RequestStatus
 from parent_ui.components.widgets import Dropdown, button, label
-from parent_ui.dialogs.devices import ERRORS, Form
+from parent_ui.dialogs.devices import ERRORS, Form, friendly_error
 from parent_ui.models import ApiError, DeviceStatus
 
 
@@ -45,8 +45,7 @@ class RemotePage(QWidget):
         self.render()
 
     def error(self, code):
-        return ERRORS.get(code, {"OFFLINE":"Thiết bị đang ngoại tuyến.", "IN_PROGRESS":"Đang có thao tác chờ xử lý.",
-                                "ALREADY_DONE":"Yêu cầu đã được xử lý.", "NO_COMMAND":"Chưa có lệnh chờ xác nhận."}.get(code, code))
+        return friendly_error(code)
 
     def handle_error(self, error):
         self.notice.setText(self.error(error.code))
@@ -145,7 +144,11 @@ class RemotePage(QWidget):
             self.render()
         action(row, "Mới nhất trước" if self.order_newest else "Cũ nhất trước", reorder)
         action(row, "Làm mới", self.refresh)
-        entries = self.demo.for_child(self.family.child_id)
+        try:
+            entries = self.demo.for_child(self.family.child_id)
+        except ApiError as error:
+            self.handle_error(error)
+            entries = []
         matches = [r for r in entries if self.status in (None, r.status)]
         if not matches:
             layout.addWidget(label("Chưa có yêu cầu phù hợp."))

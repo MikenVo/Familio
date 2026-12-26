@@ -53,4 +53,7 @@ dist/
 /root_ca.crt
 /root_ca_sha256.txt
 
+# Tài liệu báo cáo nội bộ
+BaoCao.txt
+
 .env

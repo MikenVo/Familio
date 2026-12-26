@@ -506,3 +506,111 @@ def test_10_ipc_request_extra_time_nonblocking_rate_limit_prevents_duplicates(tm
         ipc.stop()
         storage.close()
 
+
+def test_11_c8_refresh_status_async_no_recursion_audio_payload_and_redactor(tmp_path: Path) -> None:
+    """C8: REFRESH_STATUS runs asynchronously after recording processed_commands (no recursion); audio_mute sends send_media_stop=True; SecretRedactingFilter fails closed."""
+    import logging
+    from agent.enforcer.screentime import IpcDelegatedAudioController
+    from agent.network.command_dispatcher import CommandDispatcher
+    from agent.service.logging_setup import SecretRedactingFilter
+
+    storage = LocalStorage(tmp_path / "c8_refresh.db")
+    storage.init_db()
+    try:
+        callback_done = threading.Event()
+        reentry_flags: list[bool] = []
+        calls = [0]
+
+        def _reentrant_refresh() -> None:
+            calls[0] += 1
+            # Simulates send_heartbeat() receiving the same un-ACKed REFRESH_STATUS command_id
+            dup_res = disp.dispatch({"command_id": 777, "type": "REFRESH_STATUS", "payload": {}})
+            reentry_flags.append(bool(dup_res.already_processed))
+            callback_done.set()
+
+        disp = CommandDispatcher(
+            storage=storage,
+            safe_mode=True,
+            on_refresh_status=_reentrant_refresh,
+        )
+        res = disp.dispatch({"command_id": 777, "type": "REFRESH_STATUS", "payload": {}})
+        assert res.status == "EXECUTED"
+        assert res.already_processed is False
+        assert callback_done.wait(timeout=2.0)
+        assert reentry_flags == [True]
+        assert calls[0] == 1
+    finally:
+        storage.close()
+
+    # Audio mute IPC payload includes required boolean send_media_stop=True
+    sent_frames: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeIpc:
+        def send_command(self, action: str, payload: dict[str, Any], timeout: float = 2.0) -> dict[str, Any]:
+            sent_frames.append((action, dict(payload)))
+            return {"ok": True, "payload": {"was_muted": False}}
+
+    audio = IpcDelegatedAudioController(ipc_server=_FakeIpc(), session_zero_fn=lambda: True)
+    audio.on_lock_enter()
+    assert len(sent_frames) == 1
+    assert sent_frames[0][0] == "audio_mute"
+    assert sent_frames[0][1].get("send_media_stop") is True
+
+    # SecretRedactingFilter fails closed if formatting raises
+    filt = SecretRedactingFilter()
+
+    class _BadMsg:
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
+
+    rec = logging.LogRecord("test", logging.INFO, __file__, 1, _BadMsg(), (), None)
+    assert filt.filter(rec) is True
+    assert rec.msg == "[LOG_REDACTION_ERROR]"
+
+
+def test_12_c7_run_familio_quotes_spaced_paths_and_no_hardcoded_jwt() -> None:
+    """C7 & C1: run_familio.ps1 quotes spaced path args via Format-ProcessArg, sets UTF-8 env, and has no hardcoded OGK_JWT_SECRET."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    run_ps1 = (repo_root / "run_familio.ps1").read_text(encoding="utf-8")
+    setup_ps1 = (repo_root / "setup.ps1").read_text(encoding="utf-8")
+
+    assert "familio_runtime_jwt_secret_key_min_32_bytes_2026" not in run_ps1
+    assert '$env:PYTHONUTF8 = "1"' in run_ps1
+    assert '$env:PYTHONUTF8 = "1"' in setup_ps1
+    assert "function Format-ProcessArg" in run_ps1
+    for expected in (
+        '"--ssl-certfile", (Format-ProcessArg $ServerCert)',
+        '"--ssl-keyfile", (Format-ProcessArg $ServerKey)',
+        '"--db-path", (Format-ProcessArg $AgentDb)',
+        '"--dpapi-path", (Format-ProcessArg $DpapiPath)',
+        '"--cert-path", (Format-ProcessArg $TargetCertPath)',
+        '"--pin-path", (Format-ProcessArg $TargetPinPath)',
+        '"--dns-backup-path", (Format-ProcessArg $DnsBackupPath)',
+        '"--ca-cert", (Format-ProcessArg $RootCaCert)',
+    ):
+        assert expected in run_ps1, f"Missing quoted Start-Process arg: {expected}"
+
+    # Verify Format-ProcessArg behavior directly in Windows PowerShell
+    ps_probe = (
+        "$code = (Get-Content -LiteralPath 'run_familio.ps1' -Raw -Encoding UTF8); "
+        "$m = [regex]::Match($code, 'function Format-ProcessArg \\{[\\s\\S]*?\\n\\}'); "
+        "Invoke-Expression $m.Value; "
+        "Write-Output (Format-ProcessArg 'D:\\Dự án Familio\\My Certs\\server.crt'); "
+        "Write-Output (Format-ProcessArg 'D:\\NoSpace\\server.crt')"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_probe],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    assert lines[0] == '"D:\\Dự án Familio\\My Certs\\server.crt"'
+    assert lines[1] == "D:\\NoSpace\\server.crt"
+
+

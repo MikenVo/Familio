@@ -321,9 +321,12 @@ class HttpClient:
                 raise ApiError("ALREADY_DONE")
             raise ApiError(err_code or "CONFLICT")
         if resp.status_code in (400, 422):
+            is_pwd_endpoint = "password" in path.lower()
             if err_code == "INVALID_CURRENT_PASSWORD":
                 raise ApiError("INVALID_CREDENTIALS")
-            if err_code in ("PASSWORD_UNCHANGED", "VALIDATION_ERROR"):
+            if err_code in ("PASSWORD_UNCHANGED", "PASSWORD_TOO_SHORT"):
+                raise ApiError("INVALID_NEW_PASSWORD")
+            if err_code == "VALIDATION_ERROR" and is_pwd_endpoint:
                 raise ApiError("INVALID_NEW_PASSWORD")
             raise ApiError(err_code or "INVALID_REQUEST")
         raise ApiError("NETWORK")
@@ -770,7 +773,7 @@ class HttpClient:
             blocked_summary=dict(data.get("blocked_summary", {})),
             unlock_requests=list(data.get("unlock_requests", [])),
             bonus_quota_min=max(0, int(round(bonus_sec / 60))),
-            effective_quota_min=max(1, int(round(int(eff_sec) / 60))) if eff_sec is not None else None,
+            effective_quota_min=max(0, int(round(int(eff_sec) / 60))) if eff_sec is not None else None,
             remaining_min=max(0, int(round(int(rem_sec) / 60))) if rem_sec is not None else None,
         )
 

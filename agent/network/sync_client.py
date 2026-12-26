@@ -533,6 +533,13 @@ class SyncClient:
             local_time=local_now,
             server_time=server_time,
         )
+        if self.screentime is not None and hasattr(
+            self.screentime, "sync_trusted_wall_clock"
+        ):
+            try:
+                self.screentime.sync_trusted_wall_clock(server_time)
+            except Exception as exc:
+                logger.debug("Bỏ qua cập nhật mốc đồng hồ tin cậy cho ScreenTime: %s", exc)
 
         # 2. Ghi nhận mốc kết nối thành công mới nhất, tắt Fail-Open (M5) và đồng bộ tên bé / tạm nghỉ
         hb_child_name = data.get("child_name")
@@ -550,7 +557,11 @@ class SyncClient:
         self._apply_fail_open_state(False)
         if hb_pause_until is not None:
             for enforcer in (self.screentime, self.app_controller, self.dns_proxy):
-                if enforcer is not None and hasattr(enforcer, "set_pause_until"):
+                if (
+                    enforcer is not None
+                    and hasattr(enforcer, "set_pause_until")
+                    and hb_pause_until != getattr(enforcer, "pause_until", None)
+                ):
                     enforcer.set_pause_until(hb_pause_until)
 
         # 3. Xử lý danh sách lệnh khẩn đính kèm trong Heartbeat (pending_commands)
@@ -808,7 +819,11 @@ class SyncClient:
             )
             if pol_pause_until is not None:
                 for enforcer in (self.screentime, self.app_controller, self.dns_proxy):
-                    if enforcer is not None and hasattr(enforcer, "set_pause_until"):
+                    if (
+                        enforcer is not None
+                        and hasattr(enforcer, "set_pause_until")
+                        and pol_pause_until != getattr(enforcer, "pause_until", None)
+                    ):
                         enforcer.set_pause_until(pol_pause_until)
 
         # Cập nhật cấu hình ngưỡng lệch đồng hồ và số ngày fail-open từ Policy mới nếu có
@@ -1139,7 +1154,7 @@ class SyncClient:
         err_msg = (
             str(body.get("message"))
             if isinstance(body, dict) and body.get("message")
-            else f"Không thể tải danh sách nhiệm vụ (HTTP {resp.status_code})."
+            else "Không thể tải danh sách nhiệm vụ từ máy chủ lúc này. Vui lòng thử lại sau."
         )
         err_code = str(body.get("error_code") or "HTTP_ERROR") if isinstance(body, dict) else "HTTP_ERROR"
         logger.warning("GET /api/v1/device/tasks thất bại (HTTP %s, code=%s): %s", resp.status_code, err_code, err_msg)
@@ -1165,7 +1180,7 @@ class SyncClient:
         err_msg = (
             str(body.get("message"))
             if isinstance(body, dict) and body.get("message")
-            else f"Không thể báo hoàn thành nhiệm vụ (HTTP {resp.status_code})."
+            else "Không thể gửi báo cáo hoàn thành nhiệm vụ lúc này. Vui lòng thử lại sau."
         )
         err_code = str(body.get("error_code") or "HTTP_ERROR") if isinstance(body, dict) else "HTTP_ERROR"
         logger.warning("POST /api/v1/device/tasks/%s/child-done thất bại (HTTP %s): %s", task_id, resp.status_code, err_msg)

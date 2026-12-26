@@ -92,6 +92,7 @@ const state = {
   devices: [],
   childApps: [],
   appsRefreshing: false,
+  appsRefreshTimer: null,
   rewardTasks: [],
   policy: null,
   policyDraft: null,
@@ -109,6 +110,9 @@ const state = {
   fallbackPollTimer: null,
   refreshInFlight: false,
   refreshQueued: false,
+  refreshDebounceTimer: null,
+  refreshDebounceForce: false,
+  refreshDebounceSilent: true,
   lastRefreshAt: 0,
   reportRefreshing: false,
   reportRefreshCooldownUntil: 0,
@@ -263,9 +267,60 @@ function deepClone(obj) {
 // API Client (Cookie + X-CSRF-Token + 401/409/429 Handling)
 // ---------------------------------------------------------------------------
 
+const FRIENDLY_ERROR_MAP = {
+  NETWORK_ERROR: "Không thể kết nối lúc này. Vui lòng thử lại sau.",
+  INVALID_CREDENTIALS: "Email hoặc mật khẩu không đúng.",
+  INVALID_CURRENT_PASSWORD: "Mật khẩu hiện tại không đúng.",
+  ACCOUNT_LOCKED: "Tài khoản tạm khóa do đăng nhập sai nhiều lần. Vui lòng thử lại sau.",
+  RATE_LIMITED: "Bạn thao tác hơi nhanh. Vui lòng chờ một lát rồi thử lại.",
+  RATE_LIMIT: "Bạn thao tác hơi nhanh. Vui lòng chờ một lát rồi thử lại.",
+  SESSION_EXPIRED: "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+  UNAUTHORIZED: "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+  CSRF_INVALID: "Phiên thao tác đã hết hiệu lực. Vui lòng tải lại trang và thử lại.",
+  FORBIDDEN: "Bạn không có quyền thực hiện thao tác này.",
+  ACCESS_DENIED: "Bạn không có quyền thực hiện thao tác này.",
+  POLICY_VERSION_CONFLICT: "Cài đặt vừa thay đổi từ một thiết bị khác. Vui lòng tải lại.",
+  VERSION_CONFLICT: "Cài đặt vừa thay đổi từ một thiết bị khác. Vui lòng tải lại.",
+  ALREADY_INITIALIZED: "Hệ thống đã có tài khoản phụ huynh. Vui lòng đăng nhập.",
+  CHILD_HAS_ACTIVE_DEVICES: "Hồ sơ đang còn thiết bị hoạt động.",
+  INVALID_QUOTA: "Hạn mức thời gian không hợp lệ. Vui lòng nhập giá trị từ 0 đến 1440 phút.",
+  INVALID_SCHEDULE: "Khung giờ sử dụng không hợp lệ. Vui lòng kiểm tra lại.",
+  INVALID_POLICY: "Quy tắc sử dụng chưa hợp lệ. Vui lòng kiểm tra lại.",
+  VALIDATION_ERROR: "Thông tin nhập chưa hợp lệ. Vui lòng kiểm tra lại.",
+  INVALID_REQUEST: "Yêu cầu chưa hợp lệ. Vui lòng kiểm tra lại thông tin.",
+  INVALID_PROFILE: "Tên bé phải từ 1 đến 100 ký tự.",
+  INVALID_CHILD_NAME: "Tên bé phải từ 1 đến 100 ký tự.",
+  PASSWORD_UNCHANGED: "Mật khẩu mới phải khác mật khẩu hiện tại.",
+  PASSWORD_TOO_SHORT: "Mật khẩu mới phải có ít nhất 10 ký tự.",
+  INVALID_NEW_PASSWORD: "Mật khẩu mới phải có ít nhất 10 ký tự.",
+  NOT_FOUND: "Không tìm thấy dữ liệu yêu cầu.",
+  CONFLICT: "Dữ liệu vừa được cập nhật. Vui lòng tải lại và thử lại.",
+  ALREADY_DONE: "Yêu cầu này đã được xử lý trước đó.",
+};
+
+function friendlyApiErrorMessage(status, code, serverMessage) {
+  const key = String(code || "").toUpperCase();
+  if (FRIENDLY_ERROR_MAP[key]) {
+    return FRIENDLY_ERROR_MAP[key];
+  }
+  const raw = String(serverMessage || "").trim();
+  const hasVietnamese = /[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ]/i.test(raw);
+  const looksTechnical = /^[A-Z0-9_]+$/.test(raw) || /traceback|exception|error_code|http\s+\d|sqlite|pydantic|failed to fetch/i.test(raw);
+  if (raw && hasVietnamese && !looksTechnical) {
+    return raw;
+  }
+  if (status === 401) return FRIENDLY_ERROR_MAP.SESSION_EXPIRED;
+  if (status === 403) return FRIENDLY_ERROR_MAP.ACCESS_DENIED;
+  if (status === 404) return FRIENDLY_ERROR_MAP.NOT_FOUND;
+  if (status === 409) return FRIENDLY_ERROR_MAP.CONFLICT;
+  if (status === 422 || status === 400) return FRIENDLY_ERROR_MAP.INVALID_REQUEST;
+  if (status === 429) return FRIENDLY_ERROR_MAP.RATE_LIMIT;
+  return FRIENDLY_ERROR_MAP.NETWORK_ERROR;
+}
+
 class ApiError extends Error {
   constructor(status, code, message, retryAfter) {
-    super(message || "Không thể kết nối lúc này. Vui lòng thử lại sau.");
+    super(message || FRIENDLY_ERROR_MAP.NETWORK_ERROR);
     this.status = status;
     this.code = code || "NETWORK_ERROR";
     this.retryAfter = Number(retryAfter) || 0;
@@ -286,12 +341,17 @@ async function apiRequest(path, options) {
     headers["X-CSRF-Token"] = state.csrfToken;
   }
 
-  const resp = await fetch(path, {
-    method,
-    headers,
-    body,
-    credentials: "same-origin",
-  });
+  let resp;
+  try {
+    resp = await fetch(path, {
+      method,
+      headers,
+      body,
+      credentials: "same-origin",
+    });
+  } catch {
+    throw new ApiError(0, "NETWORK_ERROR", FRIENDLY_ERROR_MAP.NETWORK_ERROR, 0);
+  }
 
   const retryAfter = Number(resp.headers.get("Retry-After") || "0");
   let data = null;
@@ -306,7 +366,7 @@ async function apiRequest(path, options) {
 
   if (!resp.ok) {
     const code = (data && data.error_code) || `ERR_${resp.status}`;
-    const msg = (data && data.message) || "Không thể kết nối lúc này. Vui lòng thử lại sau.";
+    const msg = friendlyApiErrorMessage(resp.status, code, data && data.message);
     if (resp.status === 401 && !opts.skipAuthRedirect) {
       handleSessionExpired("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
     }
@@ -357,11 +417,41 @@ function showToast(title, message, category, targetTab) {
   }, 6000);
 }
 
-function closeModal() {
+function clearPairTimers() {
   for (const tid of state.pairTimers) {
     window.clearInterval(tid);
   }
   state.pairTimers = [];
+}
+
+function clearChildTimers() {
+  if (state.appsRefreshTimer) {
+    window.clearTimeout(state.appsRefreshTimer);
+    state.appsRefreshTimer = null;
+  }
+  state.appsRefreshing = false;
+  if (state.reportCooldownTimer) {
+    window.clearTimeout(state.reportCooldownTimer);
+    state.reportCooldownTimer = null;
+  }
+  state.reportRefreshing = false;
+  state.reportRefreshCooldownUntil = 0;
+  if (state.refreshDebounceTimer) {
+    window.clearTimeout(state.refreshDebounceTimer);
+    state.refreshDebounceTimer = null;
+  }
+  state.refreshDebounceForce = false;
+  state.refreshDebounceSilent = true;
+}
+
+function clearPolicySavedNotice() {
+  if (!state.policySavedNotice) return;
+  state.policySavedNotice = "";
+  document.querySelectorAll(".policy-saved-banner").forEach((node) => node.remove());
+}
+
+function closeModal() {
+  clearPairTimers();
   const backdrop = document.getElementById("modal-backdrop");
   if (backdrop) backdrop.classList.add("hidden");
   clearNode(document.getElementById("modal-body"));
@@ -583,13 +673,35 @@ function sanitizeUiText(raw) {
   return txt;
 }
 
+function matchesSelectedChild(msg) {
+  return msg == null || msg.child_id === undefined || msg.child_id === null || Number(msg.child_id) === Number(state.selectedChildId);
+}
+
+function scheduleRefresh(delayMs, opts) {
+  const options = opts && typeof opts === "object" ? opts : {};
+  const wait = typeof delayMs === "number" && delayMs >= 0 ? delayMs : 250;
+  if (options.force) state.refreshDebounceForce = true;
+  if (options.silent === false) state.refreshDebounceSilent = false;
+  if (state.refreshDebounceTimer) {
+    window.clearTimeout(state.refreshDebounceTimer);
+  }
+  state.refreshDebounceTimer = window.setTimeout(() => {
+    state.refreshDebounceTimer = null;
+    const force = state.refreshDebounceForce;
+    const silent = state.refreshDebounceSilent;
+    state.refreshDebounceForce = false;
+    state.refreshDebounceSilent = true;
+    refreshSelectedChildData(silent, { force });
+  }, wait);
+}
+
 function handleRealtimeEvent(msg) {
   const eventType = String(msg.event || "activity");
   const data = msg.data && typeof msg.data === "object" ? msg.data : {};
 
   // Background silent events (e.g. live usage update, policy sync ack, observed apps update) refresh silently
   if (eventType === "device_status_updated") {
-    if (Number(msg.child_id) === Number(state.selectedChildId)) {
+    if (matchesSelectedChild(msg)) {
       const devId = String(data.device_id || msg.device_id || "");
       const dev = state.devices.find((d) => String(d.device_id) === devId);
       if (dev) {
@@ -627,19 +739,29 @@ function handleRealtimeEvent(msg) {
     return;
   }
   if (eventType === "quota_updated") {
-    refreshSelectedChildData(true, { force: true });
+    if (matchesSelectedChild(msg)) {
+      scheduleRefresh(250, { force: true });
+    }
     return;
   }
   if (eventType === "device_apps_updated") {
-    state.appsRefreshing = false;
-    refreshChildAppsOnly();
+    if (matchesSelectedChild(msg)) {
+      if (state.appsRefreshTimer) {
+        window.clearTimeout(state.appsRefreshTimer);
+        state.appsRefreshTimer = null;
+      }
+      state.appsRefreshing = false;
+      refreshChildAppsOnly();
+    }
     return;
   }
   if (
     data.silent === true ||
     (eventType === "command_ack" && ["SYNC_POLICY", "REFRESH_APPS", "REFRESH_STATUS", "REWARD_TASK_CREATED"].includes(String(data.command_type || "").toUpperCase()))
   ) {
-    refreshSelectedChildData(true, { force: true });
+    if (matchesSelectedChild(msg)) {
+      scheduleRefresh(250, { force: true });
+    }
     return;
   }
 
@@ -678,19 +800,21 @@ function handleRealtimeEvent(msg) {
     targetTab = "overview";
   }
 
-  if (eventType === "reward_task_child_done" && data.task_id) {
-    const tid = Number(data.task_id);
-    const existing = state.rewardTasks.find((t) => Number(t.task_id) === tid);
-    if (existing) {
-      existing.status = "CHILD_DONE";
-      existing.child_done_at = ts;
-    }
-  } else if (eventType === "reward_task_completed" && data.task_id) {
-    const tid = Number(data.task_id);
-    const existing = state.rewardTasks.find((t) => Number(t.task_id) === tid);
-    if (existing) {
-      existing.status = "COMPLETED";
-      existing.completed_at = ts;
+  if (matchesSelectedChild(msg)) {
+    if (eventType === "reward_task_child_done" && data.task_id) {
+      const tid = Number(data.task_id);
+      const existing = state.rewardTasks.find((t) => Number(t.task_id) === tid);
+      if (existing) {
+        existing.status = "CHILD_DONE";
+        existing.child_done_at = ts;
+      }
+    } else if (eventType === "reward_task_completed" && data.task_id) {
+      const tid = Number(data.task_id);
+      const existing = state.rewardTasks.find((t) => Number(t.task_id) === tid);
+      if (existing) {
+        existing.status = "COMPLETED";
+        existing.completed_at = ts;
+      }
     }
   }
 
@@ -699,8 +823,8 @@ function handleRealtimeEvent(msg) {
   renderCurrentTab();
   if (["child_created", "child_updated", "child_deleted", "device_enrolled", "device_updated"].includes(eventType)) {
     loadChildrenAndData();
-  } else {
-    refreshSelectedChildData(true, { force: true });
+  } else if (matchesSelectedChild(msg)) {
+    scheduleRefresh(250, { force: true });
   }
 }
 
@@ -793,6 +917,9 @@ function switchTab(tabId) {
   let normalized = tabId;
   if (normalized === "devices") normalized = "settings";
   if (normalized === "security") normalized = "notifications";
+  if (state.activeTab !== normalized) {
+    state.policySavedNotice = "";
+  }
   state.activeTab = normalized;
   const tabMeta = ALL_TABS.find((t) => t.id === normalized);
   document.getElementById("page-title").textContent = tabMeta ? tabMeta.label : "Familio";
@@ -800,7 +927,7 @@ function switchTab(tabId) {
   renderCurrentTab();
   window.scrollTo({ top: 0, behavior: "instant" });
   if (state.user && state.selectedChildId && ["overview", "reports", "requests", "notifications"].includes(normalized)) {
-    refreshSelectedChildData(true, { force: true });
+    scheduleRefresh(150, { force: true });
   }
 }
 
@@ -853,10 +980,17 @@ async function refreshSelectedChildData(silent, opts) {
     if (force || !silent) {
       state.refreshQueued = true;
     }
-    return;
+    return true;
   }
   if (silent && !force && nowMs - state.lastRefreshAt < 2500) {
-    return;
+    return true;
+  }
+
+  if (state.refreshDebounceTimer) {
+    window.clearTimeout(state.refreshDebounceTimer);
+    state.refreshDebounceTimer = null;
+    state.refreshDebounceForce = false;
+    state.refreshDebounceSilent = true;
   }
 
   const cid = state.selectedChildId;
@@ -870,7 +1004,7 @@ async function refreshSelectedChildData(silent, opts) {
         apiRequest(`/api/v1/web/children/${cid}/reports?days=7`),
         apiRequest(`/api/v1/web/children/${cid}/tasks`),
       ]);
-      if (state.selectedChildId !== cid) return;
+      if (state.selectedChildId !== cid) return true;
       if (results[0].status === "fulfilled") state.devices = results[0].value.devices || [];
       if (results[1].status === "fulfilled") state.unlockRequests = results[1].value.unlock_requests || [];
       if (results[2].status === "fulfilled") state.reports = results[2].value;
@@ -878,7 +1012,7 @@ async function refreshSelectedChildData(silent, opts) {
       syncPauseCountdownTimer();
       renderNavigation();
       renderCurrentTab();
-      return;
+      return !results.every((r) => r.status === "rejected");
     }
 
     const results = await Promise.allSettled([
@@ -890,7 +1024,7 @@ async function refreshSelectedChildData(silent, opts) {
       apiRequest(`/api/v1/web/children/${cid}/tasks`),
       apiRequest(`/api/v1/web/children/${cid}/apps`),
     ]);
-    if (state.selectedChildId !== cid) return;
+    if (state.selectedChildId !== cid) return true;
     let firstErr = null;
     for (const r of results) {
       if (r.status === "rejected" && !firstErr) firstErr = r.reason;
@@ -913,14 +1047,16 @@ async function refreshSelectedChildData(silent, opts) {
     syncPauseCountdownTimer();
     renderNavigation();
     renderCurrentTab();
-    if (firstErr && !silent && firstErr.status !== 401 && results.every((r) => r.status === "rejected")) {
+    const allFailed = results.every((r) => r.status === "rejected");
+    if (firstErr && !silent && firstErr.status !== 401 && allFailed) {
       showToast("Không thể tải dữ liệu", firstErr.message || "Không thể kết nối lúc này. Vui lòng thử lại sau.", "security");
     }
+    return !allFailed;
   } finally {
     state.refreshInFlight = false;
     if (state.refreshQueued) {
       state.refreshQueued = false;
-      refreshSelectedChildData(true, { force: true });
+      scheduleRefresh(250, { force: true });
     }
   }
 }
@@ -976,20 +1112,23 @@ function renderOverview(container) {
     state.reports && typeof state.reports.is_weekend === "boolean"
       ? state.reports.is_weekend
       : fallbackDay === 0 || fallbackDay === 6;
-  const fallbackBaseMin =
+  const rawBaseMin =
     state.policy && state.policy.daily_quota_min
-      ? Number(isWeekend ? state.policy.daily_quota_min.weekend : state.policy.daily_quota_min.weekday) || 90
-      : 90;
-  const bonusSec = (state.reports && Number(state.reports.bonus_quota_sec)) || 0;
-  const quotaSec =
-    state.reports && Number(state.reports.effective_daily_quota_sec) > 0
-      ? Number(state.reports.effective_daily_quota_sec)
-      : Math.max(60, fallbackBaseMin * 60 + bonusSec);
+      ? (isWeekend ? state.policy.daily_quota_min.weekend : state.policy.daily_quota_min.weekday)
+      : null;
+  const parsedBaseMin = rawBaseMin !== null && rawBaseMin !== undefined && rawBaseMin !== "" ? Number(rawBaseMin) : NaN;
+  const fallbackBaseMin = Number.isFinite(parsedBaseMin) ? Math.max(0, parsedBaseMin) : 90;
+  const bonusSec = Math.max(0, (state.reports && Number(state.reports.bonus_quota_sec)) || 0);
+  const rawEffQuota = state.reports ? state.reports.effective_daily_quota_sec : null;
+  const parsedEffQuota = rawEffQuota !== null && rawEffQuota !== undefined && rawEffQuota !== "" ? Number(rawEffQuota) : NaN;
+  const quotaSec = Number.isFinite(parsedEffQuota)
+    ? Math.max(0, parsedEffQuota)
+    : Math.max(0, fallbackBaseMin * 60 + bonusSec);
   const remainSec =
     state.reports && typeof state.reports.remaining_sec === "number"
       ? Math.max(0, Number(state.reports.remaining_sec))
       : Math.max(0, quotaSec - todaySec);
-  const pct = Math.min(100, Math.round((todaySec / Math.max(60, quotaSec)) * 100));
+  const pct = quotaSec > 0 ? Math.min(100, Math.round((todaySec / quotaSec) * 100)) : (todaySec > 0 ? 100 : 0);
   const bonusMin = Math.round(bonusSec / 60);
   const quotaSubText =
     bonusMin > 0
@@ -1217,7 +1356,7 @@ function renderOverview(container) {
             body: { type: cmdType, payload: payload || {} },
           });
           showToast("Đã gửi yêu cầu", `"${labelVi}" đang được áp dụng trên máy bé.`, "activity");
-          await refreshSelectedChildData(true, { force: true });
+          scheduleRefresh(250, { force: true });
         }
       );
     };
@@ -1530,7 +1669,7 @@ function openRenameDeviceModal(dev) {
     "Đổi tên thiết bị",
     el("div", { className: "stack-sm" }, [
       el("div", { className: "field" }, [el("label", { text: "Tên gợi nhớ cho thiết bị" }), nameInput]),
-      dev.hostname ? el("p", { className: "hint", text: `Tên máy tính gốc (hostname): ${dev.hostname}` }) : null,
+      dev.hostname ? el("p", { className: "hint", text: `Tên máy tính gốc: ${dev.hostname}` }) : null,
     ]),
     [el("button", { type: "button", className: "btn btn-outline", text: "Hủy", onClick: closeModal }), saveBtn]
   );
@@ -1746,11 +1885,12 @@ function openEnrollModal() {
         copyBtn.classList.remove("hidden");
         genBtn.classList.add("hidden");
 
+        clearPairTimers();
         const expiresAt = Number(res.expires_at);
         const tickId = window.setInterval(() => {
           const left = Math.max(0, Math.ceil(expiresAt - Date.now() / 1000));
           if (left <= 0) {
-            window.clearInterval(tickId);
+            clearPairTimers();
             countdownEl.textContent = "Mã ghép đôi đã hết hạn. Bấm Tạo mã mới.";
             genBtn.textContent = "Tạo mã mới";
             genBtn.disabled = false;
@@ -1771,8 +1911,7 @@ function openEnrollModal() {
             const check = await apiRequest(`/api/v1/web/children/${targetChildId}/devices`);
             const devs = check.devices || [];
             if (devs.some((d) => !baseline.has(d.device_id))) {
-              for (const tid of state.pairTimers) window.clearInterval(tid);
-              state.pairTimers = [];
+              clearPairTimers();
               pickerWrap.classList.add("hidden");
               newChildWrap.classList.add("hidden");
               deviceDisplayWrap.classList.add("hidden");
@@ -1877,7 +2016,7 @@ function renderSchedule(container) {
   const ro = isReadOnly();
 
   if (state.policySavedNotice) {
-    container.appendChild(el("div", { className: "alert alert-success", text: state.policySavedNotice }));
+    container.appendChild(el("div", { className: "alert alert-success policy-saved-banner", text: state.policySavedNotice }));
   }
 
   // 1. Daily quota card
@@ -1888,6 +2027,7 @@ function renderSchedule(container) {
     value: String(draft.daily_quota_min.weekday ?? 90),
     disabled: ro,
     onInput: (e) => {
+      clearPolicySavedNotice();
       draft.daily_quota_min.weekday = Math.max(0, Math.min(1440, parseInt(e.target.value || "0", 10) || 0));
     },
   });
@@ -1898,6 +2038,7 @@ function renderSchedule(container) {
     value: String(draft.daily_quota_min.weekend ?? 150),
     disabled: ro,
     onInput: (e) => {
+      clearPolicySavedNotice();
       draft.daily_quota_min.weekend = Math.max(0, Math.min(1440, parseInt(e.target.value || "0", 10) || 0));
     },
   });
@@ -1946,6 +2087,7 @@ function renderSchedule(container) {
           disabled: ro,
           text: slotLabel(slotIdx),
           onClick: () => {
+            clearPolicySavedNotice();
             row[slotIdx] = row[slotIdx] === 1 ? 0 : 1;
             renderDaySlots();
           },
@@ -1956,6 +2098,7 @@ function renderSchedule(container) {
   renderDaySlots();
 
   const applyPreset = (fn) => {
+    clearPolicySavedNotice();
     fn(draft.weekly_schedule[state.selectedDay]);
     renderDaySlots();
   };
@@ -1991,6 +2134,7 @@ function renderSchedule(container) {
           className: "btn btn-secondary btn-sm",
           text: "Áp dụng T2–T6",
           onClick: () => {
+            clearPolicySavedNotice();
             const src = draft.weekly_schedule[state.selectedDay].slice();
             for (let d = 0; d < 5; d++) draft.weekly_schedule[d] = src.slice();
             showToast("Đã sao chép", "Đã áp dụng khung giờ này cho Thứ 2 đến Thứ 6.", "activity");
@@ -2029,6 +2173,7 @@ function renderSchedule(container) {
         value: unlimited ? "45" : String(grp.daily_limit_min),
         disabled: ro || unlimited,
         onInput: (e) => {
+          clearPolicySavedNotice();
           grp.daily_limit_min = Math.max(0, Math.min(1440, parseInt(e.target.value || "0", 10) || 0));
         },
       });
@@ -2037,7 +2182,9 @@ function renderSchedule(container) {
         checked: unlimited,
         disabled: ro,
         onChange: (e) => {
-          grp.daily_limit_min = e.target.checked ? null : Math.max(0, parseInt(minInput.value || "45", 10) || 45);
+          clearPolicySavedNotice();
+          const parsedLim = parseInt(minInput.value, 10);
+          grp.daily_limit_min = e.target.checked ? null : Math.max(0, Number.isFinite(parsedLim) ? parsedLim : 45);
           renderBudgets();
         },
       });
@@ -2047,6 +2194,7 @@ function renderSchedule(container) {
         placeholder: "Ví dụ: roblox, minecraft",
         disabled: ro,
         onInput: (e) => {
+          clearPolicySavedNotice();
           grp.apps = e.target.value
             .split(",")
             .map((s) => s.trim())
@@ -2064,6 +2212,7 @@ function renderSchedule(container) {
                   className: "btn btn-danger-soft btn-sm",
                   text: "Xóa",
                   onClick: () => {
+                    clearPolicySavedNotice();
                     draft.app_control.group_budgets.splice(idx, 1);
                     renderBudgets();
                   },
@@ -2095,10 +2244,12 @@ function renderSchedule(container) {
             onClick: () => {
               const gid = nameInp.value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
               if (!gid) return;
+              clearPolicySavedNotice();
+              const parsedLim = parseInt(limInp.value, 10);
               draft.app_control.group_budgets.push({
                 group_id: gid,
                 apps: [],
-                daily_limit_min: unlimCb.checked ? null : Math.max(0, parseInt(limInp.value || "45", 10) || 45),
+                daily_limit_min: unlimCb.checked ? null : Math.max(0, Number.isFinite(parsedLim) ? parsedLim : 45),
                 kill_on_lock: gid === "games" || gid === "tro_choi",
               });
               closeModal();
@@ -2248,6 +2399,7 @@ function renderFilters(container) {
         className: `seg-btn${state.filterSubTab === "web" ? " active" : ""}`,
         text: "Trang web",
         onClick: () => {
+          state.policySavedNotice = "";
           state.filterSubTab = "web";
           renderCurrentTab();
         },
@@ -2257,6 +2409,7 @@ function renderFilters(container) {
         className: `seg-btn${state.filterSubTab === "apps" ? " active" : ""}`,
         text: "Ứng dụng",
         onClick: () => {
+          state.policySavedNotice = "";
           state.filterSubTab = "apps";
           renderCurrentTab();
         },
@@ -2265,7 +2418,7 @@ function renderFilters(container) {
   );
 
   if (state.policySavedNotice) {
-    container.appendChild(el("div", { className: "alert alert-success", text: state.policySavedNotice }));
+    container.appendChild(el("div", { className: "alert alert-success policy-saved-banner", text: state.policySavedNotice }));
   }
 
   if (state.filterSubTab === "web") {
@@ -2274,6 +2427,7 @@ function renderFilters(container) {
       checked: dc.enforce_safesearch !== false,
       disabled: ro,
       onChange: (e) => {
+        clearPolicySavedNotice();
         dc.enforce_safesearch = e.target.checked;
       },
     });
@@ -2288,6 +2442,7 @@ function renderFilters(container) {
           checked,
           disabled: ro,
           onChange: (e) => {
+            clearPolicySavedNotice();
             const set = new Set(dc.blocked_categories);
             if (e.target.checked) set.add(cat.key);
             else set.delete(cat.key);
@@ -2304,6 +2459,7 @@ function renderFilters(container) {
       placeholder: "tiktok.com\nfacebook.com",
       value: dc.blocked_domains.join("\n"),
       onInput: (e) => {
+        clearPolicySavedNotice();
         dc.blocked_domains = e.target.value
           .split(/[\n,]/)
           .map((s) => s.trim().toLowerCase())
@@ -2317,6 +2473,7 @@ function renderFilters(container) {
       placeholder: "khanacademy.org\nhcmus.edu.vn",
       value: dc.allowed_domains.join("\n"),
       onInput: (e) => {
+        clearPolicySavedNotice();
         dc.allowed_domains = e.target.value
           .split(/[\n,]/)
           .map((s) => s.trim().toLowerCase())
@@ -2406,11 +2563,19 @@ function renderFilters(container) {
       try {
         await apiRequest(`/api/v1/web/children/${state.selectedChildId}/apps/refresh`, { method: "POST" });
         showToast("Đang cập nhật danh sách", "Đã yêu cầu máy bé gửi danh sách ứng dụng mới nhất.", "activity");
-        window.setTimeout(() => {
+        if (state.appsRefreshTimer) {
+          window.clearTimeout(state.appsRefreshTimer);
+        }
+        state.appsRefreshTimer = window.setTimeout(() => {
+          state.appsRefreshTimer = null;
           state.appsRefreshing = false;
-          refreshSelectedChildData(true);
+          if (state.user) refreshSelectedChildData(true);
         }, 1800);
       } catch (err) {
+        if (state.appsRefreshTimer) {
+          window.clearTimeout(state.appsRefreshTimer);
+          state.appsRefreshTimer = null;
+        }
         state.appsRefreshing = false;
         showToast("Không thể làm mới", err.message, "security");
         renderCurrentTab();
@@ -2425,6 +2590,7 @@ function renderFilters(container) {
     for (const app of appItems) {
       const toggleInput = el("input", {
         type: "checkbox",
+        className: "switch-input",
         checked: app.blocked,
         disabled: ro,
         "aria-label": `Chặn ${app.display_name}`,
@@ -2599,12 +2765,16 @@ async function handleManualReportRefresh(cid) {
   renderCurrentTab();
   try {
     if (!isReadOnly()) {
-      await apiRequest(`/api/v1/web/children/${cid}/refresh`, { method: "POST" }).catch(() => null);
+      await apiRequest(`/api/v1/web/children/${cid}/refresh`, { method: "POST" });
     }
-    await refreshSelectedChildData(true, { force: true });
-    showToast("Đã cập nhật", "Đã cập nhật số liệu mới nhất.", "activity");
+    const ok = await refreshSelectedChildData(true, { force: true });
+    if (ok === false) {
+      showToast("Chưa thể cập nhật", "Không thể làm mới số liệu lúc này. Vui lòng thử lại.", "warning");
+    } else {
+      showToast("Đã cập nhật", "Đã cập nhật số liệu mới nhất.", "activity");
+    }
   } catch (err) {
-    showToast("Chưa thể cập nhật", err.message || "Không thể kết nối lúc này. Vui lòng thử lại sau.", "warning");
+    showToast("Chưa thể cập nhật", "Không thể làm mới số liệu lúc này. Vui lòng thử lại.", "warning");
   } finally {
     state.reportRefreshing = false;
     state.reportRefreshCooldownUntil = Date.now() + 2500;
@@ -2908,8 +3078,10 @@ function renderSettings(container) {
                       className: "btn btn-secondary btn-sm",
                       text: "Chọn xem",
                       onClick: () => {
+                        clearChildTimers();
                         state.selectedChildId = c.child_id;
                         state.policyDraft = null;
+                        state.policySavedNotice = "";
                         renderChildSelector();
                         refreshSelectedChildData(false);
                       },
@@ -3061,9 +3233,10 @@ function renderSettings(container) {
   }
 
   // 5. Tài khoản & Đăng xuất
+  const accountTitle = isReadOnly() ? "Tài khoản của bé" : "Tài khoản phụ huynh";
   container.appendChild(
     el("section", { className: "card stack-sm" }, [
-      el("h3", { className: "card-title", style: { margin: "0" }, text: "Tài khoản phụ huynh" }),
+      el("h3", { className: "card-title", style: { margin: "0" }, text: accountTitle }),
       el("div", {
         className: "item-meta",
         text: `${state.user ? state.user.full_name : ""} (${state.user ? state.user.email : ""})`,
@@ -3146,10 +3319,12 @@ function showShellScreen() {
 function handleSessionExpired(message) {
   state.user = null;
   state.csrfToken = "";
+  state.policySavedNotice = "";
   if (state.pauseTickTimer) {
     window.clearInterval(state.pauseTickTimer);
     state.pauseTickTimer = null;
   }
+  clearChildTimers();
   closeModal();
   showLoginScreen(message);
 }
@@ -3207,6 +3382,7 @@ async function bootstrap() {
   document.getElementById("child-selector").addEventListener("change", (ev) => {
     const nextId = Number(ev.target.value);
     if (nextId && nextId !== state.selectedChildId) {
+      clearChildTimers();
       state.selectedChildId = nextId;
       state.policyDraft = null;
       state.policySavedNotice = "";

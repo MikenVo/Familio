@@ -16,8 +16,14 @@ from typing import Any
 
 from fastapi import Cookie, Header, HTTPException, Request
 
-from database import get_connection
-from seed import hash_password_scrypt
+try:
+    from crypto_utils import decrypt_secret, encrypt_secret, hash_session_id, is_hashed_session_id
+    from database import get_connection
+    from seed import hash_password_scrypt
+except ImportError:
+    from server.crypto_utils import decrypt_secret, encrypt_secret, hash_session_id, is_hashed_session_id
+    from server.database import get_connection
+    from server.seed import hash_password_scrypt
 
 SESSION_TTL_SEC = 12 * 3600  # 12 giờ
 MAX_FAILED_ATTEMPTS = 5
@@ -96,10 +102,12 @@ def clear_login_failures(key: str) -> None:
 
 
 def create_web_session(parent_id: int) -> tuple[str, str, int]:
-    """Tạo session_id, csrf_token và lưu vào SQLite (hạn 12 giờ)."""
+    """Tạo session_id (lưu SHA-256 hash trong DB), csrf_token (mã hóa AES-256-GCM trong DB) hạn 12 giờ."""
     now = int(time.time())
-    session_id = secrets.token_urlsafe(32)
+    raw_session_id = secrets.token_urlsafe(32)
+    session_id_hash = hash_session_id(raw_session_id)
     csrf_token = secrets.token_urlsafe(24)
+    encrypted_csrf = encrypt_secret(csrf_token)
     expires_at = now + SESSION_TTL_SEC
     with get_connection() as conn:
         conn.execute(
@@ -107,15 +115,64 @@ def create_web_session(parent_id: int) -> tuple[str, str, int]:
             INSERT INTO web_sessions (session_id, parent_id, csrf_token, expires_at, revoked, created_at)
             VALUES (?, ?, ?, ?, 0, ?)
             """,
-            (session_id, parent_id, csrf_token, expires_at, now),
+            (session_id_hash, parent_id, encrypted_csrf, expires_at, now),
         )
-    return session_id, csrf_token, expires_at
+    return raw_session_id, csrf_token, expires_at
 
 
 def revoke_web_session(session_id: str) -> None:
-    """Hủy phiên phía máy chủ khi đăng xuất."""
+    """Hủy phiên phía máy chủ khi đăng xuất (chấp nhận cả session_id gốc lẫn bản băm SHA-256)."""
+    sid_hash = session_id if is_hashed_session_id(session_id) else hash_session_id(session_id)
     with get_connection() as conn:
-        conn.execute("UPDATE web_sessions SET revoked = 1 WHERE session_id = ?", (session_id,))
+        conn.execute(
+            "UPDATE web_sessions SET revoked = 1 WHERE session_id = ? OR session_id = ?",
+            (sid_hash, session_id),
+        )
+
+
+def revoke_other_sessions(parent_id: int, current_session_id: str) -> None:
+    """Hủy toàn bộ phiên đăng nhập khác của tài khoản, giữ lại phiên hiện tại."""
+    sid_hash = current_session_id if is_hashed_session_id(current_session_id) else hash_session_id(current_session_id)
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE web_sessions SET revoked = 1 WHERE parent_id = ? AND session_id != ? AND session_id != ?",
+            (int(parent_id), sid_hash, current_session_id),
+        )
+
+
+def lookup_web_session(raw_session_id: str) -> dict[str, Any] | None:
+    """Tra cứu phiên hợp lệ theo SHA-256(raw_session_id) (có fallback tương thích ngược phiên chưa băm)."""
+    if not raw_session_id:
+        return None
+    sid_hash = hash_session_id(raw_session_id)
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT ws.session_id, ws.csrf_token, ws.expires_at, ws.revoked,
+                   p.parent_id, p.email, p.full_name, p.role, p.linked_child_id
+            FROM web_sessions ws
+            JOIN parents p ON ws.parent_id = p.parent_id
+            WHERE ws.session_id = ?
+            """,
+            (sid_hash,),
+        ).fetchone()
+        if row is None and raw_session_id != sid_hash:
+            row = conn.execute(
+                """
+                SELECT ws.session_id, ws.csrf_token, ws.expires_at, ws.revoked,
+                       p.parent_id, p.email, p.full_name, p.role, p.linked_child_id
+                FROM web_sessions ws
+                JOIN parents p ON ws.parent_id = p.parent_id
+                WHERE ws.session_id = ?
+                """,
+                (raw_session_id,),
+            ).fetchone()
+    if row is None:
+        return None
+    data = dict(row)
+    data["csrf_token"] = decrypt_secret(str(data["csrf_token"]))
+    data["session_id_hash"] = str(data["session_id"])
+    return data
 
 
 def get_current_parent(
@@ -134,32 +191,22 @@ def get_current_parent(
             detail={"error_code": "UNAUTHORIZED", "message": "Chưa đăng nhập"},
         )
     now = int(time.time())
-    with get_connection() as conn:
-        row = conn.execute(
-            """
-            SELECT ws.session_id, ws.csrf_token, ws.expires_at, ws.revoked,
-                   p.parent_id, p.email, p.full_name, p.role, p.linked_child_id
-            FROM web_sessions ws
-            JOIN parents p ON ws.parent_id = p.parent_id
-            WHERE ws.session_id = ?
-            """,
-            (ogk_session,),
-        ).fetchone()
+    session_data = lookup_web_session(ogk_session)
 
-    if row is None or row["revoked"] != 0 or row["expires_at"] < now:
+    if session_data is None or session_data["revoked"] != 0 or int(session_data["expires_at"]) < now:
         raise HTTPException(
             status_code=401,
             detail={"error_code": "SESSION_EXPIRED", "message": "Phiên đăng nhập không hợp lệ hoặc đã hết hạn"},
         )
 
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-        if not x_csrf_token or not hmac.compare_digest(x_csrf_token, row["csrf_token"]):
+        if not x_csrf_token or not hmac.compare_digest(x_csrf_token, str(session_data["csrf_token"])):
             raise HTTPException(
                 status_code=403,
                 detail={"error_code": "CSRF_INVALID", "message": "Thiếu hoặc sai X-CSRF-Token"},
             )
 
-    return dict(row)
+    return session_data
 
 
 def require_parent_or_admin(parent: dict[str, Any]) -> None:

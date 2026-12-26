@@ -204,7 +204,8 @@ class SystemAudioController:
             if vol is None:
                 return False
             return bool(vol.GetMute())
-        except Exception:
+        except Exception as exc:
+            logger.warning("[AUDIO] Không thể đọc trạng thái tắt tiếng hệ thống (get_mute): %s", exc)
             return False
         finally:
             if co_initialized:
@@ -243,7 +244,8 @@ class SystemAudioController:
                 return False
             vol.SetMute(1 if target else 0, None)
             return True
-        except Exception:
+        except Exception as exc:
+            logger.warning("[AUDIO] Không thể đặt trạng thái tắt tiếng hệ thống (set_mute=%s): %s", target, exc)
             return False
         finally:
             if co_initialized:
@@ -351,14 +353,15 @@ class IpcDelegatedAudioController(SystemAudioController):
                 timeout=self.command_timeout_sec,
             )
             return resp if isinstance(resp, dict) else None
-        except Exception:
+        except Exception as exc:
+            logger.warning("[AUDIO IPC] Không thể gửi lệnh '%s' sang Tray UI: %s", action, exc)
             return None
 
     def on_lock_enter(self) -> bool:
         if not self.enabled:
             return self.was_muted_before_lock
         if self._should_delegate_via_ipc():
-            resp = self._safe_send_ipc_audio_command("audio_mute", {})
+            resp = self._safe_send_ipc_audio_command("audio_mute", {"send_media_stop": True})
             if (
                 resp is not None
                 and resp.get("ok") is True
@@ -374,7 +377,7 @@ class IpcDelegatedAudioController(SystemAudioController):
         if not self.enabled:
             return
         if self._should_delegate_via_ipc():
-            self._safe_send_ipc_audio_command("audio_mute", {})
+            self._safe_send_ipc_audio_command("audio_mute", {"send_media_stop": True})
             self.set_mute_history.append(True)
             return
         super().enforce_locked_silence()
@@ -733,9 +736,11 @@ class ScreenTimeEnforcer:
         self.grace_period_sec: int = 60
         self.schedule_grace_sec: int = 3
         self.idle_timeout_sec: int = 300
+        self.offline_fail_open_days: int = 4
         self.clock_tamper_detected: bool = False
         self._prev_wall_ts: float | None = None
         self._prev_wall_mono: float | None = None
+        self._tamper_wall_offset_sec: float = 0.0
         self.schedule_7x48: list[list[int]] = build_default_schedule_7x48(1)
         self.reload_policy()
 
@@ -970,6 +975,16 @@ class ScreenTimeEnforcer:
             # Ngoài khung giờ cho phép phải khóa trong vòng <= 5 giây theo đặc tả F1
             self.schedule_grace_sec = min(self.grace_period_sec, 3)
         self.idle_timeout_sec = max(1, int(active_policy.get("idle_timeout_sec", 300)))
+        if (
+            "offline_fail_open_days" in active_policy
+            and active_policy["offline_fail_open_days"] is not None
+        ):
+            try:
+                self.offline_fail_open_days = max(
+                    1, min(30, int(active_policy["offline_fail_open_days"]))
+                )
+            except (TypeError, ValueError):
+                pass
 
         if (
             "lock_duration_sec" in active_policy
@@ -1034,15 +1049,24 @@ class ScreenTimeEnforcer:
         quota_sec = self._resolve_daily_quota_sec(dt)
         return max(0, quota_sec - self.quota_used_sec)
 
-    @staticmethod
-    def _evaluate_fail_open(now_utc_ts: int, last_server_contact_ts: int) -> bool:
+    def _evaluate_fail_open(self, now_utc_ts: int, last_server_contact_ts: int) -> bool:
         """
         Kiểm tra điều kiện Fail-Open:
-        Nếu last_server_contact_ts > 0 và mất kết nối quá 4 ngày (345,600 giây) -> True.
+        Nếu last_server_contact_ts > 0 và mất kết nối quá `offline_fail_open_days` ngày
+        (mặc định 4 ngày = 345,600 giây) -> True.
         """
         if last_server_contact_ts <= 0:
             return False
-        return (now_utc_ts - last_server_contact_ts) > FAIL_OPEN_THRESHOLD_SEC
+        threshold_sec = max(1, int(getattr(self, "offline_fail_open_days", 4))) * 86400
+        return (now_utc_ts - last_server_contact_ts) > threshold_sec
+
+    def sync_trusted_wall_clock(self, server_time_ts: int) -> None:
+        """
+        Đặt lại độ lệch chống chỉnh đồng hồ tiến sau khi đồng bộ thành công giờ chuẩn từ Server.
+        """
+        self._tamper_wall_offset_sec = 0.0
+        self._prev_wall_ts = float(int(server_time_ts))
+        self._prev_wall_mono = float(self.monotonic_fn())
 
     def _get_device_identity(self) -> tuple[str, int]:
         """Lấy (device_id, child_id) từ device_config (không giải mã DPAPI) hoặc dùng định danh mặc định."""
@@ -1131,7 +1155,12 @@ class ScreenTimeEnforcer:
         }
 
         unlocked_now = False
-        if self.lock_active and not quota_exceeded and allowed_by_schedule:
+        if (
+            self.lock_active
+            and not getattr(self, "_manual_lock_active", False)
+            and not quota_exceeded
+            and allowed_by_schedule
+        ):
             self._exit_lock_and_restore_audio(
                 now_utc_ts=now_utc_ts,
                 unlock_reason="add_time",
@@ -1198,6 +1227,15 @@ class ScreenTimeEnforcer:
                     "[LOCK] lock_workstation_fn() trả về False cho lệnh LOCK (reason=%s).",
                     clean_reason,
                 )
+
+        if is_safe or workstation_locked:
+            now_utc_ts = int(_to_utc7_datetime(self.wall_time_fn()).timestamp())
+            self._enqueue_enforcer_event(
+                now_utc_ts=now_utc_ts,
+                event_type="locked",
+                subject="manual_lock",
+                duration_sec=self.quota_used_sec,
+            )
 
         self.persist_state()
         if self.on_lock is not None:
@@ -1287,7 +1325,10 @@ class ScreenTimeEnforcer:
         wall_dt = _to_utc7_datetime(self.wall_time_fn())
         now_utc_ts = int(wall_dt.timestamp())
         clean_ts = max(0, int(pause_until_ts))
-        self.pause_until = clean_ts if clean_ts > now_utc_ts else 0
+        effective_ts = clean_ts if clean_ts > now_utc_ts else 0
+        if effective_ts == self.pause_until:
+            return
+        self.pause_until = effective_ts
         if self.pause_until > now_utc_ts:
             self._grace_start_mono = None
             self._grace_reason = None
@@ -1476,25 +1517,8 @@ class ScreenTimeEnforcer:
         self.prev_mono = now_mono
         delta = max(0.0, raw_delta)
 
-        wall_dt = _to_utc7_datetime(self.wall_time_fn())
-        today_str = wall_dt.strftime("%Y-%m-%d")
-        now_utc_ts = int(wall_dt.timestamp())
-        weekday, slot = get_schedule_slot(wall_dt)
-
-        # Phát hiện lùi đồng hồ cục bộ (> 120 giây) ngay cả khi chưa tới chu kỳ Heartbeat
-        if self._prev_wall_ts is not None and self._prev_wall_mono is not None:
-            wall_step = float(now_utc_ts) - self._prev_wall_ts
-            mono_step_raw = max(0.0, now_mono - self._prev_wall_mono)
-            if (wall_step - mono_step_raw) < -120.0:
-                self.clock_tamper_detected = True
-                self._enqueue_enforcer_event(
-                    now_utc_ts=max(int(self._prev_wall_ts), now_utc_ts),
-                    event_type="quota_warning",
-                    subject="clock_tamper_rollback",
-                    duration_sec=self.quota_used_sec,
-                )
-        self._prev_wall_ts = float(now_utc_ts)
-        self._prev_wall_mono = now_mono
+        raw_wall_dt = _to_utc7_datetime(self.wall_time_fn())
+        raw_now_utc_ts = int(raw_wall_dt.timestamp())
 
         is_locked = bool(self.is_locked_fn())
         raw_idle = self.idle_sec_fn()
@@ -1502,6 +1526,60 @@ class ScreenTimeEnforcer:
         is_sleep_jump = delta > self.max_delta_sec
         is_idle = (raw_idle is not None) and (idle_sec >= float(self.idle_timeout_sec))
         monotonic_step = 0.0 if is_sleep_jump else delta
+
+        # Phát hiện chỉnh lùi hoặc chỉnh tiến đồng hồ cục bộ (> ±120 giây) ngay cả khi ngoại tuyến
+        if self._prev_wall_ts is not None and self._prev_wall_mono is not None:
+            wall_step = float(raw_now_utc_ts) - self._prev_wall_ts
+            mono_step_raw = max(0.0, now_mono - self._prev_wall_mono)
+            jump_diff = wall_step - mono_step_raw
+            if jump_diff < -120.0:
+                self.clock_tamper_detected = True
+                if self._tamper_wall_offset_sec > 0.0:
+                    # Nếu đồng hồ được chỉnh lùi lại gần giờ thực sau cú nhảy tiến trước đó -> giảm bù tương ứng
+                    self._tamper_wall_offset_sec = max(
+                        0.0, self._tamper_wall_offset_sec + jump_diff
+                    )
+                self._enqueue_enforcer_event(
+                    now_utc_ts=max(int(self._prev_wall_ts), raw_now_utc_ts),
+                    event_type="quota_warning",
+                    subject="clock_tamper_rollback",
+                    duration_sec=self.quota_used_sec,
+                )
+            elif not is_sleep_jump and jump_diff > 120.0:
+                self.clock_tamper_detected = True
+                self._tamper_wall_offset_sec += jump_diff
+                effective_ts_now = max(
+                    0, int(round(raw_now_utc_ts - self._tamper_wall_offset_sec))
+                )
+                logger.warning(
+                    "[CHỐNG CHỈNH ĐỒNG HỒ] Phát hiện đồng hồ hệ thống nhảy tiến bất thường +%ds "
+                    "(tổng độ lệch bỏ qua=%.0fs) -> giữ nguyên ngày hạn mức %s.",
+                    int(round(jump_diff)),
+                    self._tamper_wall_offset_sec,
+                    self.quota_date,
+                )
+                self._enqueue_enforcer_event(
+                    now_utc_ts=effective_ts_now,
+                    event_type="quota_warning",
+                    subject="clock_tamper_forward",
+                    duration_sec=self.quota_used_sec,
+                )
+        self._prev_wall_ts = float(raw_now_utc_ts)
+        self._prev_wall_mono = now_mono
+
+        effective_now_utc_ts = (
+            max(0, int(round(raw_now_utc_ts - self._tamper_wall_offset_sec)))
+            if self._tamper_wall_offset_sec > 0.0
+            else raw_now_utc_ts
+        )
+        wall_dt = (
+            _to_utc7_datetime(effective_now_utc_ts)
+            if self._tamper_wall_offset_sec > 0.0
+            else raw_wall_dt
+        )
+        today_str = wall_dt.strftime("%Y-%m-%d")
+        now_utc_ts = effective_now_utc_ts
+        weekday, slot = get_schedule_slot(wall_dt)
 
         state_changed_should_persist = False
         day_rolled_over = False
@@ -1512,8 +1590,8 @@ class ScreenTimeEnforcer:
         warnings_this_tick: list[int] = []
         events_this_tick: list[dict[str, Any]] = []
 
-        # 1. Kiểm tra qua ngày mới theo giờ hệ thống UTC+7 (M6: chỉ reset khi tiến sang ngày lớn hơn,
-        #    bỏ qua nếu người dùng chỉnh lùi ngày đồng hồ Windows)
+        # 1. Kiểm tra qua ngày mới theo giờ hệ thống UTC+7 đã khử nhảy tiến bất thường
+        #    (M6: chỉ reset khi tiến sang ngày lớn hơn một cách tự nhiên)
         if today_str > self.quota_date:
             if self.lock_active and self.lock_duration_sec is not None:
                 self.quota_date = today_str
@@ -1535,7 +1613,7 @@ class ScreenTimeEnforcer:
                     state_changed_should_persist = True
                     day_rolled_over = True
 
-        # 2. Kiểm tra trạng thái mất kết nối Server quá 4 ngày (Fail-Open)
+        # 2. Kiểm tra trạng thái mất kết nối Server quá ngưỡng Fail-Open (theo offline_fail_open_days)
         sync_state = self.storage.get_sync_state()
         last_contact_ts = int(sync_state.get("last_server_contact_ts") or 0)
         new_fail_open = self._evaluate_fail_open(
@@ -1565,7 +1643,7 @@ class ScreenTimeEnforcer:
         # 2.5. Kiểm tra chế độ Tạm nghỉ (F4 Bonus: tạm dừng khóa máy & đếm quota tới pause_until, tự hết hạn)
         pause_active = False
         if self.pause_until > 0:
-            if now_utc_ts >= self.pause_until:
+            if raw_now_utc_ts >= self.pause_until:
                 self.pause_until = 0
                 state_changed_should_persist = True
             else:
@@ -1816,7 +1894,7 @@ class ScreenTimeEnforcer:
             "fail_open_active": self.fail_open_active,
             "pause_active": pause_active,
             "pause_until": self.pause_until,
-            "pause_remaining_sec": max(0, self.pause_until - now_utc_ts) if pause_active else 0,
+            "pause_remaining_sec": max(0, self.pause_until - raw_now_utc_ts) if pause_active else 0,
             "in_grace_period": self.in_grace_period,
             "grace_remaining_sec": grace_remaining_sec,
             "lock_active": self.lock_active,

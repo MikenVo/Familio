@@ -745,8 +745,9 @@ class AuthManager:
         self._stop_event: threading.Event | None = stop_event
         self.last_retry_after_sec: float | None = None
 
-        # Lock đồng bộ cho luồng refresh token (Double-Checked Locking)
+        # Lock đồng bộ cho luồng refresh token (Double-Checked Locking) và lazy HTTP client
         self._refresh_lock = threading.Lock()
+        self._client_lock = threading.Lock()
 
         # Trạng thái giữ trên RAM
         self._access_token: str | None = None
@@ -821,23 +822,29 @@ class AuthManager:
         )
 
     def _get_client(self) -> PinnedHttpxClient:
-        """Khởi tạo lười (lazy-init) hoặc trả về `PinnedHttpxClient` đã ghim Root CA."""
-        if self._client is None:
-            self._client = create_httpx_client(
-                cert_path=self._cert_path,
-                pin_path=self._pin_path,
-                expected_sha256=self._expected_sha256,
-                ssl_context=self._ssl_context,
-                timeout=self._timeout,
-            )
-            self._owns_client = True
-        return self._client
+        """Khởi tạo lười (lazy-init) hoặc trả về `PinnedHttpxClient` đã ghim Root CA (an toàn đa luồng)."""
+        client = self._client
+        if client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._client = create_httpx_client(
+                        cert_path=self._cert_path,
+                        pin_path=self._pin_path,
+                        expected_sha256=self._expected_sha256,
+                        ssl_context=self._ssl_context,
+                        timeout=self._timeout,
+                    )
+                    self._owns_client = True
+                client = self._client
+        return client
 
     def close(self) -> None:
         """Đóng HTTP client nếu do AuthManager tự khởi tạo."""
-        if self._owns_client and self._client is not None:
-            self._client.close()
-            self._client = None
+        with self._client_lock:
+            if self._owns_client and self._client is not None:
+                client = self._client
+                self._client = None
+                client.close()
 
     def __enter__(self) -> AuthManager:
         return self

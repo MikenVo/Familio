@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -93,6 +94,17 @@ ALLOWED_ACTIONS: frozenset[str] = frozenset({
     "tray_heartbeat",
     "enroll",
     "verify_parent_password",
+})
+
+# Các hành động IPC có gọi HTTPS đồng bộ lên Server — được chuyển sang ThreadPoolExecutor riêng
+# để không bao giờ chặn luồng đọc IPC xử lý get_status / ping / report_activity.
+_SLOW_IPC_ACTIONS: frozenset[str] = frozenset({
+    "enroll",
+    "verify_parent_password",
+    "get_audit_logs",
+    "get_reward_tasks",
+    "mark_reward_task_done",
+    "complete_reward_task",
 })
 
 # Tập các hành động đặc quyền bị nghiêm cấm từ phía Tray UI -> trả mã lỗi FORBIDDEN
@@ -515,6 +527,7 @@ class IpcPipeServer:
         self._accept_thread: threading.Thread | None = None
         self._tcp_sock: socket.socket | None = None
         self._tcp_accept_thread: threading.Thread | None = None
+        self._slow_executor: ThreadPoolExecutor | None = None
         self._sessions: dict[str, _ClientSession] = {}
         self._pending_commands: dict[str, _PendingCommand] = {}
         self._pending_events: list[tuple[float, bytes]] = []
@@ -736,6 +749,10 @@ class IpcPipeServer:
                 raise
 
             self._running = True
+            self._slow_executor = ThreadPoolExecutor(
+                max_workers=4,
+                thread_name_prefix="FamilioIpcSlow",
+            )
             pipe_leaf = self.pipe_name.rsplit("\\", 1)[-1]
             self._accept_thread = threading.Thread(
                 target=self._accept_loop,
@@ -786,8 +803,16 @@ class IpcPipeServer:
             accept_thread = self._accept_thread
             tcp_sock = self._tcp_sock
             tcp_accept_thread = self._tcp_accept_thread
+            slow_executor = self._slow_executor
+            self._slow_executor = None
             sessions_snapshot = list(self._sessions.values())
             pending_snapshot = list(self._pending_commands.values())
+
+        if slow_executor is not None:
+            try:
+                slow_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                logger.warning("Lỗi khi đóng ThreadPoolExecutor IPC: %s", exc)
 
         if tcp_sock is not None:
             try:
@@ -1107,11 +1132,9 @@ class IpcPipeServer:
                     if not raw_line.strip():
                         continue
 
-                    response_obj = self._process_raw_line(raw_line)
-                    if response_obj is not None:
-                        if not self._send_json(session, response_obj):
-                            should_close_session = True
-                            break
+                    if not self._dispatch_raw_line_for_session(session, raw_line):
+                        should_close_session = True
+                        break
 
                 if should_close_session:
                     break
@@ -1350,11 +1373,9 @@ class IpcPipeServer:
                     if not raw_line.strip():
                         continue
 
-                    response_obj = self._process_raw_line(raw_line)
-                    if response_obj is not None:
-                        if not self._send_json(session, response_obj):
-                            should_close_session = True
-                            break
+                    if not self._dispatch_raw_line_for_session(session, raw_line):
+                        should_close_session = True
+                        break
 
                 if should_close_session:
                     break
@@ -1396,6 +1417,77 @@ class IpcPipeServer:
     # -------------------------------------------------------------------------
     # Phân tích & Điều phối bản tin NDJSON theo Hợp đồng 2
     # -------------------------------------------------------------------------
+
+    def _dispatch_raw_line_for_session(
+        self,
+        session: _ClientSession,
+        raw_line: bytes,
+    ) -> bool:
+        """
+        Giải mã một dòng NDJSON và gửi phản hồi cho `session`:
+        - Các hành động mạng chậm (`_SLOW_IPC_ACTIONS`) được đẩy sang `_slow_executor` (4 luồng)
+          để không bao giờ chặn vòng lặp đọc các lệnh nhanh như `get_status`, `ping`, `report_activity`.
+        - Mọi lệnh ghi lại trên `session` đều đồng bộ hóa qua `session.write_lock` trong `_write_session_bytes`.
+        Trả về False nếu kênh ghi đã lỗi và cần đóng phiên, ngược lại True.
+        """
+        if len(raw_line) > self.max_message_bytes:
+            return self._send_json(
+                session,
+                _build_error_response(
+                    None,
+                    ERR_INVALID_JSON,
+                    f"Bản tin vượt quá giới hạn tối đa {self.max_message_bytes} byte (64 KB).",
+                ),
+            )
+
+        try:
+            text = raw_line.decode("utf-8")
+        except UnicodeDecodeError:
+            return self._send_json(
+                session,
+                _build_error_response(
+                    None,
+                    ERR_INVALID_JSON,
+                    "Bản tin không đúng mã hóa UTF-8.",
+                ),
+            )
+
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return self._send_json(
+                session,
+                _build_error_response(
+                    None,
+                    ERR_INVALID_JSON,
+                    "Bản tin sai cú pháp JSON.",
+                ),
+            )
+
+        executor = self._slow_executor
+        if (
+            executor is not None
+            and isinstance(parsed, dict)
+            and str(parsed.get("kind") or "").strip() == "request"
+            and str(parsed.get("action") or "").strip() in _SLOW_IPC_ACTIONS
+        ):
+            def _run_slow_request() -> None:
+                if session.closed.is_set() or self._stop_threading_event.is_set():
+                    return
+                resp = self.handle_message_dict(parsed)
+                if resp is not None and not session.closed.is_set():
+                    self._send_json(session, resp)
+
+            try:
+                executor.submit(_run_slow_request)
+                return True
+            except RuntimeError:
+                return False
+
+        response_obj = self.handle_message_dict(parsed)
+        if response_obj is not None:
+            return self._send_json(session, response_obj)
+        return True
 
     def _process_raw_line(self, raw_line: bytes) -> dict[str, Any] | None:
         """Giải mã UTF-8 + JSON một dòng NDJSON và điều phối xử lý."""
@@ -1610,10 +1702,14 @@ class IpcPipeServer:
         sync_state: dict[str, Any] = (
             self.storage.get_sync_state() if self.storage is not None else {}
         )
-        dev_cfg: dict[str, Any] | None = (
-            self.storage.get_device_config() if self.storage is not None else None
-        )
-        paired: bool = bool(dev_cfg is not None and not dev_cfg.get("is_revoked"))
+        if self.storage is not None:
+            if hasattr(self.storage, "get_device_identity"):
+                paired = self.storage.get_device_identity() is not None
+            else:
+                dev_cfg = self.storage.get_device_config()
+                paired = bool(dev_cfg is not None and not dev_cfg.get("is_revoked"))
+        else:
+            paired = False
         cached_policy_rec: dict[str, Any] | None = (
             self.storage.get_policy() if self.storage is not None else None
         )
@@ -2315,37 +2411,50 @@ class IpcPipeServer:
             res = self.on_enroll(clean_url, clean_code)
         except Exception as exc:
             exc_name = type(exc).__name__
-            err_msg = str(exc)
             if exc_name == "RateLimitedError":
                 return _build_error_response(
                     req_id,
                     ERR_RATE_LIMITED,
-                    err_msg or "Quá nhiều lần thử ghép đôi. Vui lòng thử lại sau.",
+                    "Bạn đã thử ghép đôi quá nhiều lần. Vui lòng chờ một lát rồi thử lại.",
                 )
             if (
                 exc_name in ("CertificatePinningError", "ConnectError", "ConnectTimeout", "TimeoutException", "ReadTimeout", "RemoteProtocolError", "HTTPError")
                 or isinstance(exc, (OSError, ConnectionError, TimeoutError))
             ):
                 logger.warning("Ghép đôi qua IPC thất bại do kết nối/TLS: %s", exc)
+                friendly_net_msg = (
+                    "Không thể xác minh kết nối an toàn tới máy chủ gia đình. Vui lòng kiểm tra lại cấu hình mạng hoặc báo phụ huynh."
+                    if exc_name == "CertificatePinningError"
+                    else "Không thể kết nối tới máy chủ gia đình. Vui lòng kiểm tra địa chỉ máy chủ và kết nối mạng."
+                )
                 return _build_error_response(
                     req_id,
                     ERR_SERVER_UNREACHABLE,
-                    f"Không thể kết nối hoặc xác thực chứng chỉ máy chủ: {err_msg}",
+                    friendly_net_msg,
                 )
             if exc_name in ("AuthError", "DeviceRevokedError") or isinstance(exc, PermissionError):
                 logger.warning("Ghép đôi qua IPC bị từ chối: %s", exc)
+                friendly_auth_msg = (
+                    "Thiết bị này đã bị phụ huynh gỡ khỏi tài khoản. Vui lòng tạo mã ghép đôi mới."
+                    if exc_name == "DeviceRevokedError"
+                    else "Mã ghép đôi không đúng hoặc đã hết hạn. Vui lòng kiểm tra lại mã trên ứng dụng phụ huynh."
+                )
                 return _build_error_response(
                     req_id,
                     ERR_FORBIDDEN,
-                    err_msg or "Mã ghép đôi không hợp lệ hoặc đã hết hạn.",
+                    friendly_auth_msg,
                 )
             if isinstance(exc, ValueError):
-                return _build_error_response(req_id, ERR_INVALID_JSON, err_msg)
+                return _build_error_response(
+                    req_id,
+                    ERR_INVALID_JSON,
+                    "Địa chỉ máy chủ hoặc mã ghép đôi chưa hợp lệ. Vui lòng kiểm tra lại.",
+                )
             logger.warning("Lỗi nội bộ khi ghép đôi qua IPC: %s", exc)
             return _build_error_response(
                 req_id,
                 ERR_INTERNAL_ERROR,
-                f"Ghép đôi thiết bị thất bại: {err_msg}",
+                "Không thể ghép đôi thiết bị lúc này. Vui lòng thử lại sau.",
             )
 
         # Tuyệt đối chỉ trả về định danh không nhạy cảm (không lộ token/policy_secret)
@@ -2382,7 +2491,7 @@ class IpcPipeServer:
                 return _build_error_response(
                     req_id,
                     ERR_SERVER_UNREACHABLE,
-                    f"Không thể tải danh sách nhiệm vụ từ máy chủ: {exc}",
+                    "Chưa thể tải danh sách nhiệm vụ từ máy chủ. Vui lòng thử lại sau.",
                 )
             if not isinstance(res, dict) or not res.get("ok"):
                 err_code = str(res.get("code") or ERR_SERVER_UNREACHABLE) if isinstance(res, dict) else ERR_SERVER_UNREACHABLE
@@ -2406,7 +2515,7 @@ class IpcPipeServer:
                 return _build_error_response(
                     req_id,
                     ERR_SERVER_UNREACHABLE,
-                    f"Không thể tải danh sách nhiệm vụ từ máy chủ: {exc}",
+                    "Chưa thể tải danh sách nhiệm vụ từ máy chủ. Vui lòng thử lại sau.",
                 )
 
         return _build_error_response(
@@ -2439,10 +2548,11 @@ class IpcPipeServer:
         try:
             res = self.sync_client.mark_reward_task_done(task_id)
         except Exception as exc:
+            logger.warning("Không thể gửi báo cáo hoàn thành nhiệm vụ qua IPC: %s", exc)
             return _build_error_response(
                 req_id,
                 ERR_SERVER_UNREACHABLE,
-                f"Không thể gửi báo cáo hoàn thành nhiệm vụ: {exc}",
+                "Chưa thể gửi báo cáo hoàn thành nhiệm vụ lúc này. Vui lòng thử lại sau.",
             )
         if not res.get("ok"):
             return _build_error_response(
@@ -2692,7 +2802,7 @@ class IpcPipeServer:
             suffix = f" nhóm {group_label}" if group_label else ""
             msg = f"Ứng dụng {clean_app} đã bị đóng do vượt hạn mức thời gian{suffix}."
         elif clean_reason == "allowlist_not_permitted":
-            msg = f"Ứng dụng {clean_app} đã bị đóng vì không nằm trong danh sách cho phép (Allowlist)."
+            msg = f"Ứng dụng {clean_app} đã bị đóng vì không nằm trong danh sách ứng dụng được phép."
         else:
             msg = f"Ứng dụng {clean_app} đã bị đóng theo chính sách bảo vệ của phụ huynh."
         return self.broadcast_event(

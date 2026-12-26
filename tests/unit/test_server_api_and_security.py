@@ -1544,9 +1544,264 @@ def test_28_manual_report_refresh_idor_offline_safe_and_command_dispatcher(
         )
         res = disp.dispatch({"command_id": 901, "type": "REFRESH_STATUS", "payload": {}})
         assert res.status == "EXECUTED"
+        deadline = time.monotonic() + 2.0
+        while not called and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert called == ["synced"]
     finally:
         storage.close()
+
+
+def test_29_c1_aes_gcm_secrets_and_hashed_session_id(server_client: TestClient) -> None:
+    """C1: policy_secret & csrf_token are AES-256-GCM encrypted in SQLite; web_sessions.session_id is SHA-256 hashed."""
+    import crypto_utils as srv_crypto
+
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    raw_sid = server_client.cookies.get("ogk_session")
+    assert raw_sid
+    dev = _enroll_sample_device(server_client, csrf, child_id=1)
+
+    with srv_db.get_connection() as conn:
+        dev_row = conn.execute(
+            "SELECT policy_secret FROM devices WHERE device_id = ?",
+            (dev["device_id"],),
+        ).fetchone()
+        assert dev_row is not None
+        assert srv_crypto.is_encrypted_secret(dev_row["policy_secret"])
+        assert dev_row["policy_secret"] != dev["policy_secret"]
+        assert srv_crypto.decrypt_secret(dev_row["policy_secret"]) == dev["policy_secret"]
+
+        sess_hash = srv_crypto.hash_session_id(raw_sid)
+        sess_row = conn.execute(
+            "SELECT session_id, csrf_token FROM web_sessions WHERE session_id = ?",
+            (sess_hash,),
+        ).fetchone()
+        assert sess_row is not None
+        assert sess_row["session_id"] == sess_hash
+        assert sess_row["session_id"] != raw_sid
+        assert srv_crypto.is_encrypted_secret(sess_row["csrf_token"])
+        assert sess_row["csrf_token"] != csrf
+        assert srv_crypto.decrypt_secret(sess_row["csrf_token"]) == csrf
+
+    # Policy endpoint still signs with decrypted policy_secret cleanly
+    pol_r = server_client.get(
+        "/api/v1/policy",
+        headers={"Authorization": f"Bearer {dev['access_token']}"},
+    )
+    assert pol_r.status_code == 200
+    assert pol_r.json().get("signature")
+
+
+def test_30_c2_change_password_lockout_email_login_lockout_and_ws_origin(
+    server_client: TestClient,
+) -> None:
+    """C2: change-password locks out after 5 wrong attempts; web_login locks by email across IPs; WS rejects foreign Origin."""
+    from starlette.websockets import WebSocketDisconnect
+
+    # 1. Login lockout keyed by email even when client IP header rotates
+    for idx in range(5):
+        r_bad = server_client.post(
+            "/api/v1/web/auth/login",
+            json={"email": "admin@familio.local", "password": "WrongPassword!99"},
+            headers={"CF-Connecting-IP": f"198.51.100.{idx + 1}"},
+        )
+        assert r_bad.status_code == 401
+    r_locked = server_client.post(
+        "/api/v1/web/auth/login",
+        json={"email": "admin@familio.local", "password": "FamilioAdmin@2026!"},
+        headers={"CF-Connecting-IP": "198.51.100.99"},
+    )
+    assert r_locked.status_code == 429
+    assert int(r_locked.headers.get("Retry-After", "0")) > 0
+
+    # 2. change-password locks out after 5 wrong current_password attempts
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    raw_sid = server_client.cookies.get("ogk_session")
+    assert raw_sid
+    for _ in range(5):
+        r_cp = server_client.post(
+            "/api/v1/web/auth/change-password",
+            json={"current_password": "WrongCurrent@123", "new_password": "NewValidPass@2026!"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert r_cp.status_code == 400
+    r_cp_locked = server_client.post(
+        "/api/v1/web/auth/change-password",
+        json={"current_password": "Familio@2026!", "new_password": "NewValidPass@2026!"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r_cp_locked.status_code == 429
+    assert int(r_cp_locked.headers.get("Retry-After", "0")) > 0
+
+    # 3. /api/v1/ws/parent rejects untrusted cross-origin Origin header
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with server_client.websocket_connect(
+            "/api/v1/ws/parent",
+            headers={"Origin": "https://evil-attacker.example", "Cookie": f"ogk_session={raw_sid}"},
+        ) as ws:
+            ws.receive_text()
+    assert exc_info.value.code == 4003
+
+
+def test_31_c3_c4_c10_deep_merge_fail_open_bounds_sld_csv_zero_quota_and_wipe(
+    server_client: TestClient,
+) -> None:
+    """C3/C4/C10: PUT /policy deep merge & offline_fail_open_days bounds, SLD sanitization, CSV formula neutralization, 0-min quota, REVOKED block, clean F3 wipe."""
+    _, csrf = _login(server_client, "parent@familio.local", "Familio@2026!")
+    dev = _enroll_sample_device(server_client, csrf, child_id=1)
+    dev_hdr = {"Authorization": f"Bearer {dev['access_token']}"}
+
+    # 1. offline_fail_open_days validation (1..30) + friendly Vietnamese 422
+    r_bad_days = server_client.put(
+        "/api/v1/web/children/1/policy",
+        json={"offline_fail_open_days": 0},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r_bad_days.status_code == 422
+    assert "[{" not in str(r_bad_days.json())
+
+    # 2. Deep merge preserves omitted sibling keys (e.g., weekend quota & category_domains) and supports 0-min quota
+    pol_before = server_client.get("/api/v1/web/children/1/policy").json()
+    pol_before = pol_before.get("policy") or pol_before
+    orig_weekend = pol_before["daily_quota_min"]["weekend"]
+    orig_cats = dict(pol_before["dns_control"].get("category_domains") or {})
+
+    r_merge = server_client.put(
+        "/api/v1/web/children/1/policy",
+        json={
+            "offline_fail_open_days": 7,
+            "daily_quota_min": {"weekday": 0, "weekend": 0},
+            "dns_control": {"enforce_safesearch": True},
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r_merge.status_code == 200
+    pol_after = server_client.get("/api/v1/web/children/1/policy").json()
+    pol_after = pol_after.get("policy") or pol_after
+    assert pol_after["offline_fail_open_days"] == 7
+    assert pol_after["daily_quota_min"]["weekday"] == 0
+    assert pol_after["dns_control"].get("category_domains") == orig_cats
+
+    # Verify 0-min quota is not clamped to 60s
+    rep_zero = server_client.get("/api/v1/web/children/1/reports?days=7").json()
+    assert rep_zero["effective_daily_quota_sec"] == 0
+
+    # Restore weekday/weekend via partial weekday-only update to confirm weekend preserved
+    server_client.put(
+        "/api/v1/web/children/1/policy",
+        json={"daily_quota_min": {"weekend": orig_weekend}},
+        headers={"X-CSRF-Token": csrf},
+    )
+    r_partial = server_client.put(
+        "/api/v1/web/children/1/policy",
+        json={"daily_quota_min": {"weekday": 90}},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r_partial.status_code == 200
+    pol_partial = server_client.get("/api/v1/web/children/1/policy").json()
+    pol_partial = pol_partial.get("policy") or pol_partial
+    assert pol_partial["daily_quota_min"]["weekday"] == 90
+    assert pol_partial["daily_quota_min"]["weekend"] == orig_weekend
+
+    # 3. Server-side SLD sanitization & CSV Formula Injection neutralization
+    now_ts = int(time.time())
+    r_ev = server_client.post(
+        "/api/v1/events/batch",
+        json={
+            "idempotency_key": "batch-c4-c10-sld-csv-001",
+            "events": [
+                {
+                    "ts": now_ts,
+                    "device_id": dev["device_id"],
+                    "child_id": 1,
+                    "type": "domain_query",
+                    "subject": "https://sub.khanacademy.org/math/algebra?x=1#top",
+                    "duration_sec": 0,
+                    "policy_id": 1,
+                },
+                {
+                    "ts": now_ts + 1,
+                    "device_id": dev["device_id"],
+                    "child_id": 1,
+                    "type": "unlock_request",
+                    "subject": "=CMD|' /C calc'!A0",
+                    "duration_sec": 15,
+                    "policy_id": 1,
+                },
+            ],
+        },
+        headers=dev_hdr,
+    )
+    assert r_ev.status_code == 200
+    with srv_db.get_connection() as conn:
+        dom_row = conn.execute(
+            "SELECT subject FROM events WHERE device_id = ? AND type = 'domain_query'",
+            (dev["device_id"],),
+        ).fetchone()
+        assert dom_row is not None
+        assert dom_row["subject"] == "khanacademy.org"
+
+    csv_r = server_client.get("/api/v1/web/children/1/reports/export?days=7")
+    assert csv_r.status_code == 200
+    assert "'=CMD|" in csv_r.text
+    assert ",=CMD|" not in csv_r.text
+
+    # 4. Seed live usage, device_apps, and ADD_TIME bonus -> DELETE /data clears all 3
+    server_client.post(
+        "/api/v1/heartbeat",
+        json={
+            "device_id": dev["device_id"],
+            "local_time": now_ts + 10,
+            "policy_version": 1,
+            "status": "ACTIVE",
+            "quota_used_sec": 900,
+            "group_used_sec": {},
+            "tray_ui_alive": True,
+            "clock_skew_detected_sec": 0,
+            "fail_open_active": False,
+        },
+        headers=dev_hdr,
+    )
+    server_client.post(
+        f"/api/v1/web/devices/{dev['device_id']}/command",
+        json={"type": "ADD_TIME", "payload": {"minutes": 20}},
+        headers={"X-CSRF-Token": csrf},
+    )
+    apps_r = server_client.post(
+        "/api/v1/device/apps",
+        json={"apps": [{"exe_name": "roblox.exe", "display_name": "Roblox"}]},
+        headers=dev_hdr,
+    )
+    assert apps_r.status_code == 200
+
+    wipe_r = server_client.delete(
+        "/api/v1/web/children/1/data",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert wipe_r.status_code == 200
+    rep_wiped = server_client.get("/api/v1/web/children/1/reports?days=7").json()
+    assert rep_wiped["today_duration_sec"] == 0
+    assert rep_wiped["bonus_quota_sec"] == 0
+    with srv_db.get_connection() as conn:
+        app_cnt = conn.execute(
+            "SELECT COUNT(*) AS c FROM device_apps WHERE device_id = ?",
+            (dev["device_id"],),
+        ).fetchone()["c"]
+        assert app_cnt == 0
+
+    # 5. Revoked device rejects command dispatch with 409
+    rev_r = server_client.post(
+        f"/api/v1/web/devices/{dev['device_id']}/revoke",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert rev_r.status_code == 200
+    cmd_rev = server_client.post(
+        f"/api/v1/web/devices/{dev['device_id']}/command",
+        json={"type": "LOCK", "payload": {"reason": "test"}},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert cmd_rev.status_code == 409
+
 
 
 
