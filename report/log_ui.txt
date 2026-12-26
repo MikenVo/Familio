@@ -121,12 +121,13 @@ PHẦN B — PARENT UI / PARENTIO (parent_ui/)
 --------------------------------------------------------------------------------
 B1. TỔNG QUAN PHÂN HỆ PARENT UI (PARENTIO)
 --------------------------------------------------------------------------------
-Parentio (parent_ui/) là ứng dụng quản trị phụ huynh phát triển bằng PySide6
-6.12.1 + httpx 0.29.0 theo thiết kế Light Theme thống nhất với Child Dashboard.
-Ứng dụng hỗ trợ 12 màn hình đầy đủ (Đăng nhập, Tổng quan, Hồ sơ & Thiết bị, Hạn
-mức & Ngân sách, Lịch tuần 7x48, Ứng dụng & Website, Yêu cầu thêm giờ, Điều khiển
-từ xa, Báo cáo tuần & Xuất CSV/PDF, Nhật ký thay đổi, Thông báo, Tài khoản), kết
-nối trực tiếp OGK-Server qua HTTPS (Cookie + CSRF) và WebSocket /api/v1/ws/parent.
+Parentio (parent_ui/) là thành phần mở rộng — ứng dụng desktop quản trị phụ huynh
+phát triển bằng PySide6 6.12.1 + httpx 0.29.0 theo thiết kế Light/Dark Theme thống
+nhất với Child Dashboard. Sau giai đoạn chuẩn hóa hợp nhất điều hướng, giao diện
+được tổ chức thành 7 tab thống nhất đồng bộ với Web Dashboard (`/dashboard`): Tổng
+quan, Lịch, Lọc, Yêu cầu, Báo cáo, Thông báo và Cài đặt (thay thế bố cục 12 màn
+hình rời rạc ở giai đoạn đầu), kết nối trực tiếp OGK-Server qua HTTPS (Cookie +
+CSRF) và WebSocket /api/v1/ws/parent.
 
 Cấu trúc mã nguồn chính (parent_ui/):
 - main.py, __main__.py        : Điểm khởi chạy (--server, --ca-cert, --demo, --check-startup)

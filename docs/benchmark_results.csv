@@ -1,0 +1,34 @@
+section,metric,unit,samples,min,mean,p50,p95,max,value,status,notes
+ENV,os_platform,text,1,,,,,,Windows-10-10.0.26300-SP0,PASS,Measured on host while IDE/background tasks were running; re-run on clean target Windows host without IDE for final baseline.
+ENV,cpu_logical_cores,cores,1,,,,,,32,PASS,"AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD"
+ENV,ram_total_gb,GB,1,,,,,,15.3,PASS,Python 3.11.17
+M4_CPU_RAM,server_idle_cpu_pct,%,30,0.0,0.0,0.0,0.0,0.0,,PASS,"psutil normalized across 32 logical cores, interval=0.2s"
+M4_CPU_RAM,server_idle_ram_mb,MB,30,67.398,67.403,67.406,67.406,67.406,,PASS,"RSS MB, interval=0.2s"
+M4_CPU_RAM,agent_idle_cpu_pct,%,30,0.0,0.056,0.0,0.234,0.447,,PASS,"psutil normalized across 32 logical cores, interval=0.2s"
+M4_CPU_RAM,agent_idle_ram_mb,MB,30,57.461,57.914,57.637,58.478,58.488,,PASS,"RSS MB, interval=0.2s"
+M4_CPU_RAM,ui_idle_cpu_pct,%,30,0.0,0.045,0.0,0.224,0.225,,PASS,"psutil normalized across 32 logical cores, interval=0.2s"
+M4_CPU_RAM,ui_idle_ram_mb,MB,30,75.578,76.207,76.012,76.742,76.742,,PASS,"RSS MB, interval=0.2s"
+M4_CPU_RAM,server_peak_cpu_pct,%,30,0.0,1.256,1.559,2.128,2.453,,PASS,"psutil normalized across 32 logical cores, interval=0.2s"
+M4_CPU_RAM,server_peak_ram_mb,MB,30,69.684,70.295,69.996,70.762,70.762,,PASS,"RSS MB, interval=0.2s"
+M4_CPU_RAM,agent_peak_cpu_pct,%,30,0.0,1.042,1.116,1.739,2.081,,PASS,"psutil normalized across 32 logical cores, interval=0.2s"
+M4_CPU_RAM,agent_peak_ram_mb,MB,30,59.613,60.056,60.072,60.141,60.145,,PASS,"RSS MB, interval=0.2s"
+M4_CPU_RAM,ui_peak_cpu_pct,%,30,0.0,0.442,0.0,2.544,3.122,,PASS,"psutil normalized across 32 logical cores, interval=0.2s"
+M4_CPU_RAM,ui_peak_ram_mb,MB,30,84.375,91.013,91.053,92.247,96.539,,PASS,"RSS MB, interval=0.2s"
+M4_DNS,dns_blocked_accuracy,ratio,1,,,,,,30/30,PASS,RFC 2606 safe 60-domain fixture
+M4_DNS,dns_education_false_positives,ratio,1,,,,,,0/20,PASS,Zero false positives on education domains
+M4_DNS,dns_direct_latency_ms,ms,35,2.88,3.183,3.158,3.509,3.571,,PASS,Direct local deterministic upstream (~2.5ms)
+M4_DNS,dns_proxy_cache_miss_ms,ms,35,7.646,8.435,8.379,9.465,11.051,,PASS,LocalDnsProxy cache miss
+M4_DNS,dns_proxy_cache_hit_ms,ms,35,0.18,0.274,0.28,0.391,0.433,,PASS,LocalDnsProxy RAM cache hit
+M4_DNS,dns_proxy_blocked_nxdomain_ms,ms,35,0.217,0.265,0.252,0.341,0.464,,PASS,LocalDnsProxy NXDOMAIN block
+M4_POLICY,policy_apply_e2e_latency_ms,ms,30,28.785,37.924,35.093,39.4,138.009,,PASS,PUT /policy -> WSS SYNC_POLICY -> Agent ScreenTimeEnforcer hot-reload
+M5_FAULT,server_restart_ws_reconnect_ms,ms,1,,,,,,1036.53,PASS,WS exponential backoff reconnect
+M5_FAULT,post_restart_dual_delivery_ms,ms,1,,,,,,13.23,PASS,LOCK delivered after server restart
+M5_FAULT,offline_queued_events,count,1,,,,,,10,PASS,Buffered in SQLite event_queue during outage
+M5_FAULT,idempotency_replay_duplicate,bool,1,,,,,,True,PASS,Duplicate batch_key rejected cleanly (accepted=0)
+M5_FAULT,forced_kill_sqlite_recovery,bool,1,,,,,,True,PASS,PRAGMA integrity_check=ok
+M6_TIME,clock_skew_detected_sec,s,1,,,,,,300,PASS,Injected skew=300s
+M6_TIME,trusted_clock_error_sec,s,1,,,,,,0.527,PASS,get_trusted_time() anchored to server_time + monotonic
+M6_TIME,clock_skew_audit_logged,bool,1,,,,,,True,PASS,CLOCK_SKEW_DETECTED stored in server audit_logs
+M6_TIME,parent_ws_clock_alert_ms,ms,1,,,,,,14.25,PASS,Real-time clock_tamper pushed to /api/v1/ws/parent
+M6_TIME,offline_clock_rollback_preserved,bool,1,,,,,,True,PASS,-3h rollback does not increase quota
+M6_TIME,offline_clock_forward_preserved,bool,1,,,,,,True,PASS,+1d forward jump does not reset quota

@@ -27,11 +27,14 @@ Familio được tổ chức theo kiến trúc **4 phân hệ độc lập** gia
 - **OGK-Server (`server/`):** Máy chủ trung tâm FastAPI + Uvicorn chạy HTTPS/WSS cổng `8443`, lưu trữ SQLite WAL, xác thực phụ huynh `scrypt` (khóa tạm 15 phút sau 5 lần sai), cookie `HttpOnly/Secure/SameSite=Lax`, chống CSRF, phân quyền 3 vai trò (`parent`, `child-view`, `admin`), chống IDOR, tự động xóa log quá 90 ngày, quản lý hồ sơ trẻ linh hoạt, nhiệm vụ thưởng giờ (F1 bonus), tạm nghỉ 2 giờ (F4 bonus) và đẩy thông báo real-time qua `/api/v1/ws/parent`.
 - **OGK-Agent (`agent/`):** Dịch vụ thực thi Offline-First trên máy trẻ: Monotonic Clock chống chỉnh giờ/ngày, lịch tuần `7×48`, Hybrid Idle 5 phút, cảnh báo 10/5/1 phút + ân hạn 60s, ngân sách nhóm app độc lập, `fail-open` ngoại tuyến sau 4 ngày, lọc app bằng SHA-256, Local DNS Proxy (`127.0.0.1:53`, 250 tên miền sạch, SafeSearch, chặn DoH, tự sao lưu & khôi phục DNS Windows), DPAPI và chống chạy ẩn Tray Watchdog.
 - **Child Tray UI (`agent/tray_ui/`):** Ứng dụng khay hệ thống PySide6 hiển thị lời chào cá nhân hóa (`Chào [Tên bé]!`), nhắc nghỉ mắt **20-20-20** nhẹ nhàng, đồng hồ còn lại, trạng thái tạm nghỉ, hoạt động hôm nay, nhật ký thay đổi thật, xin thêm giờ và popup thưởng giờ tức thì.
-- **Web Dashboard (`/dashboard`) & Parentio Desktop (`parent_ui/`):** Hai giao diện phụ huynh đồng bộ 100% tính năng (Web mobile-first 0 CDN / 0 `innerHTML` / CSP chặt cho điện thoại và ứng dụng desktop PySide6 cho Windows).
+- **Web Dashboard (`/dashboard`) & Parentio Desktop (`parent_ui/` — thành phần mở rộng):** Giao diện phụ huynh chính trên Web (mobile-first, 0 CDN, 0 `innerHTML`, CSP chặt cho điện thoại và máy tính) kèm thành phần mở rộng ứng dụng desktop PySide6 (`parent_ui/`) đồng bộ 7 tab tính năng.
 
 ---
 
 ## 2. Cài đặt nhanh trong 1 lệnh (`setup.ps1`)
+
+> **Hướng dẫn đầy đủ từ tải mã nguồn, cài đặt, chạy 1 máy/tách máy qua LAN & Cloudflare Tunnel đến xử lý sự cố:** xem [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).  
+> **Phụ lục kỹ thuật mạng & số liệu thực nghiệm (M1–M6):** xem [`docs/NETWORK_APPENDIX_M1_M6.md`](docs/NETWORK_APPENDIX_M1_M6.md).
 
 ### Yêu cầu hệ thống
 - **Hệ điều hành:** Windows 10 hoặc Windows 11 (64-bit), PowerShell 5.1+.
@@ -156,11 +159,14 @@ Familio/
 ├── agent/                  # OGK-Agent + Child Tray UI (agent/tray_ui/)
 ├── server/                 # OGK-Server (FastAPI HTTPS/WSS, SQLite WAL, First-Run Setup, gen_certs.py)
 ├── dashboard/              # Web Dashboard Phụ huynh mobile-first (0 CDN, 0 innerHTML, CSP chặt)
-├── parent_ui/              # Parentio — Ứng dụng desktop phụ huynh (PySide6)
-├── tests/                  # Bộ kiểm thử chuẩn hóa (requirements-test.txt, run_tests.ps1, unit/, integration/)
+├── parent_ui/              # Parentio — Thành phần mở rộng ứng dụng desktop phụ huynh (PySide6, 7 tab)
+├── demo/                   # Vị trí đặt video trình diễn sản phẩm (/demo/video.mp4, thời lượng 5–7 phút)
+├── tests/                  # Bộ kiểm thử chuẩn hóa (requirements-test.txt, run_tests.ps1, benchmark_m4_m6.py, unit/, integration/)
 ├── report/                 # Báo cáo tổng hợp (FEATURES_SUMMARY.md, log_agent/server/ui)
-└── docs/                   # PRIVACY.md, THREATMODEL.md, AI_USAGE.md, api_contract_v1/v2.md
+└── docs/                   # USER_GUIDE.md, NETWORK_APPENDIX_M1_M6.md, benchmark_results.csv, PRIVACY.md, THREATMODEL.md, AI_USAGE.md, api_contract_v1/v2.md
 ```
 
+- Hướng dẫn tải, cài đặt & sử dụng: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) · Phụ lục kỹ thuật mạng (M1–M6): [`docs/NETWORK_APPENDIX_M1_M6.md`](docs/NETWORK_APPENDIX_M1_M6.md)
 - Chính sách quyền riêng tư: [`docs/PRIVACY.md`](docs/PRIVACY.md) · Mô hình mối đe dọa: [`docs/THREATMODEL.md`](docs/THREATMODEL.md) · Tuyên bố AI: [`docs/AI_USAGE.md`](docs/AI_USAGE.md)
 - Hợp đồng API: [`docs/api_contract_v1.md`](docs/api_contract_v1.md) · [`docs/api_contract_v2.md`](docs/api_contract_v2.md) · Tổng hợp tính năng: [`report/FEATURES_SUMMARY.md`](report/FEATURES_SUMMARY.md)
+- Video demo (nhóm tự ghi hình 5–7 phút và đặt trước khi nộp): `/demo/video.mp4`

@@ -7,22 +7,23 @@ Tuân thủ **Hợp đồng 1 (`docs/api_contract_v1.md`)** với `OGK-Agent` (b
 
 ## 1. Cài đặt & Khởi chạy nhanh (< 5 phút)
 
+Khuyến nghị cài đặt bằng **1 môi trường `.venv` duy nhất (Python 3.11)** từ thư mục gốc dự án qua `.\setup.ps1`, hoặc chạy độc lập như sau:
+
 ```powershell
-# 1. Tạo và kích hoạt môi trường ảo Python 3.11+
-python -m venv .server-venv
-.\.server-venv\Scripts\Activate.ps1
+# 1. Thiết lập môi trường ảo Python 3.11 chuẩn của dự án
+.\setup.ps1 -WithTests
 
-# 2. Cài thư viện
-pip install -r server\requirements.txt
+# 2. Sinh chứng chỉ TLS nội bộ (Root CA + Server cert gắn SAN IP LAN tại .runtime\certs)
+.\.venv\Scripts\python.exe server\gen_certs.py
 
-# 3. Sinh chứng chỉ TLS nội bộ (Root CA + Server cert gắn SAN IP LAN)
-python server\gen_certs.py
+# 3. Khởi tạo DB (SQLite WAL):
+#    - Chế độ thật (mặc định, DB trống 0 tài khoản -> tự thiết lập lần đầu):
+.\.venv\Scripts\python.exe server\seed.py
+#    - Hoặc chế độ Demo (nạp tài khoản mẫu & hồ sơ Bé Minh):
+.\.venv\Scripts\python.exe server\seed.py --demo
 
-# 4. Khởi tạo DB (SQLite WAL) và tạo dữ liệu demo
-python server\seed.py
-
-# 5. Chạy Server HTTPS/WSS cổng 8443
-python server\main.py
+# 4. Chạy Server HTTPS/WSS cổng 8443 (khuyến nghị qua .\run_familio.ps1 -Role Server)
+.\run_familio.ps1 -Role Server -SafeMode -Fresh
 ```
 
 - **Health check:** `GET https://<SERVER_LAN_IP>:8443/health` → `{"status": "ok"}`
@@ -32,12 +33,12 @@ python server\main.py
 
 ---
 
-## 2. Tài khoản Demo (tạo bởi `server/seed.py`)
+## 2. Tài khoản Demo (tạo bởi `server/seed.py --demo`)
 
 | Vai trò (`role`) | Email | Mật khẩu | Quyền hạn |
 |---|---|---|---|
-| `parent` | `parent@familio.local` | `Familio@2026!` | Quản lý toàn bộ trẻ thuộc phụ huynh (mặc định có `Bé Minh`, `child_id=3`) |
-| `child-view` | `child@familio.local` | `FamilioChild@2026!` | Chỉ xem báo cáo, chính sách và nhật ký kiểm toán của chính mình (`child_id=3`), bị chặn mọi thao tác sửa/xóa |
+| `parent` | `parent@familio.local` | `Familio@2026!` | Quản lý toàn bộ trẻ thuộc phụ huynh (mặc định có `Bé Minh`, `child_id=1`) |
+| `child-view` | `child@familio.local` | `FamilioChild@2026!` | Chỉ xem báo cáo, chính sách và nhật ký kiểm toán của chính mình (`child_id=1`), bị chặn mọi thao tác sửa/xóa |
 | `admin` | `admin@familio.local` | `FamilioAdmin@2026!` | Quản trị toàn bộ hệ thống |
 
 ---
@@ -74,12 +75,14 @@ python server\main.py
 
 ---
 
-## 4. Chạy bộ kiểm thử tự động (22/22 PASS)
+## 4. Chạy bộ kiểm thử tự động
+
+Bộ kiểm thử phân hệ Server (Auth, AES-256-GCM, SHA-256 session, RBAC 3 vai trò, chống IDOR/CSRF, lockout `web_login` & `change-password`, WebSocket `Origin`, deep merge policy, SLD, chống CSV Formula Injection, dashboard security headers) chạy qua bộ runner chuẩn của dự án:
 
 ```powershell
-# 1. Kiểm thử hợp đồng Agent ↔ Server (6/6 PASS, gồm WS close code 4001/4003, /health, Refresh REVOKED 403)
-.\.server-venv\Scripts\python.exe server\test_contract.py
+# Chạy riêng bộ kiểm thử phân hệ Server
+.\tests\run_tests.ps1 -Suite server
 
-# 2. Kiểm thử xác thực Web, RBAC 3 vai trò, chống IDOR/CSRF, Retry-After, P6 Parent UI APIs & báo cáo (16/16 PASS)
-.\.server-venv\Scripts\python.exe server\test_web_auth.py
+# Hoặc chạy toàn bộ bộ kiểm thử (Agent + Server + UI + Integration E2E)
+.\tests\run_tests.ps1 -Suite all
 ```

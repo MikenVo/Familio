@@ -570,6 +570,69 @@ def test_04b_scenario_rename_sync_reward_task_and_pause_2h(live_stack: dict[str,
     )
 
 
+def test_04c_scenario_m6_clock_skew_trusted_time_audit_and_ws_alert(live_stack: dict[str, Any]) -> None:
+    """Scenario 4c (M6): Clock skew > 120s switches Agent to trusted time, logs CLOCK_SKEW_DETECTED on Server, and pushes WS alert to parent."""
+    import threading
+
+    http: httpx.Client = live_stack["parent_http"]
+    ws_parent_url: str = live_stack["ws_parent_url"]
+    ssl_ctx: ssl.SSLContext = live_stack["ssl_ctx"]
+    session_cookie: str = live_stack["session_cookie"]
+    child_id: int = live_stack["child_id"]
+    daemon: FamilioAgentDaemon = live_stack["daemon"]
+    assert daemon.sync_client is not None
+
+    received_alerts: list[dict[str, Any]] = []
+    ws_ready = threading.Event()
+    ws_done = threading.Event()
+
+    async def _listen_parent() -> None:
+        async with websockets.connect(
+            ws_parent_url,
+            ssl=ssl_ctx,
+            additional_headers={"Cookie": f"ogk_session={session_cookie}"},
+            open_timeout=5.0,
+        ) as ws:
+            ws_ready.set()
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
+                    msg = json.loads(raw)
+                    if msg.get("event") == "clock_tamper":
+                        received_alerts.append(msg)
+                        ws_done.set()
+                        break
+                except asyncio.TimeoutError:
+                    continue
+
+    t = threading.Thread(target=lambda: asyncio.run(_listen_parent()), daemon=True)
+    t.start()
+    assert ws_ready.wait(timeout=6.0)
+
+    orig_wall = daemon.sync_client.wall_time_fn
+    daemon.sync_client.wall_time_fn = lambda: time.time() - 300.0
+    try:
+        hb = daemon.sync_client.send_heartbeat()
+        assert hb.get("ok") is True
+        skew_val = hb.get("clock_skew_detected_sec")
+        if skew_val is None:
+            skew_val = hb.get("skew_sec", 0)
+        assert abs(int(skew_val or 0)) >= 250
+        trusted_now = daemon.sync_client.get_trusted_time()
+        assert abs(trusted_now - time.time()) <= 3.0
+    finally:
+        daemon.sync_client.wall_time_fn = orig_wall
+
+    assert ws_done.wait(timeout=6.0), "Parent WS did not receive clock_tamper alert"
+    t.join(timeout=2.0)
+    assert len(received_alerts) == 1
+
+    aud_data = http.get(f"/api/v1/web/children/{child_id}/audit-logs?limit=25").json()
+    audits = aud_data.get("items") or aud_data.get("audit_logs") or []
+    assert any(a.get("action") == "CLOCK_SKEW_DETECTED" for a in audits)
+
+
 def test_05_scenario_verify_parent_and_device_revoke(live_stack: dict[str, Any]) -> None:
     """Scenario 5: verify-parent checks real password + audit_logs; revoke closes WS 4003, returns 403, wipes DPAPI."""
     http: httpx.Client = live_stack["parent_http"]
