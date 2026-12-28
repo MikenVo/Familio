@@ -168,6 +168,32 @@ if ($WithTests) {
     if ($LASTEXITCODE -ne 0) { throw "Cài đặt tests\requirements-test.txt thất bại." }
 }
 
+# Chuẩn bị binary & DLL cho Windows Service (tránh lỗi 1053 khi dùng Python 3.11 cài theo user ở AppData)
+$VenvScriptsDir = Join-Path $VenvDir "Scripts"
+$BasePyDir = Split-Path -Parent $Py311
+$Win32Dir = Join-Path $VenvDir "Lib\site-packages\win32"
+$PyWin32Sys32Dir = Join-Path $VenvDir "Lib\site-packages\pywin32_system32"
+$SvcCopyMap = @(
+    @{ Name = "pythonservice.exe"; Sources = @((Join-Path $Win32Dir "pythonservice.exe"), (Join-Path $VenvDir "pythonservice.exe")) },
+    @{ Name = "python311.dll";     Sources = @((Join-Path $BasePyDir "python311.dll"), (Join-Path $env:SystemRoot "System32\python311.dll")) },
+    @{ Name = "pywintypes311.dll"; Sources = @((Join-Path $PyWin32Sys32Dir "pywintypes311.dll"), (Join-Path $BasePyDir "pywintypes311.dll"), (Join-Path $env:SystemRoot "System32\pywintypes311.dll")) },
+    @{ Name = "pythoncom311.dll";  Sources = @((Join-Path $PyWin32Sys32Dir "pythoncom311.dll"), (Join-Path $BasePyDir "pythoncom311.dll"), (Join-Path $env:SystemRoot "System32\pythoncom311.dll")) }
+)
+$CopiedSvcBins = @()
+foreach ($entry in $SvcCopyMap) {
+    $dstFile = Join-Path $VenvScriptsDir $entry.Name
+    if (-not (Test-Path $dstFile)) {
+        $srcFile = $entry.Sources | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+        if ($srcFile) {
+            Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+            $CopiedSvcBins += $entry.Name
+        }
+    }
+}
+if ($CopiedSvcBins.Count -gt 0) {
+    Write-Host ("      Đã sao chép binary Windows Service vào .venv\Scripts\: {0}" -f ($CopiedSvcBins -join ", ")) -ForegroundColor Green
+}
+
 Write-Host "[4/4] Chạy smoke-import kiểm chứng toàn bộ thư viện cốt lõi..." -ForegroundColor Cyan
 $smokeCode = @"
 import importlib, sys

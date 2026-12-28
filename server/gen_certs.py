@@ -14,6 +14,7 @@ import datetime
 import hashlib
 import ipaddress
 import socket
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,15 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 # iOS 13+ / Safari / Android Chrome giới hạn leaf cert <= 398 ngày
 LEAF_CERT_VALIDITY_DAYS = 395
 ROOT_CA_VALIDITY_DAYS = 3650
+
+
+def _safe_print(text: str) -> None:
+    """In an toàn tiếng Việt trên Windows console chưa bật UTF-8 (cp1252/cp437)."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
 
 
 def get_lan_ip() -> str:
@@ -207,12 +217,12 @@ def generate_certs(
     (out_dir / "root_ca_sha256.txt").write_text(root_ca_sha256 + "\n", encoding="utf-8")
 
     san_ips_str = [str(ip) for ip in ip_set]
-    print("=== TẠO CHỨNG CHỈ THÀNH CÔNG ===")
-    print(f"Server LAN IP  : {clean_ip}")
-    print(f"SAN IPs        : {', '.join(san_ips_str)}")
-    print(f"Root CA        : {'Giữ nguyên Root CA sẵn có' if reused_ca else 'Tạo mới Root CA'}")
-    print(f"Thư mục certs  : {out_dir}")
-    print(f"ROOT_CA_SHA256 : {root_ca_sha256}")
+    _safe_print("=== TẠO CHỨNG CHỈ THÀNH CÔNG ===")
+    _safe_print(f"Server LAN IP  : {clean_ip}")
+    _safe_print(f"SAN IPs        : {', '.join(san_ips_str)}")
+    _safe_print(f"Root CA        : {'Giữ nguyên Root CA sẵn có' if reused_ca else 'Tạo mới Root CA'}")
+    _safe_print(f"Thư mục certs  : {out_dir}")
+    _safe_print(f"ROOT_CA_SHA256 : {root_ca_sha256}")
     return {
         "lan_ip": clean_ip,
         "san_ips": san_ips_str,

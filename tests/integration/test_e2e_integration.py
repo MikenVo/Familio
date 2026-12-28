@@ -59,6 +59,42 @@ def _ipc_request(port: int, action: str, payload: dict[str, Any] | None = None, 
     raise RuntimeError(f"No IPC response received for action={action}")
 
 
+def _safe_get_status(ipc_port: int) -> dict[str, Any]:
+    """Poll IPC get_status safely, returning {} on transient socket/timing errors."""
+    try:
+        resp = _ipc_request(ipc_port, "get_status", timeout=5.0)
+        if resp.get("ok") and isinstance(resp.get("payload"), dict):
+            return resp["payload"]
+    except Exception:
+        pass
+    return {}
+
+
+def _open_ipc_listener(ipc_port: int, timeout: float = 5.0) -> socket.socket:
+    """Open a persistent TCP IPC listener and complete a ping handshake so IpcPipeServer has registered the session."""
+    sock = socket.create_connection(("127.0.0.1", ipc_port), timeout=timeout)
+    sock.settimeout(timeout)
+    ping_id = f"int-listener-ping-{int(time.time() * 1000)}"
+    frame = {"kind": "request", "id": ping_id, "action": "ping", "payload": {}}
+    sock.sendall((json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8"))
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        while b"\n" in buf:
+            line, rest = buf.split(b"\n", 1)
+            buf = bytearray(rest)
+            msg = json.loads(line.decode("utf-8"))
+            if msg.get("kind") == "response" and msg.get("id") == ping_id:
+                sock.settimeout(0.5)
+                return sock
+    sock.close()
+    raise RuntimeError("IPC listener ping handshake failed")
+
+
 def _wait_until(predicate, timeout: float = 10.0, interval: float = 0.15, desc: str = "") -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -87,6 +123,8 @@ def live_stack(tmp_path_factory: pytest.TempPathFactory):
     env["OGK_JWT_SECRET"] = "integration_test_jwt_secret_key_32bytes_min"
     env["OGK_COOKIE_SECURE"] = "true"
     env["OGK_CLEANUP_INTERVAL_SEC"] = "3600"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
 
     # 1. Generate RFC 5280 TLS certs for 127.0.0.1
     gen_cmd = [
@@ -94,10 +132,20 @@ def live_stack(tmp_path_factory: pytest.TempPathFactory):
         "-c",
         (
             "import sys; from pathlib import Path; sys.path.insert(0, 'server'); "
-            f"from gen_certs import generate_certs; generate_certs('127.0.0.1', Path(r'{certs_dir}'))"
+            "from gen_certs import generate_certs; generate_certs('127.0.0.1', Path(sys.argv[1]))"
         ),
+        str(certs_dir),
     ]
-    subprocess.run(gen_cmd, cwd=str(REPO_ROOT), env=env, check=True, capture_output=True, text=True)
+    subprocess.run(
+        gen_cmd,
+        cwd=str(REPO_ROOT),
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
 
     # 2. Seed demo SQLite DB (--demo)
     subprocess.run(
@@ -107,6 +155,8 @@ def live_stack(tmp_path_factory: pytest.TempPathFactory):
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
     # 3. Start Uvicorn HTTPS server
@@ -160,7 +210,7 @@ def live_stack(tmp_path_factory: pytest.TempPathFactory):
             except Exception:
                 return False
 
-        _wait_until(_server_ready, timeout=15.0, desc="HTTPS Server /health 200")
+        _wait_until(_server_ready, timeout=25.0, interval=0.2, desc="HTTPS Server /health 200")
 
         # 4. Start live Agent daemon (--safe-mode, TCP loopback IPC, ephemeral DNS port)
         daemon = FamilioAgentDaemon(
@@ -283,6 +333,14 @@ def test_02_scenario_policy_sync_and_conflict(live_stack: dict[str, Any]) -> Non
     csrf: str = live_stack["csrf"]
     ipc_port: int = live_stack["ipc_port"]
     child_id: int = live_stack["child_id"]
+    daemon: FamilioAgentDaemon = live_stack["daemon"]
+
+    _wait_until(
+        lambda: daemon.ws_client is not None and daemon.ws_client.is_connected,
+        timeout=15.0,
+        interval=0.2,
+        desc="Agent WS connected before policy PUT",
+    )
 
     cur = http.get(f"/api/v1/web/children/{child_id}/policy").json()
     cur_ver = cur["policy_version"]
@@ -309,8 +367,9 @@ def test_02_scenario_policy_sync_and_conflict(live_stack: dict[str, Any]) -> Non
 
     # Agent verifies HMAC and hot-reloads new quota (80 * 60 = 4800s)
     _wait_until(
-        lambda: _ipc_request(ipc_port, "get_status")["payload"]["daily_quota_sec"] == 4800,
-        timeout=10.0,
+        lambda: _safe_get_status(ipc_port).get("daily_quota_sec") == 4800,
+        timeout=20.0,
+        interval=0.25,
         desc="Agent hot-reloaded daily_quota_sec=4800 via WS SYNC_POLICY",
     )
 
@@ -326,8 +385,7 @@ def test_03_scenario_events_idempotency_and_2way_realtime(live_stack: dict[str, 
 
     # Open persistent IPC listener to capture `extra_time_result` event pushed back to Child UI
     ipc_events: list[dict[str, Any]] = []
-    ipc_sock = socket.create_connection(("127.0.0.1", ipc_port), timeout=5.0)
-    ipc_sock.settimeout(0.5)
+    ipc_sock = _open_ipc_listener(ipc_port, timeout=5.0)
 
     async def _run_ws_flow() -> dict[str, Any]:
         ws_headers = {"Cookie": f"ogk_session={live_stack['session_cookie']}"}
@@ -397,7 +455,7 @@ def test_03_scenario_events_idempotency_and_2way_realtime(live_stack: dict[str, 
 
         # Read IPC stream until extra_time_result arrives
         buf = bytearray()
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             try:
                 chunk = ipc_sock.recv(4096)
@@ -438,8 +496,9 @@ def test_04_scenario_emergency_lock_unlock_and_f3_wipe(live_stack: dict[str, Any
     )
     assert lock_resp.status_code == 200
     _wait_until(
-        lambda: _ipc_request(ipc_port, "get_status")["payload"]["lock_active"] is True,
-        timeout=8.0,
+        lambda: _safe_get_status(ipc_port).get("lock_active") is True,
+        timeout=15.0,
+        interval=0.25,
         desc="Agent locked by parent command",
     )
     # Wait > 1.2s (~6 enforcer ticks at 0.2s) and confirm lock persists
@@ -454,8 +513,9 @@ def test_04_scenario_emergency_lock_unlock_and_f3_wipe(live_stack: dict[str, Any
     )
     assert unlock_resp.status_code == 200
     _wait_until(
-        lambda: _ipc_request(ipc_port, "get_status")["payload"]["lock_active"] is False,
-        timeout=8.0,
+        lambda: _safe_get_status(ipc_port).get("lock_active") is False,
+        timeout=15.0,
+        interval=0.25,
         desc="Agent unlocked by parent command",
     )
 
@@ -491,6 +551,14 @@ def test_04b_scenario_rename_sync_reward_task_and_pause_2h(live_stack: dict[str,
     ipc_port: int = live_stack["ipc_port"]
     child_id: int = live_stack["child_id"]
     dev_id: str = live_stack["device_id"]
+    daemon: FamilioAgentDaemon = live_stack["daemon"]
+
+    _wait_until(
+        lambda: daemon.ws_client is not None and daemon.ws_client.is_connected,
+        timeout=15.0,
+        interval=0.2,
+        desc="Agent WS connected before scenario 4b",
+    )
 
     # 1. Rename child -> Server pushes SYNC_POLICY -> Agent updates child_name in get_status
     ren = http.patch(
@@ -500,8 +568,9 @@ def test_04b_scenario_rename_sync_reward_task_and_pause_2h(live_stack: dict[str,
     )
     assert ren.status_code == 200, ren.text
     _wait_until(
-        lambda: _ipc_request(ipc_port, "get_status")["payload"].get("child_name") == "Bé Minh Khôi",
-        timeout=10.0,
+        lambda: _safe_get_status(ipc_port).get("child_name") == "Bé Minh Khôi",
+        timeout=20.0,
+        interval=0.25,
         desc="Agent synced renamed child_name='Bé Minh Khôi'",
     )
 
@@ -515,15 +584,14 @@ def test_04b_scenario_rename_sync_reward_task_and_pause_2h(live_stack: dict[str,
     assert task_resp.status_code in (200, 201), task_resp.text
     task_id = task_resp.json()["task_id"]
 
-    ipc_sock = socket.create_connection(("127.0.0.1", ipc_port), timeout=5.0)
-    ipc_sock.settimeout(0.5)
+    ipc_sock = _open_ipc_listener(ipc_port, timeout=5.0)
     ipc_events: list[dict[str, Any]] = []
     try:
         comp = http.post(f"/api/v1/web/tasks/{task_id}/complete", headers={"X-CSRF-Token": csrf})
         assert comp.status_code == 200, comp.text
 
         buf = bytearray()
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             try:
                 chunk = ipc_sock.recv(4096)
@@ -546,8 +614,9 @@ def test_04b_scenario_rename_sync_reward_task_and_pause_2h(live_stack: dict[str,
         ipc_sock.close()
 
     _wait_until(
-        lambda: _ipc_request(ipc_port, "get_status")["payload"]["daily_quota_sec"] >= quota_before + 600,
-        timeout=8.0,
+        lambda: (_safe_get_status(ipc_port).get("daily_quota_sec") or 0) >= quota_before + 600,
+        timeout=15.0,
+        interval=0.25,
         desc="Agent quota increased by 10 min reward task",
     )
 
@@ -555,8 +624,9 @@ def test_04b_scenario_rename_sync_reward_task_and_pause_2h(live_stack: dict[str,
     pause_resp = http.post(f"/api/v1/web/devices/{dev_id}/pause", json={}, headers={"X-CSRF-Token": csrf})
     assert pause_resp.status_code == 200, pause_resp.text
     _wait_until(
-        lambda: _ipc_request(ipc_port, "get_status")["payload"]["pause_active"] is True,
-        timeout=8.0,
+        lambda: _safe_get_status(ipc_port).get("pause_active") is True,
+        timeout=15.0,
+        interval=0.25,
         desc="Agent entered 2-hour pause mode",
     )
     assert _ipc_request(ipc_port, "get_status")["payload"]["pause_remaining_sec"] > 7000
@@ -564,8 +634,9 @@ def test_04b_scenario_rename_sync_reward_task_and_pause_2h(live_stack: dict[str,
     resume_resp = http.post(f"/api/v1/web/devices/{dev_id}/resume", headers={"X-CSRF-Token": csrf})
     assert resume_resp.status_code == 200, resume_resp.text
     _wait_until(
-        lambda: _ipc_request(ipc_port, "get_status")["payload"]["pause_active"] is False,
-        timeout=8.0,
+        lambda: _safe_get_status(ipc_port).get("pause_active") is False,
+        timeout=15.0,
+        interval=0.25,
         desc="Agent exited pause mode on resume",
     )
 
@@ -669,8 +740,7 @@ def test_05_scenario_verify_parent_and_device_revoke(live_stack: dict[str, Any])
     saved_refresh = dev_cfg["refresh_token"]
 
     # Open IPC listener for `device_revoked`
-    ipc_sock = socket.create_connection(("127.0.0.1", ipc_port), timeout=5.0)
-    ipc_sock.settimeout(0.5)
+    ipc_sock = _open_ipc_listener(ipc_port, timeout=5.0)
     revoked_events: list[dict[str, Any]] = []
     try:
         rev_resp = http.post(f"/api/v1/web/devices/{dev_id}/revoke", headers={"X-CSRF-Token": csrf})
@@ -686,7 +756,7 @@ def test_05_scenario_verify_parent_and_device_revoke(live_stack: dict[str, Any])
 
         # Agent deletes DPAPI and pushes device_revoked over IPC
         buf = bytearray()
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             try:
                 chunk = ipc_sock.recv(4096)

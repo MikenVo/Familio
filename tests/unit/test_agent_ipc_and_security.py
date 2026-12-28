@@ -570,6 +570,8 @@ def test_11_c8_refresh_status_async_no_recursion_audio_payload_and_redactor(tmp_
 
 def test_12_c7_run_familio_quotes_spaced_paths_and_no_hardcoded_jwt() -> None:
     """C7 & C1: run_familio.ps1 quotes spaced path args via Format-ProcessArg, sets UTF-8 env, and has no hardcoded OGK_JWT_SECRET."""
+    import base64
+    import os
     import subprocess
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -592,21 +594,28 @@ def test_12_c7_run_familio_quotes_spaced_paths_and_no_hardcoded_jwt() -> None:
     ):
         assert expected in run_ps1, f"Missing quoted Start-Process arg: {expected}"
 
-    # Verify Format-ProcessArg behavior directly in Windows PowerShell
+    # Verify Format-ProcessArg behavior directly in Windows PowerShell using UTF-16LE -EncodedCommand
+    # and forced UTF-8 Console output so clean Windows PCs with OEM codepages (cp437/cp1252) pass reliably.
     ps_probe = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$code = (Get-Content -LiteralPath 'run_familio.ps1' -Raw -Encoding UTF8); "
         "$m = [regex]::Match($code, 'function Format-ProcessArg \\{[\\s\\S]*?\\n\\}'); "
         "Invoke-Expression $m.Value; "
         "Write-Output (Format-ProcessArg 'D:\\Dự án Familio\\My Certs\\server.crt'); "
         "Write-Output (Format-ProcessArg 'D:\\NoSpace\\server.crt')"
     )
+    encoded_probe = base64.b64encode(ps_probe.encode("utf-16-le")).decode("ascii")
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     proc = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", ps_probe],
+        ["powershell", "-NoProfile", "-EncodedCommand", encoded_probe],
         cwd=str(repo_root),
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=15,
+        errors="replace",
+        timeout=20,
     )
     assert proc.returncode == 0, proc.stderr
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]

@@ -13,9 +13,19 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 import time
 
 from database import build_default_policy, get_connection, init_db
+
+
+def _safe_print(text: str) -> None:
+    """In an toàn tiếng Việt trên Windows console chưa bật UTF-8 (cp1252/cp437)."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
 
 
 def hash_password_scrypt(password: str) -> str:
@@ -28,7 +38,7 @@ def hash_password_scrypt(password: str) -> str:
 def init_empty_db() -> None:
     """Khởi tạo schema SQLite rỗng 100% cho chế độ thật (0 tài khoản, 0 trẻ, 0 dữ liệu mẫu)."""
     init_db()
-    print("[DB] Đã khởi tạo cơ sở dữ liệu trống (chế độ thật — chưa có tài khoản phụ huynh).")
+    _safe_print("[DB] Đã khởi tạo cơ sở dữ liệu trống (chế độ thật — chưa có tài khoản phụ huynh).")
 
 
 def seed_demo_data() -> None:
@@ -53,10 +63,10 @@ def seed_demo_data() -> None:
                 (demo_email, hash_password_scrypt(demo_password), "Phụ huynh", now),
             )
             parent_id = int(cursor.lastrowid)
-            print(f"[SEED --demo] Đã tạo phụ huynh demo: {demo_email} / {demo_password}")
+            _safe_print(f"[SEED --demo] Đã tạo phụ huynh demo: {demo_email} / {demo_password}")
         else:
             parent_id = int(parent["parent_id"])
-            print(f"[SEED --demo] Phụ huynh demo đã tồn tại (parent_id={parent_id})")
+            _safe_print(f"[SEED --demo] Phụ huynh demo đã tồn tại (parent_id={parent_id})")
 
         # Hồ sơ trẻ mẫu "Bé Minh" (chỉ có trong chế độ --demo / -SafeMode)
         child_row = conn.execute(
@@ -79,7 +89,7 @@ def seed_demo_data() -> None:
                 """,
                 (child_id, json.dumps(build_default_policy(), ensure_ascii=False), now),
             )
-            print(f"[SEED --demo] Đã tạo hồ sơ trẻ mẫu: Bé Minh (child_id={child_id})")
+            _safe_print(f"[SEED --demo] Đã tạo hồ sơ trẻ mẫu: Bé Minh (child_id={child_id})")
         else:
             child_id = int(child_row["child_id"])
 
@@ -94,7 +104,7 @@ def seed_demo_data() -> None:
                 """,
                 (child_view_email, hash_password_scrypt(child_view_pass), "Bé Minh (Child View)", child_id, now),
             )
-            print(f"[SEED --demo] Đã tạo tài khoản child-view: {child_view_email} / {child_view_pass}")
+            _safe_print(f"[SEED --demo] Đã tạo tài khoản child-view: {child_view_email} / {child_view_pass}")
 
         # Tài khoản vai trò admin
         admin_email = "admin@familio.local"
@@ -107,7 +117,7 @@ def seed_demo_data() -> None:
                 """,
                 (admin_email, hash_password_scrypt(admin_pass), "Quản trị viên", now),
             )
-            print(f"[SEED --demo] Đã tạo tài khoản admin: {admin_email} / {admin_pass}")
+            _safe_print(f"[SEED --demo] Đã tạo tài khoản admin: {admin_email} / {admin_pass}")
 
 
 if __name__ == "__main__":

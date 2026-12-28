@@ -22,6 +22,9 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
@@ -38,7 +41,7 @@ if ($Suite -eq "all" -or $Suite -eq "agent") {
     $SuitesToRun += [pscustomobject]@{
         Name   = "Unit: Agent (F1-F5)"
         Python = $VenvPython
-        Env    = @{}
+        Env    = @{ PYTHONUTF8 = "1"; PYTHONIOENCODING = "utf-8" }
         Args   = @("-m", "pytest", "tests/unit/test_agent_enforcers.py", "tests/unit/test_agent_ipc_and_security.py", "-v", "--basetemp", (Join-Path $TmpTestDir "agent"))
     }
 }
@@ -46,7 +49,7 @@ if ($Suite -eq "all" -or $Suite -eq "server") {
     $SuitesToRun += [pscustomobject]@{
         Name   = "Unit: Server (Auth/RBAC/WS)"
         Python = $VenvPython
-        Env    = @{}
+        Env    = @{ PYTHONUTF8 = "1"; PYTHONIOENCODING = "utf-8" }
         Args   = @("-m", "pytest", "tests/unit/test_server_api_and_security.py", "-v", "--basetemp", (Join-Path $TmpTestDir "server"))
     }
 }
@@ -54,7 +57,7 @@ if ($Suite -eq "all" -or $Suite -eq "ui") {
     $SuitesToRun += [pscustomobject]@{
         Name   = "Unit: UI (Child Tray & Parentio)"
         Python = $VenvPython
-        Env    = @{ QT_QPA_PLATFORM = "offscreen" }
+        Env    = @{ QT_QPA_PLATFORM = "offscreen"; PYTHONUTF8 = "1"; PYTHONIOENCODING = "utf-8" }
         Args   = @("-m", "pytest", "tests/unit/test_ui_child_and_parent.py", "-v", "--basetemp", (Join-Path $TmpTestDir "ui"))
     }
 }
@@ -62,7 +65,7 @@ if ($Suite -eq "all" -or $Suite -eq "integration") {
     $SuitesToRun += [pscustomobject]@{
         Name   = "Integration: E2E Live"
         Python = $VenvPython
-        Env    = @{}
+        Env    = @{ PYTHONUTF8 = "1"; PYTHONIOENCODING = "utf-8" }
         Args   = @("-m", "pytest", "tests/integration/test_e2e_integration.py", "-v", "--basetemp", (Join-Path $TmpTestDir "integration"))
     }
 }

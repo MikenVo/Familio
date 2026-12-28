@@ -39,10 +39,16 @@ python -m pip install --upgrade pip
 pip install -r agent/requirements.txt
 ```
 
-> **Lưu ý khi chuẩn bị cài Windows Service (`LocalSystem`)**:
-> Nếu `pythonservice.exe` hoặc DLL `pywintypes*.dll` chưa được đăng ký toàn cục, hãy mở PowerShell với quyền **Administrator** (sau khi đã kích hoạt `.venv`) và chạy một lần:
+> **Lưu ý khi chuẩn bị cài Windows Service (`LocalSystem`) trên máy cài Python 3.11 theo user (`%LOCALAPPDATA%\Programs\Python\Python311`)**:
+> Tài khoản `LocalSystem` không đọc được DLL từ thư mục `AppData` của user nên có thể phát sinh **lỗi 1053** nếu thiếu tệp thực thi/DLL cạnh nhau.
+> - Script `.\setup.ps1` và lệnh `python -m agent.service install` đã **tự động sao chép** `pythonservice.exe` cùng 3 DLL (`python311.dll`, `pywintypes311.dll`, `pythoncom311.dll`) vào `.venv\Scripts\`.
+> - Nếu tạo `.venv` thủ công không qua `.\setup.ps1`, hãy chạy một lần khối lệnh PowerShell sau (sau khi cài `requirements.txt`):
 > ```powershell
-> python -m pywin32_postinstall -install
+> $BasePy = & .\.venv\Scripts\python.exe -c "import sys; print(sys.base_prefix)"
+> Copy-Item .\.venv\Lib\site-packages\win32\pythonservice.exe .\.venv\Scripts\ -Force
+> Copy-Item "$BasePy\python311.dll" .\.venv\Scripts\ -Force
+> Copy-Item .\.venv\Lib\site-packages\pywin32_system32\pywintypes311.dll .\.venv\Scripts\ -Force
+> Copy-Item .\.venv\Lib\site-packages\pywin32_system32\pythoncom311.dll .\.venv\Scripts\ -Force
 > ```
 
 ---
@@ -88,7 +94,7 @@ python -m agent.ipc.mock_tray_cli --interactive
 
 ## 5. Quản trị Windows Service (`agent.service`)
 
-Mở PowerShell với quyền **Run as Administrator** (đã kích hoạt `.venv`):
+Mở PowerShell với quyền **Run as Administrator** (đã kích hoạt `.venv`). Lệnh `install` sẽ tự động kiểm tra và sao chép `pythonservice.exe`, `python311.dll`, `pywintypes311.dll`, `pythoncom311.dll` vào `.venv\Scripts\` và đăng ký trực tiếp `.venv\Scripts\pythonservice.exe` với SCM để tránh lỗi 1053:
 
 ```powershell
 # 1. Cài đặt Windows Service (LocalSystem, tự khởi động, SCM Recovery 5s->15s->60s, khóa NTFS ACL)

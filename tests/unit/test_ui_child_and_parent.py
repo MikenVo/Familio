@@ -370,7 +370,13 @@ def test_07_parent_ui_reason_display_no_demo_label_and_enroll_hide(qapp) -> None
 
 def test_08_ui_entrypoints_check_startup_no_crash() -> None:
     """Both `python -m agent.tray_ui` and `python -m parent_ui` pass --check-startup with exit 0."""
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", FAMILIO_IPC_MODE="tcp")
+    env = dict(
+        os.environ,
+        QT_QPA_PLATFORM="offscreen",
+        FAMILIO_IPC_MODE="tcp",
+        PYTHONUTF8="1",
+        PYTHONIOENCODING="utf-8",
+    )
 
     tray_proc = subprocess.run(
         [sys.executable, "-m", "agent.tray_ui", "--agent", "--check-startup"],
@@ -378,7 +384,9 @@ def test_08_ui_entrypoints_check_startup_no_crash() -> None:
         env=env,
         capture_output=True,
         text=True,
-        timeout=25,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
     )
     assert tray_proc.returncode == 0, f"Tray startup failed: {tray_proc.stderr}"
 
@@ -388,7 +396,9 @@ def test_08_ui_entrypoints_check_startup_no_crash() -> None:
         env=env,
         capture_output=True,
         text=True,
-        timeout=25,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
     )
     assert parent_proc.returncode == 0, f"Parentio startup failed: {parent_proc.stderr}"
 

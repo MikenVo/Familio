@@ -29,6 +29,7 @@ import ctypes
 import logging
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 import traceback
@@ -153,12 +154,110 @@ def get_service_python_class_string() -> str:
     return f"{module_base}.{FamilioWindowsService.__name__}"
 
 
+def ensure_venv_service_binaries(
+    target_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """
+    Sao chép `pythonservice.exe` cùng 3 DLL lõi (`pythonXY.dll`, `pywintypesXY.dll`, `pythoncomXY.dll`)
+    vào `.venv\\Scripts\\` (thư mục chứa `sys.executable`) để tránh lỗi **1053** khi Windows SCM
+    chạy dịch vụ `LocalSystem` trên máy cài Python 3.11 theo user (`%LOCALAPPDATA%\\Programs\\Python\\Python311`).
+    """
+    py_ver = f"{sys.version_info.major}{sys.version_info.minor}"
+    py_exe_dir = Path(sys.executable).resolve().parent
+    dst_dir = Path(target_dir).resolve() if target_dir is not None else py_exe_dir
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    exec_prefix_dir = Path(sys.exec_prefix).resolve()
+    base_prefix_dir = Path(getattr(sys, "base_prefix", sys.prefix)).resolve()
+    base_exec_dir = Path(getattr(sys, "base_exec_prefix", sys.exec_prefix)).resolve()
+    win32_pkg_dir = Path(win32service.__file__).resolve().parent
+    site_packages_dir = win32_pkg_dir.parent
+    pywin32_sys32_dir = site_packages_dir / "pywin32_system32"
+    system32_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+    file_sources: dict[str, list[Path]] = {
+        "pythonservice.exe": [
+            dst_dir,
+            win32_pkg_dir,
+            exec_prefix_dir,
+            base_exec_dir,
+            base_prefix_dir,
+        ],
+        f"python{py_ver}.dll": [
+            dst_dir,
+            base_exec_dir,
+            base_prefix_dir,
+            exec_prefix_dir,
+            system32_dir,
+        ],
+        f"pywintypes{py_ver}.dll": [
+            dst_dir,
+            pywin32_sys32_dir,
+            base_exec_dir,
+            base_prefix_dir,
+            exec_prefix_dir,
+            system32_dir,
+        ],
+        f"pythoncom{py_ver}.dll": [
+            dst_dir,
+            pywin32_sys32_dir,
+            base_exec_dir,
+            base_prefix_dir,
+            exec_prefix_dir,
+            system32_dir,
+        ],
+    }
+
+    copied: list[str] = []
+    existing: list[str] = []
+    missing: list[str] = []
+    errors: list[str] = []
+    resolved_paths: dict[str, str | None] = {}
+
+    for filename, search_dirs in file_sources.items():
+        dst_path = dst_dir / filename
+        if dst_path.is_file():
+            existing.append(filename)
+            resolved_paths[filename] = str(dst_path)
+            continue
+
+        src_path = next(
+            (d / filename for d in search_dirs if (d / filename).is_file()),
+            None,
+        )
+        if src_path is None:
+            missing.append(filename)
+            resolved_paths[filename] = None
+            continue
+
+        try:
+            shutil.copy2(src_path, dst_path)
+            copied.append(filename)
+            resolved_paths[filename] = str(dst_path)
+        except OSError as exc:
+            errors.append(f"Không thể sao chép {filename} từ {src_path} sang {dst_path}: {exc}")
+            resolved_paths[filename] = str(src_path)
+
+    return {
+        "target_dir": str(dst_dir),
+        "copied": copied,
+        "existing": existing,
+        "missing": missing,
+        "errors": errors,
+        "pythonservice_exe": resolved_paths.get("pythonservice.exe"),
+        "python_dll": resolved_paths.get(f"python{py_ver}.dll"),
+        "pywintypes_dll": resolved_paths.get(f"pywintypes{py_ver}.dll"),
+        "pythoncom_dll": resolved_paths.get(f"pythoncom{py_ver}.dll"),
+        "ready": len(missing) == 0 and len(errors) == 0,
+    }
+
+
 def check_service_environment(*, require_admin: bool = False) -> dict[str, Any]:
     """
     Kiểm tra trước điều kiện môi trường cài đặt Windows Service:
     - Quyền Administrator / LocalSystem.
-    - Sự tồn tại của `pythonservice.exe` (tại `sys.exec_prefix` hoặc cạnh `win32service.pyd`).
-    - Sự tồn tại của các DLL lõi `pywin32` (`pywintypesXY.dll`, `pythoncomXY.dll`).
+    - Sự tồn tại của `pythonservice.exe` và 3 DLL (`pythonXY.dll`, `pywintypesXY.dll`, `pythoncomXY.dll`)
+      cạnh `sys.executable` (`.venv\\Scripts\\`) để tránh lỗi 1053 khi chạy dưới `LocalSystem`.
     """
     issues: list[str] = []
     warnings: list[str] = []
@@ -171,6 +270,7 @@ def check_service_environment(*, require_admin: bool = False) -> dict[str, Any]:
 
     py_ver = f"{sys.version_info.major}{sys.version_info.minor}"
     exec_prefix_dir = Path(sys.exec_prefix)
+    base_prefix_dir = Path(getattr(sys, "base_prefix", sys.prefix))
     py_exe_dir = Path(sys.executable).resolve().parent
     win32_pkg_dir = Path(win32service.__file__).resolve().parent
     site_packages_dir = win32_pkg_dir.parent
@@ -178,27 +278,31 @@ def check_service_environment(*, require_admin: bool = False) -> dict[str, Any]:
     system32_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
     candidate_service_exes = [
-        exec_prefix_dir / "pythonservice.exe",
         py_exe_dir / "pythonservice.exe",
+        exec_prefix_dir / "pythonservice.exe",
         win32_pkg_dir / "pythonservice.exe",
     ]
     found_service_exe = next((p for p in candidate_service_exes if p.is_file()), None)
     if found_service_exe is None:
         issues.append(
             "Không tìm thấy 'pythonservice.exe' của pywin32. "
-            "Vui lòng cài lại pywin32 (`pip install --force-reinstall pywin32`) và chạy "
-            "`python -m pywin32_postinstall -install` dưới quyền Administrator."
+            "Vui lòng cài lại pywin32 (`pip install --force-reinstall pywin32`) hoặc chạy lại `.\\setup.ps1`."
         )
-    elif found_service_exe.parent != exec_prefix_dir:
+    elif found_service_exe.parent != py_exe_dir:
         warnings.append(
-            f"'pythonservice.exe' đang nằm tại {found_service_exe} (chưa nằm tại {exec_prefix_dir}); "
-            "win32serviceutil sẽ tự sao chép/di chuyển hoặc chạy `python -m pywin32_postinstall -install`."
+            f"'pythonservice.exe' đang nằm tại {found_service_exe} (chưa nằm tại {py_exe_dir}); "
+            "nên sao chép cùng python311.dll/pywintypes311.dll/pythoncom311.dll vào .venv\\Scripts\\ để tránh lỗi 1053."
         )
 
+    python_dll_name = f"python{py_ver}.dll"
     pywintypes_name = f"pywintypes{py_ver}.dll"
     pythoncom_name = f"pythoncom{py_ver}.dll"
-    dll_search_dirs = [exec_prefix_dir, py_exe_dir, system32_dir, pywin32_sys32_dir]
+    dll_search_dirs = [py_exe_dir, exec_prefix_dir, base_prefix_dir, system32_dir, pywin32_sys32_dir]
 
+    found_python_dll = next(
+        (d / python_dll_name for d in dll_search_dirs if (d / python_dll_name).is_file()),
+        None,
+    )
     found_pywintypes = next(
         (d / pywintypes_name for d in dll_search_dirs if (d / pywintypes_name).is_file()),
         None,
@@ -208,21 +312,30 @@ def check_service_environment(*, require_admin: bool = False) -> dict[str, Any]:
         None,
     )
 
+    if found_python_dll is None:
+        issues.append(
+            f"Không tìm thấy '{python_dll_name}'. Hãy sao chép từ thư mục Python {sys.version_info.major}.{sys.version_info.minor} vào {py_exe_dir}."
+        )
+    elif found_python_dll.parent != py_exe_dir:
+        warnings.append(
+            f"'{python_dll_name}' chưa nằm trong {py_exe_dir}; sao chép vào .venv\\Scripts\\ để tránh lỗi 1053 với Python cài theo user (AppData)."
+        )
     if found_pywintypes is None:
         issues.append(
             f"Không tìm thấy DLL '{pywintypes_name}' của pywin32. "
-            "Hãy chạy `python -m pywin32_postinstall -install` dưới quyền Administrator."
+            "Hãy chạy `.\\setup.ps1` hoặc `python -m pywin32_postinstall -install` dưới quyền Administrator."
         )
     if found_pythoncom is None:
         warnings.append(
             f"Không tìm thấy '{pythoncom_name}' trong đường dẫn chuẩn; "
-            "khuyến nghị chạy `python -m pywin32_postinstall -install` dưới quyền Administrator."
+            "khuyến nghị sao chép vào .venv\\Scripts\\ hoặc chạy `python -m pywin32_postinstall -install`."
         )
 
     return {
         "is_admin": admin_ok,
         "python_executable": str(Path(sys.executable).resolve()),
         "pythonservice_exe": str(found_service_exe) if found_service_exe else None,
+        "python_dll": str(found_python_dll) if found_python_dll else None,
         "pywintypes_dll": str(found_pywintypes) if found_pywintypes else None,
         "pythoncom_dll": str(found_pythoncom) if found_pythoncom else None,
         "issues": issues,
@@ -671,7 +784,9 @@ def install_service(
         )
     start_type = _STARTUP_TYPE_MAP[startup_key]
 
+    staged_bins: dict[str, Any] | None = None
     if not skip_env_check:
+        staged_bins = ensure_venv_service_binaries()
         env_info = check_service_environment(require_admin=True)
         if not env_info["ready"]:
             if not env_info["is_admin"]:
@@ -712,6 +827,12 @@ def install_service(
     svcutil = serviceutil_module if serviceutil_module is not None else win32serviceutil
     scm = scm_module if scm_module is not None else win32service
     py_class_str = get_service_python_class_string()
+    venv_service_exe = Path(sys.executable).resolve().parent / "pythonservice.exe"
+    exe_name_kwargs: dict[str, Any] = (
+        {"exeName": str(venv_service_exe)}
+        if serviceutil_module is None and venv_service_exe.is_file()
+        else {}
+    )
 
     already_installed = False
     if scm_module is None:
@@ -726,6 +847,7 @@ def install_service(
             userName=None,  # LocalSystem
             password=None,
             description=SERVICE_DESCRIPTION,
+            **exe_name_kwargs,
         )
         action_taken = "updated"
     else:
@@ -737,6 +859,7 @@ def install_service(
             userName=None,  # LocalSystem
             password=None,
             description=SERVICE_DESCRIPTION,
+            **exe_name_kwargs,
         )
         action_taken = "installed"
 
@@ -764,6 +887,7 @@ def install_service(
         "startup": startup_key,
         "config_path": str(saved_config_path),
         "data_dir": str(target_data_dir),
+        "service_binaries": staged_bins,
         "recovery": recovery_summary,
         "config": svc_config.to_dict(),
     }

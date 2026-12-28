@@ -156,6 +156,7 @@ def _start_server(
     env["OGK_COOKIE_SECURE"] = "true"
     env["OGK_CLEANUP_INTERVAL_SEC"] = "3600"
     env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if env_extra:
         env.update(env_extra)
 
@@ -194,6 +195,7 @@ def _setup_certs_and_demo_db(py_exe: str, certs_dir: Path, db_path: Path) -> Non
     env["OGK_DB_PATH"] = str(db_path)
     env["OGK_CERTS_DIR"] = str(certs_dir)
     env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     subprocess.run(
         [
             py_exe,
@@ -373,6 +375,7 @@ def run_m4_cpu_ram_benchmark(py_exe: str, tmp_dir: Path, samples: int = 30, samp
 
         agent_env = dict(os.environ)
         agent_env["PYTHONUTF8"] = "1"
+        agent_env["PYTHONIOENCODING"] = "utf-8"
         agent_env["FAMILIO_DATA_DIR"] = str(agent_dir)
         agent_proc = subprocess.Popen(
             [
@@ -428,6 +431,7 @@ def run_m4_cpu_ram_benchmark(py_exe: str, tmp_dir: Path, samples: int = 30, samp
 
         ui_env = dict(os.environ)
         ui_env["PYTHONUTF8"] = "1"
+        ui_env["PYTHONIOENCODING"] = "utf-8"
         ui_env["QT_QPA_PLATFORM"] = "offscreen"
         ui_env["FAMILIO_IPC_MODE"] = "tcp"
         ui_env["FAMILIO_IPC_PORT"] = str(ipc_port)
@@ -638,13 +642,18 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
         )
 
         # ---- M4.3: Policy apply latency E2E (>= 30 samples) ----
+        # Allow all 7x48 slots so late-night runs (21:00-07:00) do not trigger outside_schedule locks/events.
+        all_open_schedule = [[1] * 48 for _ in range(7)]
         policy_latencies_ms: list[float] = []
         for idx in range(policy_samples):
             new_quota = 80 + (idx % 40)
             t0 = time.perf_counter()
             r_put = http.put(
                 "/api/v1/web/children/1/policy",
-                json={"daily_quota_min": {"weekday": new_quota, "weekend": new_quota}},
+                json={
+                    "daily_quota_min": {"weekday": new_quota, "weekend": new_quota},
+                    "weekly_schedule": all_open_schedule,
+                },
                 headers={"X-CSRF-Token": csrf},
             )
             assert r_put.status_code == 200, r_put.text
@@ -666,6 +675,8 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
         m4_policy = _stats(policy_latencies_ms)
 
         # ---- M5.1 & M5.2: Server Stop/Restart + Offline Queue & Idempotency Replay ----
+        # Flush any pre-existing events before outage so the offline batch contains only our clean test events.
+        daemon.sync_client.flush_events(max_batches=5)
         _stop_proc(srv_proc)
         srv_proc = None
         _wait_until(
@@ -686,9 +697,15 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
                 duration_sec=0,
                 policy_id=int(daemon.screentime.policy_id),
             )
+        daemon.storage.rebind_unsynced_events(device_id, 1)
         batch_before = daemon.storage.get_unsynced_batch(limit=50)
         assert batch_before is not None and len(batch_before[1]) >= 10
-        saved_batch_key, saved_events = batch_before[0], list(batch_before[1])
+        saved_batch_key = batch_before[0]
+        saved_events = daemon.sync_client._sanitize_batch_events(
+            list(batch_before[1]),
+            active_device_id=device_id,
+            active_child_id=1,
+        )
 
         # Restart server on same port & DB and measure total restart-to-WS-reconnect latency
         t_reconn_start = time.perf_counter()
@@ -704,7 +721,7 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
 
         # Flush offline queued events & test idempotency replay
         flush_res = daemon.sync_client.flush_events(max_batches=5)
-        assert flush_res.get("ok") is True
+        assert flush_res.get("ok") is True, flush_res
 
         # Re-send exact same idempotency_key directly -> must return duplicate=True, accepted=0
         replay_r = daemon.auth_manager.request(
@@ -712,9 +729,9 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
             "/api/v1/events/batch",
             json={"idempotency_key": saved_batch_key, "events": saved_events},
         )
-        assert replay_r.status_code == 200
+        assert replay_r.status_code == 200, f"Replay failed ({replay_r.status_code}): {replay_r.text}"
         replay_body = replay_r.json()
-        assert replay_body.get("duplicate") is True and replay_body.get("accepted") == 0
+        assert replay_body.get("duplicate") is True and replay_body.get("accepted") == 0, replay_body
 
         # Dispatch LOCK command immediately after restart -> Dual Delivery executed
         cmd_t0 = time.perf_counter()
@@ -831,6 +848,7 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
         kill_dir = tmp_dir / "m5_kill_agent"
         kill_dir.mkdir(parents=True, exist_ok=True)
         kill_db_path = kill_dir / "kill_agent.db"
+        today_utc7 = datetime.now(TZ_UTC7).strftime("%Y-%m-%d")
         kill_seed = LocalStorage(kill_db_path)
         kill_seed.init_db()
         kill_secret = "a" * 64
@@ -838,19 +856,21 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
             "policy_id": 1,
             "policy_version": 3,
             "daily_quota_min": {"weekday": 90, "weekend": 120},
+            "weekly_schedule": [[1] * 48 for _ in range(7)],
         }
         kill_seed.save_policy(
             policy_obj=kill_pol,
             signature=compute_policy_hmac(kill_pol, kill_secret),
             policy_secret_hex=kill_secret,
         )
-        kill_seed.update_sync_state(quota_date="2026-12-27", quota_used_sec=420)
+        kill_seed.update_sync_state(quota_date=today_utc7, quota_used_sec=420)
         kill_seed.close()
 
         kill_ipc_port = _find_free_tcp_port()
         kill_dns_port = _find_free_udp_port()
         kill_env = dict(os.environ)
         kill_env["PYTHONUTF8"] = "1"
+        kill_env["PYTHONIOENCODING"] = "utf-8"
         kill_env["FAMILIO_DATA_DIR"] = str(kill_dir)
         kill_proc = subprocess.Popen(
             [
@@ -879,7 +899,34 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
         )
         try:
             _wait_until(lambda: _tcp_port_open(kill_ipc_port), timeout=10.0, desc="M5.3 killable agent")
-            time.sleep(1.0)
+            # Confirm live Agent IPC is responsive and actively flushes a SQLite WAL write before forced kill
+            _wait_until(
+                lambda: _ipc_request(kill_ipc_port, "ping").get("ok") is True,
+                timeout=10.0,
+                interval=0.1,
+                desc="M5.3 killable agent IPC ping",
+            )
+            wal_req = _ipc_request(
+                kill_ipc_port,
+                "request_extra_time",
+                {"requested_minutes": 10, "reason": "M5.3 WAL flush check"},
+            )
+            assert wal_req.get("ok") is True, wal_req
+
+            def _sqlite_has_wal_event() -> bool:
+                c = sqlite3.connect(str(kill_db_path), timeout=2.0)
+                try:
+                    row = c.execute(
+                        "SELECT COUNT(*) FROM event_queue WHERE type = 'unlock_request'"
+                    ).fetchone()
+                    return bool(row and int(row[0]) >= 1)
+                except sqlite3.Error:
+                    return False
+                finally:
+                    c.close()
+
+            _wait_until(_sqlite_has_wal_event, timeout=5.0, interval=0.1, desc="M5.3 SQLite WAL event flushed")
+            time.sleep(0.5)
             kill_proc.kill()
             kill_proc.wait(timeout=5)
         finally:
@@ -889,6 +936,11 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
         conn = sqlite3.connect(str(kill_db_path))
         try:
             integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            wal_event_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM event_queue WHERE type = 'unlock_request'"
+                ).fetchone()[0]
+            )
         finally:
             conn.close()
         rec_storage = LocalStorage(kill_db_path)
@@ -900,7 +952,9 @@ def run_m4_policy_and_m5_m6(py_exe: str, tmp_dir: Path, policy_samples: int = 30
             integrity == "ok"
             and rec_pol is not None
             and int(rec_pol["policy_version"]) == 3
+            and rec_state.get("quota_date") == today_utc7
             and int(rec_state["quota_used_sec"]) >= 420
+            and wal_event_cnt >= 1
         )
 
         return {
