@@ -43,7 +43,7 @@ Tài liệu này khai báo minh bạch các công cụ trí tuệ nhân tạo (A
 
 | Thành viên | Phụ trách chính | Hạng mục đóng góp chủ yếu | Tỷ lệ đóng góp |
 | :---: | :--- | :--- | :---: |
-| **Đ** — Trương Minh Nhật Đăng (`25127028`) | **OGK-Server (`server/`)** | Kiến trúc FastAPI HTTPS/WSS, CSDL SQLite WAL (15 bảng), xác thực JWT/Cookie/CSRF/scrypt, phân quyền 3 vai trò & chống IDOR, Dual Delivery, API Web quản trị & báo cáo, tài liệu Server & báo cáo chính. | **33%** |
-| **V** — Nguyễn Triệu Vy (`25127252`) | **Child Tray UI & Parent UI (`agent/tray_ui/`, `parent_ui/`)** | Thiết kế & triển khai giao diện PySide6 theo Figma/Parentio Light Theme, tầng IPC client phía Tray, đóng gói Windows Tray, 7 tab quản trị phụ huynh, thông báo/lịch/biểu đồ, kiểm thử UI & biên tập video demo. | **34%** |
-| **N** — Võ Thiện Trí Nhân (`25127113`) | **OGK-Agent (`agent/`) & Tích hợp hệ thống** | Enforcers F1/F2 (ScreenTime, AppController SHA-256, LocalDnsProxy 269 mục), TLS Pinning & DPAPI, Named Pipe IPC Server, Windows Service + Session 0 WTS + Watchdog F5, tích hợp 4 chiều, `run_familio.ps1` và bộ kiểm thử chuẩn hóa `/tests`. | **33%** |
+| Trương Minh Nhật Đăng (`25127028`) | **OGK-Server (`server/`)** | Kiến trúc FastAPI HTTPS/WSS, CSDL SQLite WAL (15 bảng), xác thực JWT/Cookie/CSRF/scrypt, phân quyền 3 vai trò & chống IDOR, Dual Delivery, API Web quản trị & báo cáo, tài liệu Server & báo cáo chính. | **33%** |
+| Nguyễn Triệu Vy (`25127252`) | **Child Tray UI & Parent UI (`agent/tray_ui/`, `parent_ui/`)** | Thiết kế & triển khai giao diện PySide6 theo Figma/Parentio Light Theme, tầng IPC client phía Tray, đóng gói Windows Tray, 7 tab quản trị phụ huynh, thông báo/lịch/biểu đồ, kiểm thử UI & biên tập video demo. | **34%** |
+| Võ Thiện Trí Nhân (`25127113`) | **OGK-Agent (`agent/`) & Tích hợp hệ thống** | Enforcers F1/F2 (ScreenTime, AppController SHA-256, LocalDnsProxy 269 mục), TLS Pinning & DPAPI, Named Pipe IPC Server, Windows Service + Session 0 WTS + Watchdog F5, tích hợp 4 chiều, `run_familio.ps1` và bộ kiểm thử chuẩn hóa `/tests`. | **33%** |
 | **Tổng** | — | — | **100%** |

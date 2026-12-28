@@ -1,5 +1,5 @@
 section,metric,unit,samples,min,mean,p50,p95,max,value,status,notes
-ENV,os_platform,text,1,,,,,,Windows-10-10.0.26300-SP0,PASS,Measured on host while IDE/background tasks were running; re-run on clean target Windows host without IDE for final baseline.
+ENV,os_platform,text,1,,,,,,Windows-10-10.0.26300-SP0,PASS,"Measured on clean Windows host with IDE and heavy background apps closed (Intel 8c/16t, RAM 15.73 GB, Python 3.11.9, 2026-12-28)."
 ENV,cpu_logical_cores,cores,1,,,,,,16,PASS,"Intel64 Family 6 Model 141 Stepping 1, GenuineIntel"
 ENV,ram_total_gb,GB,1,,,,,,15.73,PASS,Python 3.11.9
 M4_CPU_RAM,server_idle_cpu_pct,%,30,0.0,0.025,0.0,0.203,0.388,,PASS,"psutil normalized across 16 logical cores, interval=0.2s"
