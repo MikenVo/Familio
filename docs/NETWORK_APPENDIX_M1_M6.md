@@ -184,4 +184,4 @@ Tài liệu này trình bày chi tiết phân tích luồng gói tin (M1), so s�
 | **M6 (Đồng bộ thời gian)** | **Hoàn tất** | `m6_clock_rollback_1pc.jpg`, `m6_clock_skew_toast.jpg` (`+3,639s`), `m6_clock_skew_audit_log.png`, `m6_clock_skew_evidence.txt`. |
 | **Kiểm thử tự động (`/tests`)** | **Hoàn tất (`93/93 PASS`)** | `test_93_pass.png`, `test_01_agent_32_pass.jpg`, `test_02_server_32_pass.jpg`, `test_03_ui_22_pass.jpg`. |
 | **Ảnh giao diện sản phẩm** | **Hoàn tất** | `ui_overview.jpg`, `ui_reports_f3.jpg`, `ui_child_alert.png`. |
-| **Video demo (`/demo/video.mp4`)** | *Đang hoàn thiện (V)* | Đặt bản dựng cuối dài 5–7 phút vào `demo/video.mp4`. |
+| **Video demo (`/demo/video.mp4`)** | **Hoàn tất** | `demo/video.mp4` (`44.46 MB`, `< 100 MB`). |
