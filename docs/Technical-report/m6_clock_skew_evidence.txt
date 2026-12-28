@@ -1,0 +1,13 @@
+=== M6 ONLINE CLOCK SKEW EVIDENCE (2-MACHINE LAN) ===
+Server (Machine A): 192.168.137.31:8443
+Child  (Machine B): 192.168.137.1 (DESKTOP-C5TN27I / Laptop cua May)
+
+--- SQLite audit_logs (action='CLOCK_SKEW_DETECTED', 3 rows) ---
+audit_id=20 | role=agent | child_id=2 | action=CLOCK_SKEW_DETECTED | ip=192.168.137.1 | time=2026-12-28 22:35:28 +07:00 | data={"device_id": "2-1bb33f95-ecdb-4457-864f-1c9bc56926bf", "reported_skew_sec": 0, "actual_diff_sec": 3639}
+audit_id=21 | role=agent | child_id=2 | action=CLOCK_SKEW_DETECTED | ip=192.168.137.1 | time=2026-12-28 22:35:44 +07:00 | data={"device_id": "2-1bb33f95-ecdb-4457-864f-1c9bc56926bf", "reported_skew_sec": 3639, "actual_diff_sec": 3639}
+audit_id=22 | role=agent | child_id=2 | action=CLOCK_SKEW_DETECTED | ip=192.168.137.1 | time=2026-12-28 22:35:59 +07:00 | data={"device_id": "2-1bb33f95-ecdb-4457-864f-1c9bc56926bf", "reported_skew_sec": 3639, "actual_diff_sec": 0}
+
+--- server.err.log (AUDIT clock_skew, 3 lines) ---
+[2026-12-28 22:35:28,467] WARNING: AUDIT clock_skew device_id=2-1bb33f95-ecdb-4457-864f-1c9bc56926bf reported=0 actual_diff=3639
+[2026-12-28 22:35:44,010] WARNING: AUDIT clock_skew device_id=2-1bb33f95-ecdb-4457-864f-1c9bc56926bf reported=3639 actual_diff=3639
+[2026-12-28 22:35:59,365] WARNING: AUDIT clock_skew device_id=2-1bb33f95-ecdb-4457-864f-1c9bc56926bf reported=3639 actual_diff=0
