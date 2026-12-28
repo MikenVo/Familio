@@ -1,0 +1,1231 @@
+% ==============================================================================
+% BÁO CÁO ĐỒ ÁN MÔN HỌC MẠNG MÁY TÍNH — FAMILIO (OPENGUARD KIDS)
+% Phiên bản chuẩn 20–30 trang A4 theo Mục 8 DoAn01.docx (đối chiếu 100% commit 3a50991)
+% Khổ A4 | Font Times 12pt | Giãn dòng 1.3 | Tương thích Overleaf (pdfLaTeX & XeLaTeX)
+% ==============================================================================
+\documentclass[12pt,a4paper]{report}
+
+\usepackage{iftex}
+\ifTUTeX
+  \usepackage{fontspec}
+  \IfFontExistsTF{Times New Roman}{%
+    \setmainfont{Times New Roman}%
+  }{%
+    \setmainfont{TeX Gyre Termes}%
+  }
+  \IfFontExistsTF{Consolas}{%
+    \setmonofont[Scale=0.84]{Consolas}%
+  }{%
+    \setmonofont[Scale=0.84]{DejaVu Sans Mono}%
+  }
+  \usepackage[vietnamese, shorthands=off]{babel}
+\else
+  \usepackage[utf8]{inputenc}
+  \usepackage[T5]{fontenc}
+  \usepackage[vietnamese, shorthands=off]{babel}
+  \usepackage{tgtermes}
+  \renewcommand{\ttdefault}{lmtt}
+\fi
+
+\usepackage{graphicx}
+\usepackage[a4paper, left=2.5cm, right=2cm, top=2.1cm, bottom=2.1cm, headheight=25pt]{geometry}
+\usepackage{setspace}
+\setstretch{1.28}
+\usepackage{parskip}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+\emergencystretch=1.8em
+
+\makeatletter
+\renewcommand{\@pnumwidth}{2.2em}
+\renewcommand{\@tocrmarg}{3.2em}
+\makeatother
+
+\usepackage{xcolor}
+\definecolor{navy}{HTML}{1B365D}
+\definecolor{secblue}{HTML}{1F4E79}
+\definecolor{subblue}{HTML}{2E5A88}
+\definecolor{codefg}{HTML}{0F172A}
+\definecolor{codebg}{HTML}{F8FAFC}
+\definecolor{rowalt}{HTML}{F8FAFC}
+\definecolor{alertred}{HTML}{9B1C1C}
+\definecolor{warnbg}{HTML}{FFFBEB}
+\definecolor{warnbd}{HTML}{B45309}
+\definecolor{mutedgray}{HTML}{4B5563}
+\definecolor{bordergray}{HTML}{CBD5E1}
+
+\usepackage{array}
+\usepackage{longtable}
+\setlength{\LTpre}{3pt}
+\setlength{\LTpost}{3pt}
+\usepackage{colortbl}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\setlist[itemize]{leftmargin=1.5em, itemsep=1pt, topsep=1.5pt, parsep=0pt}
+\setlist[enumerate]{leftmargin=1.7em, itemsep=1pt, topsep=1.5pt, parsep=0pt}
+
+\usepackage{float}
+\usepackage{fancyvrb}
+\usepackage{framed}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{caption}
+\captionsetup[table]{font={bf,small}, labelfont={bf,color=navy}, textfont={bf,color=navy}, skip=4pt, justification=raggedright, singlelinecheck=false}
+\captionsetup[figure]{font={bf,small}, labelfont={bf,color=navy}, textfont={bf,color=navy}, skip=4pt, justification=centering}
+
+\usepackage[hidelinks, unicode, bookmarksnumbered=true]{hyperref}
+
+\addto\captionsvietnamese{%
+  \renewcommand{\chaptername}{CHƯƠNG}%
+  \renewcommand{\contentsname}{MỤC LỤC}%
+  \renewcommand{\listtablename}{DANH MỤC BẢNG BIỂU}%
+  \renewcommand{\listfigurename}{DANH MỤC HÌNH ẢNH}%
+  \renewcommand{\tablename}{Bảng}%
+  \renewcommand{\figurename}{Hình}%
+}
+
+\setcounter{tocdepth}{2}
+\setcounter{secnumdepth}{3}
+
+% Định dạng tiêu đề Chương / Mục / Tiểu mục gọn chuẩn 20-30 trang
+\titleformat{\chapter}[hang]
+  {\normalfont\Large\bfseries\color{navy}}
+  {CHƯƠNG \thechapter.\ }{0pt}
+  {}
+  [\vspace{2pt}{\color{navy}\titlerule[1pt]}]
+\titlespacing*{\chapter}{0pt}{-26pt}{8pt}
+
+\titleformat{\section}
+  {\normalfont\fontsize{13}{15.5}\selectfont\bfseries\color{secblue}}
+  {\thesection.\ }{0pt}{}
+\titlespacing*{\section}{0pt}{8pt}{3pt}
+
+\titleformat{\subsection}
+  {\normalfont\fontsize{12}{14.5}\selectfont\bfseries\itshape\color{subblue}}
+  {\thesubsection.\ }{0pt}{}
+\titlespacing*{\subsection}{0pt}{6pt}{2pt}
+
+\titleformat{\subsubsection}
+  {\normalfont\fontsize{11.5}{14}\selectfont\bfseries\color{navy}}
+  {}{0pt}{}
+\titlespacing*{\subsubsection}{0pt}{5pt}{1.5pt}
+
+% Header & Footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[R]{\small\itshape\color{mutedgray} Báo cáo Đồ án Mạng máy tính --- Familio (OpenGuard Kids)}
+\fancyfoot[C]{\small\color{mutedgray} Trang \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{bordergray}\leaders\hrule height \headrulewidth\hfill}}
+\renewcommand{\footrule}{\hbox to\headwidth{\color{bordergray}\leaders\hrule height \footrulewidth\hfill}}
+
+\fancypagestyle{plain}{%
+  \fancyhf{}
+  \fancyhead[R]{\small\itshape\color{mutedgray} Báo cáo Đồ án Mạng máy tính --- Familio (OpenGuard Kids)}
+  \fancyfoot[C]{\small\color{mutedgray} Trang \thepage}
+  \renewcommand{\headrulewidth}{0.4pt}
+  \renewcommand{\footrulewidth}{0.4pt}
+}
+
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\newcommand{\todo}[1]{\textcolor{alertred}{\textbf{#1}}}
+
+\newenvironment{codebox}{%
+  \def\FrameCommand{\fboxsep=4pt{\color{navy}\vrule width 2.2pt}\hspace{3pt}\colorbox{codebg}}%
+  \MakeFramed{\advance\hsize-\width \FrameRestore}%
+}{%
+  \endMakeFramed
+}
+
+\newenvironment{placeholderbox}{%
+  \def\FrameCommand{\fboxsep=6pt\fcolorbox{warnbd}{warnbg}}%
+  \MakeFramed{\advance\hsize-\width \FrameRestore}\centering
+}{%
+  \endMakeFramed
+}
+
+% Chèn hình an toàn: tự tìm ở thư mục gốc Overleaf hoặc Technical-report/, không báo lỗi khi thiếu ảnh
+\newcommand{\safeimage}[2]{%
+  \begin{figure}[H]
+    \centering
+    \IfFileExists{#1}{%
+      \setlength{\fboxsep}{2pt}\setlength{\fboxrule}{0.5pt}%
+      \fcolorbox{bordergray}{white}{\includegraphics[width=0.88\textwidth, height=0.34\textheight, keepaspectratio]{#1}}%
+    }{%
+      \IfFileExists{Technical-report/#1}{%
+        \setlength{\fboxsep}{2pt}\setlength{\fboxrule}{0.5pt}%
+        \fcolorbox{bordergray}{white}{\includegraphics[width=0.88\textwidth, height=0.34\textheight, keepaspectratio]{Technical-report/#1}}%
+      }{%
+        \fcolorbox{warnbd}{warnbg}{\parbox{0.88\textwidth}{\centering\vspace{5pt}\textcolor{alertred}{\textbf{[Upload tệp \texttt{\detokenize{#1}} từ \texttt{docs/Technical-report/} lên Overleaf để hiển thị hình]}}\vspace{5pt}}}%
+      }%
+    }%
+    \caption{#2}
+  \end{figure}
+}
+
+\begin{document}
+
+% ==============================================================================
+% TRANG BÌA (1 TRANG A4)
+% ==============================================================================
+\begin{titlepage}
+  \centering
+  \vspace*{0.1cm}
+  {\normalsize\bfseries TRƯỜNG ĐẠI HỌC KHOA HỌC TỰ NHIÊN\par}
+  \vspace{0.15cm}
+  {\small\bfseries KHOA CÔNG NGHỆ THÔNG TIN\par}
+
+  \vspace{0.9cm}
+  {\LARGE\bfseries\color{navy} BÁO CÁO ĐỒ ÁN MÔN HỌC\par}
+  \vspace{0.2cm}
+  {\large\bfseries\color{secblue} HỌC PHẦN: MẠNG MÁY TÍNH\par}
+
+  \vspace{0.75cm}
+  \setlength{\fboxrule}{1.4pt}\setlength{\fboxsep}{10pt}%
+  \fcolorbox{navy}{codebg}{%
+    \parbox{14.5cm}{\centering
+      {\normalsize\bfseries\color{secblue} ĐỀ TÀI\par}
+      \vspace{0.25cm}
+      {\large\bfseries\color{navy} XÂY DỰNG HỆ THỐNG BẢO VỆ, KIỂM SOÁT THỜI GIAN SỬ DỤNG VÀ LỌC ỨNG DỤNG/NỘI DUNG MẠNG MINH BẠCH CHO TRẺ EM TRÊN WINDOWS\par}
+      \vspace{0.25cm}
+      {\large\bfseries\color{subblue} FAMILIO (OPENGUARD KIDS)\par}
+    }%
+  }
+  \setlength{\fboxrule}{0.4pt}\setlength{\fboxsep}{3pt}%
+
+  \vspace{0.9cm}
+  \begin{flushleft}
+    \hspace*{0.8cm}\begin{minipage}{14.2cm}
+      \setstretch{1.28}
+      \textbf{Giảng viên hướng dẫn:} ThS. Đỗ Hoàng Cường\\[3pt]
+      \textbf{Mã lớp / Học kỳ:} CSC10008 -- 25C01 -- HK1, 2026--2027\\[3pt]
+      \textbf{Nhóm sinh viên thực hiện (03 thành viên):}\\[2pt]
+      \hspace*{1.2em}1. Trương Minh Nhật Đăng --- 25127028\\[2pt]
+      \hspace*{1.2em}2. Nguyễn Triệu Vy --- 25127252\\[2pt]
+      \hspace*{1.2em}3. Võ Thiện Trí Nhân --- 25127113\\[4pt]
+      \textbf{Mốc mã nguồn báo cáo:} Nhánh \code{main}, commit \code{906956f} (72 commit, GitHub \code{MikenVo/Familio})\\[3pt]
+      \textbf{Trọng tâm đánh giá:} Kỹ thuật hệ thống và kiến trúc mạng
+    \end{minipage}
+  \end{flushleft}
+
+  \vfill
+\end{titlepage}
+
+% ==============================================================================
+% PHẦN MỞ ĐẦU: TÓM TẮT KỸ THUẬT, MỤC LỤC, BẢNG BIỂU & HÌNH ẢNH
+% ==============================================================================
+\pagenumbering{roman}
+
+\phantomsection
+\chapter*{TÓM TẮT KỸ THUẬT}
+\addcontentsline{toc}{chapter}{TÓM TẮT KỸ THUẬT}
+
+Báo cáo trình bày kiến trúc hệ thống, đặc tả giao thức mạng, cài đặt các nhóm chức năng \code{F1}--\code{F5}, kết quả kiểm thử, đánh giá thực nghiệm và phân tích khắc phục lỗi cho đồ án học phần Mạng máy tính: \textbf{Familio (OpenGuard Kids)} --- hệ thống bảo vệ, quản lý thời gian sử dụng và lọc ứng dụng/nội dung mạng minh bạch cho trẻ em trên nền tảng Windows 10/11 (x64), đối chiếu trực tiếp tại nhánh \code{main}, commit \code{906956f} (72 commit).
+
+Hệ thống áp dụng kiến trúc \textbf{Client--Server kết hợp thực thi ngoại tuyến ưu tiên cục bộ (Offline-First)}, phân tách đặc quyền giữa tác nhân cưỡng chế \code{OGK-Agent} (Windows Service \code{LocalSystem} trong Session 0 hoặc \code{Administrator}) và giao diện minh bạch \code{Child Tray UI} (Session 1+, quyền người dùng chuẩn) qua kênh \code{Windows Named Pipe} (\code{\textbackslash{}\textbackslash{}.\textbackslash{}pipe\textbackslash{}FamilioAgent}) dùng Overlapped I/O, danh sách DACL, cờ \code{PIPE\_REJECT\_REMOTE\_CLIENTS} và xác minh Owner SID. Giao tiếp mạng giữa máy trẻ và máy chủ \code{OGK-Server} (FastAPI + Uvicorn cổng \code{8443}, \code{56} route, SQLite WAL \code{15} bảng) sử dụng bắt buộc \code{TLS 1.2+} kèm Certificate Pinning theo mã băm DER SHA-256 của \code{root\_ca.crt}, ký toàn vẹn chính sách bằng \code{HMAC-SHA256} trên Canonical JSON, phân phối lệnh khẩn qua Dual Delivery (\code{WSS /api/v1/ws/agent} + dự phòng \code{Heartbeat}) và đồng bộ sự kiện chống trùng bằng \code{idempotency\_key}.
+
+Bộ kiểm thử tự động đạt \textbf{93/93 PASS} (86 unit test, 7 kịch bản tích hợp E2E HTTPS/WSS); kiểm tra tĩnh đạt \textbf{0} lỗi; \textbf{28} lỗi mức Trung bình--Nghiêm trọng (\code{[B01]}--\code{[B28]}) đã được khắc phục. Kết quả đo tự động M4--M6 trên máy Windows sạch ghi nhận tỷ lệ chặn DNS đạt \textbf{30/30 (100.00\%)}, dương tính giả giáo dục \textbf{0/20 (0.00\%)}, độ trễ DNS Cache Hit \code{p50 = 0.877 ms}, độ trễ áp dụng chính sách đầu cuối E2E \code{p50 = 106.261 ms}, nối lại WebSocket sau khởi động lại Server trong \code{1,633.63 ms} và thực thi lệnh \code{LOCK} trong \code{35.09 ms}.
+
+\clearpage
+\tableofcontents
+\clearpage
+\listoftables
+\vspace{0.6cm}
+\listoffigures
+\clearpage
+\pagenumbering{arabic}
+
+\chapter{TỔNG QUAN ĐỀ TÀI \& PHẠM VI}
+
+\section{Mục tiêu kỹ thuật và phạm vi triển khai}
+
+Đồ án xây dựng hệ thống \textbf{Familio (OpenGuard Kids)} trên nền tảng \textbf{Windows 10/11 (x64)} theo nguyên tắc \textit{``Công cụ đồng hành, không phải phần mềm theo dõi lén''}, tập trung vào ba yêu cầu kỹ thuật cốt lõi của lĩnh vực mạng máy tính và kỹ thuật hệ thống:
+
+
+\begin{enumerate}
+
+\item \textbf{Cưỡng chế tin cậy ở tầng hệ điều hành và tầng mạng cục bộ (\code{F1}--\code{F2}):} Quản lý hạn mức thời gian theo ngày thường/cuối tuần, lịch tuần \code{7x48} (độ phân giải 30 phút), đếm thời gian thực theo cơ chế Hybrid Idle \code{5} phút kết hợp Monotonic Clock chống chỉnh giờ/ngày; kiểm soát ứng dụng theo tên tiến trình và mã băm \code{SHA-\allowbreak{}256} chống đổi tên \code{.\allowbreak{}exe}; lọc tên miền bằng \code{Local\allowbreak{}Dns\allowbreak{}Proxy} trên \code{127.0.0.1:\allowbreak{}53} và \code{[:\allowbreak{}:\allowbreak{}1]:\allowbreak{}53} (chặn tên miền + miền con, ép SafeSearch \code{14} miền, chặn \code{15} endpoint DoH và \code{4} miền canary), kết hợp Watchdog chống đổi DNS thủ công và vận hành liên tục khi mất mạng (\textit{Offline-First}).
+
+\item \textbf{Truyền thông mạng bảo mật, thời gian thực và chống trùng lặp (\code{F4}--\code{F5}):} Mã hóa kênh truyền bằng \code{TLS 1.2+} kèm Certificate Pinning (\code{DER SHA-\allowbreak{}256} của \code{root\_\allowbreak{}ca.\allowbreak{}crt}), ký toàn vẹn chính sách bằng \code{HMAC-\allowbreak{}SHA256} trên Canonical JSON, phân phối lệnh khẩn qua Dual Delivery (\code{Web\allowbreak{}Socket} + dự phòng \code{Heartbeat}, độ trễ \code{\textless{} 5s}), đồng bộ sự kiện theo lô chống trùng bằng \code{idempotency\_\allowbreak{}key}, xác thực \code{scrypt} + lockout \code{5} lần/\code{15} phút, phiên Web \code{Http\allowbreak{}Only/\allowbreak{}Secure/\allowbreak{}Same\allowbreak{}Site=\allowbreak{}Lax} + CSRF + WS \code{Origin}, mã hóa \code{AES-\allowbreak{}256-\allowbreak{}GCM} trên Server và Windows DPAPI + Protected NTFS ACL trên máy trẻ, kiểm soát truy cập 3 vai trò (\code{parent}, \code{child-\allowbreak{}view}, \code{admin}) chống IDOR ở tầng truy vấn SQL.
+
+\item \textbf{Minh bạch, tối thiểu hóa dữ liệu và chống lạm dụng (\code{F3}--\code{F5}):} Thu thập đúng lược đồ \code{7} trường / \code{9} loại sự kiện, chỉ lưu tên miền cấp hai (SLD), tuyệt đối không giải mã HTTPS, không keylogger, không chụp màn hình; tự động xóa dữ liệu sau \code{90} ngày kèm lệnh xóa đồng bộ Server + Agent (\code{WIPE\_\allowbreak{}LOCAL\_\allowbreak{}DATA}); gắn điểm ghép đôi \code{8} ký tự (hạn \code{10} phút) với sự đồng ý của phụ huynh theo Điều 20 Nghị định \code{13/\allowbreak{}2023/\allowbreak{}NĐ-CP}; bắt buộc hiển thị biểu tượng khay hệ thống và tự dừng sạch sau \code{90} giây nếu biểu tượng không hiện diện (chống stalkerware).
+
+\end{enumerate}
+
+Phạm vi triển khai hỗ trợ hai chế độ: \textbf{chế độ thật mặc định} (CSDL trống 100\%, khóa màn hình thật \code{Lock\allowbreak{}Work\allowbreak{}Station}, chặn app thật, DNS cổng \code{53}, bắt buộc quyền Administrator/Windows Service trên máy trẻ) và \textbf{chế độ Safe Mode (\code{-Safe\allowbreak{}Mode})} phục vụ kiểm thử/trình diễn an toàn (không khóa màn hình thật, DNS cổng \code{15353}, nạp dữ liệu mẫu \code{Bé Minh}).
+
+
+\section{Ngăn xếp công nghệ thực tế}
+
+Toàn bộ các phân hệ dùng chung duy nhất một môi trường Python \code{3.11} (\code{.\allowbreak{}venv}) cài đặt bằng \code{setup.\allowbreak{}ps1} qua tệp khóa phiên bản \code{requirements.\allowbreak{}txt} ở thư mục gốc.
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{2.64cm}|>{\raggedright\arraybackslash}p{6.08cm}|>{\raggedright\arraybackslash}p{6.08cm}|}
+\caption{Ngăn xếp công nghệ thực tế của hệ thống Familio (commit \code{3a50991})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Phân hệ / Lớp}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Công nghệ \& Thư viện thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Vai trò kỹ thuật chính}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Phân hệ / Lớp}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Công nghệ \& Thư viện thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Vai trò kỹ thuật chính}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{OGK-Server (\code{server/\allowbreak{}})} & Python \code{3.11}, \code{Fast\allowbreak{}API 0.135.1}, \code{Uvicorn 0.41.0}, \code{Pydantic 2.12.5}, \code{SQLite} (WAL, \code{sqlite3} chuẩn), \code{cryptography 46.0.5}, \code{Py\allowbreak{}JWT} & Phục vụ \code{56} route HTTPS/WSS cổng \code{8443}, quản lý \code{15} bảng, \code{scrypt}, \code{AES-\allowbreak{}256-\allowbreak{}GCM}, \code{HMAC-\allowbreak{}SHA256}, phát hành chứng chỉ X.509v3 RFC 5280 (\code{gen\_\allowbreak{}certs.\allowbreak{}py}). \\ \hline
+\rowcolor{rowalt} \textbf{OGK-Agent (\code{agent/\allowbreak{}})} & Python \code{3.11}, \code{psutil 7.2.2}, \code{pywin32 311}, \code{dnslib 0.9.26}, \code{httpx 0.28.1}, \code{websockets 16.0}, \code{ctypes} Win32/WTS/DPAPI & Windows Service \code{Local\allowbreak{}System} (SCM Recovery \code{5s->15s->60s}), \code{Screen\allowbreak{}Time\allowbreak{}Enforcer}, \code{App\allowbreak{}Controller}, \code{Local\allowbreak{}Dns\allowbreak{}Proxy}, \code{Ipc\allowbreak{}Pipe\allowbreak{}Server}, SQLite cục bộ \code{5} bảng. \\ \hline
+\textbf{Web Dashboard (\code{/\allowbreak{}dashboard})} & HTML5, CSS3, ES6 JavaScript thuần (\code{0} CDN ngoài, \code{0} \code{inner\allowbreak{}HTML}, CSP chặt) & Giao diện quản trị phụ huynh chính hỗ trợ điện thoại và máy tính, \code{7} tab chức năng, xuất báo cáo CSV/PDF (\code{@media print}). \\ \hline
+\rowcolor{rowalt} \textbf{Child Tray UI \& Parentio} & \code{Py\allowbreak{}Side6 6.10.2} (\code{agent/\allowbreak{}tray\_\allowbreak{}ui/\allowbreak{}}, \code{parent\_\allowbreak{}ui/\allowbreak{}} --- mở rộng) & Giao diện minh bạch trên máy trẻ (khay hệ thống, nhắc nghỉ mắt \code{20-\allowbreak{}20-\allowbreak{}20}, IPC V2) và ứng dụng desktop phụ huynh mở rộng đồng bộ \code{7} tab qua REST/WSS. \\ \hline
+\textbf{Kiểm thử \& Triển khai} & \code{pytest 9.2.0}, \code{setup.\allowbreak{}ps1}, \code{run\_\allowbreak{}familio.\allowbreak{}ps1}, \code{tests/\allowbreak{}run\_\allowbreak{}tests.\allowbreak{}ps1}, \code{tests/\allowbreak{}benchmark\_\allowbreak{}m4\_\allowbreak{}m6.\allowbreak{}py} & Tự động hóa cài đặt 1 lệnh, chạy đa vai trò (\code{All}/\code{Server}/\code{Child}, \code{-Lan}, \code{-Cloudflare\allowbreak{}Url}), chạy \code{93} bài test và đo thực nghiệm M4--M6. \\ \hline
+\end{longtable}
+}
+
+\section{Phân công thành viên và đánh giá tỷ lệ đóng góp}
+
+{
+\scriptsize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\centering\arraybackslash}p{0.85cm}|>{\raggedright\arraybackslash}p{1.63cm}|>{\centering\arraybackslash}p{1.43cm}|>{\raggedright\arraybackslash}p{3.32cm}|>{\raggedright\arraybackslash}p{5.11cm}|>{\centering\arraybackslash}p{1.56cm}|}
+\caption{Phân công nhiệm vụ và tỷ lệ đóng góp của 03 thành viên trong nhóm} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{STT}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Họ và tên}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{MSSV}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Phân hệ phụ trách chính}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Nội dung đóng góp kỹ thuật chủ yếu}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tỷ lệ đóng góp (\%)}}} \\
+\hline
+\endfirsthead
+\multicolumn{6}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{STT}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Họ và tên}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{MSSV}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Phân hệ phụ trách chính}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Nội dung đóng góp kỹ thuật chủ yếu}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tỷ lệ đóng góp (\%)}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+1 & Trương Minh Nhật Đăng & 25127028 & \code{OGK-\allowbreak{}Server} (\code{server/\allowbreak{}}) & FastAPI HTTPS/WSS (\code{56} route), SQLite WAL (\code{15} bảng), xác thực \code{scrypt}/JWT/Cookie/CSRF, RBAC 3 vai trò \& chống IDOR, Dual Delivery, AES-256-GCM, tài liệu Server \& báo cáo chính. & \textbf{33\%} \\ \hline
+\rowcolor{rowalt} 2 & Nguyễn Triệu Vy & 25127252 & \code{Child Tray UI} \& \code{Parentio} (\code{agent/\allowbreak{}tray\_\allowbreak{}ui/\allowbreak{}}, \code{parent\_\allowbreak{}ui/\allowbreak{}}) & Giao diện PySide6 phía trẻ \& ứng dụng phụ huynh mở rộng (\code{7} tab, Light/Dark Mode), IPC client phía Tray, HTTPS/WSS client, popup cảnh báo/thưởng giờ/20-20-20, kiểm thử UI \& biên tập video demo. & \textbf{34\%} \\ \hline
+3 & Võ Thiện Trí Nhân & 25127113 & \code{OGK-\allowbreak{}Agent} (\code{agent/\allowbreak{}}), \code{/\allowbreak{}dashboard}, \code{/\allowbreak{}tests} & Enforcers F1--F2 (\code{Screen\allowbreak{}Time}, \code{App\allowbreak{}Controller} SHA-256, \code{Local\allowbreak{}Dns\allowbreak{}Proxy}), TLS Pinning \& DPAPI, Named Pipe IPC, Windows Service + Anti-Stalkerware, Web \code{/\allowbreak{}dashboard}, \code{run\_\allowbreak{}familio.\allowbreak{}ps1}, \code{/\allowbreak{}tests} \& benchmark M4--M6. & \textbf{33\%} \\ \hline
+\rowcolor{rowalt}  & \textbf{Tổng cộng} &  &  &  & \textbf{100\%} \\ \hline
+\end{longtable}
+}
+
+{\small\itshape\color{mutedgray} (Tỷ lệ đóng góp \code{33\% /\allowbreak{} 34\% /\allowbreak{} 33\%} (tổng \code{100\%}) đã được 03 thành viên thống nhất đồng thuận và khai báo đồng bộ tại \code{docs/\allowbreak{}AI\_\allowbreak{}USAGE.\allowbreak{}md}.)}
+
+
+\section{Cấu trúc thư mục kho mã nguồn và tiến trình phát triển}
+
+Tính đến commit \code{906956f} trên nhánh \code{main} (\code{72} commit, mốc thẻ từ \code{v1} đến \code{v13-\allowbreak{}pre-\allowbreak{}benchmark-\allowbreak{}and-\allowbreak{}docs}), mã nguồn được tổ chức gọn theo phân hệ độc lập, gom toàn bộ dữ liệu chạy thử vào \code{.\allowbreak{}runtime/\allowbreak{}} (bị loại khỏi Git):
+
+
+\begin{codebox}
+\begin{Verbatim}[fontsize=\tiny, baselinestretch=0.96]
+Familio/
+|-- requirements.txt | setup.ps1 | run_familio.ps1 | README.md
+|-- agent/
+|   |-- main.py | requirements.txt | data/domain_categories.json (269 mục)
+|   |-- enforcer/ (screentime.py, app_controller.py, dns_proxy.py)
+|   |-- network/  (tls_client.py, auth_manager.py, sync_client.py, ws_client.py, command_dispatcher.py)
+|   |-- ipc/pipe_server.py | security/ (dpapi_store.py, fs_acl.py) | storage/db.py (5 bảng)
+|   |-- service/  (win_service.py, logging_setup.py) | tray_ui/ (PySide6 Child Tray UI)
+|-- server/       (main.py [56 routes], database.py [15 bảng], auth.py, auth_web.py,
+|                  crypto_utils.py, ws_manager.py, rate_limit.py, gen_certs.py, seed.py)
+|-- dashboard/    (index.html, assets/app.js, assets/styles.css -- Web mobile-first)
+|-- parent_ui/    (Thành phần mở rộng desktop PySide6 đồng bộ 7 tab)
+|-- tests/        (run_tests.ps1, benchmark_m4_m6.py, fixtures/test_domains_60.json,
+|                  unit/ [86 test], integration/ [7 E2E test])
+|-- docs/         (PRIVACY.md, THREATMODEL.md, AI_USAGE.md, USER_GUIDE.md,
+|                  NETWORK_APPENDIX_M1_M6.md, benchmark_results.csv, Technical-report/)
+`-- demo/         (.gitkeep -- nơi lưu video.mp4 dài 5-7 phút)
+\end{Verbatim}
+\end{codebox}
+
+\chapter{KIẾN TRÚC HỆ THỐNG \& GIAO THỨC}
+
+\section{Sơ đồ kiến trúc tổng thể và mô hình triển khai mạng}
+
+Hệ thống tách biệt rõ \textbf{mặt phẳng cưỡng chế} (chạy đặc quyền cao trên máy trẻ), \textbf{mặt phẳng hiển thị minh bạch} (chạy quyền người dùng chuẩn), và \textbf{mặt phẳng điều phối tập trung} (máy chủ \code{OGK-\allowbreak{}Server} phục vụ đồng thời Agent và giao diện phụ huynh):
+
+
+\begin{codebox}
+\begin{Verbatim}[fontsize=\scriptsize, baselinestretch=0.96]
+   MÁY CỦA TRẺ (Windows 10/11 x64)                      MÁY CHỦ (LAN / Local / Tunnel)
++-------------------------------------------+       +-------------------------------------+
+| OGK-Agent (Windows Service LocalSystem)   |  TLS  | OGK-Server (FastAPI + Uvicorn :8443)|
+|  - ScreenTimeEnforcer (Monotonic + 7x48)  |<=====>|  - 56 REST/WSS routes               |
+|  - AppController (SHA-256 + Group Budget) | HTTPS |  - Auth scrypt + JWT + Cookie/CSRF  |
+|  - LocalDnsProxy (127.0.0.1:53 & [::1]:53)|  WSS  |  - Dual Delivery (WS + Heartbeat)   |
+|  - Policy HMAC-SHA256 + DPAPI + NTFS ACL  | (Pin) |  - SQLite WAL (15 bảng, AES-256-GCM)|
+|  - SQLite cục bộ (ogk_agent.db, 5 bảng)   |       +-----------------^-------------------+
++--------------------^----------------------+                         | HTTPS Cookie+CSRF
+                     | Windows Named Pipe                             | + WSS /ws/parent
+                     | \\.\pipe\FamilioAgent                          v
+                     | (Overlapped I/O, DACL,       +-------------------------------------+
+                     |  Owner SID, NDJSON <=64KiB)  | Web /dashboard (chính, mobile-first)|
++--------------------v----------------------+       | Parentio Desktop parent_ui/ (mở rộng)|
+| Child Tray UI (Session 1+, Standard User) |       +-------------------------------------+
+|  - Đồng hồ còn lại, Xin thêm giờ, 20-20-20|
+|  - Hôm nay em đã dùng gì, Nhật ký thay đổi|
++-------------------------------------------+
+\end{Verbatim}
+\end{codebox}
+
+Hệ thống hỗ trợ 3 mô hình kết nối mạng thực tế qua \code{run\_\allowbreak{}familio.\allowbreak{}ps1} (tất cả đều giữ mã hóa \code{TLS 1.2+} và Certificate Pinning):
+
+
+\begin{codebox}
+\begin{Verbatim}[fontsize=\scriptsize, baselinestretch=0.96]
+(A) 1 MÁY CỤC BỘ (.\run_familio.ps1 -SafeMode):
+    Server 127.0.0.1:8443 <== TLS Pinning ==> Agent <-- Pipe/TCP :47890 --> Child Tray UI
+(B) 2 MÁY MẠNG LAN (-Role Server -Lan | -Role Child -ServerUrl https://<LAN_IP>:8443):
+    Máy Server phát root_ca.crt + server.crt (SAN=LAN_IP); Điện thoại cài /ca.crt;
+    Máy Trẻ mang root_ca.crt + root_ca_sha256.txt xác minh DER SHA-256 trước khi nối.
+(C) TRUY CẬP TỪ XA (.\run_familio.ps1 -Lan -CloudflareUrl https://<id>.trycloudflare.com):
+    Điện thoại (4G/Wi-Fi) ==HTTPS/WSS==> Cloudflare Edge ==cloudflared==> Server :8443
+    (Server gắn OGK_CORS_ORIGINS động và đọc CF-Connecting-IP cho RateLimitMiddleware).
+\end{Verbatim}
+\end{codebox}
+
+\safeimage{ui_overview.jpg}{Ảnh chụp màn hình tổng quan các phân hệ đang chạy đồng bộ trên Windows: Parentio (trái) và Child Tray UI (phải) khớp trạng thái trực tuyến và thời gian còn lại}
+
+\section{Bảng thành phần, trách nhiệm và phân tách đặc quyền}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{2.15cm}|>{\raggedright\arraybackslash}p{4.22cm}|>{\raggedright\arraybackslash}p{4.22cm}|>{\raggedright\arraybackslash}p{3.90cm}|}
+\caption{Thành phần hệ thống, trách nhiệm kỹ thuật, giao tiếp và đặc quyền thực thi} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Thành phần / Thư mục}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trách nhiệm kỹ thuật chính}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế giao tiếp}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức đặc quyền}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Thành phần / Thư mục}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trách nhiệm kỹ thuật chính}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế giao tiếp}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức đặc quyền}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{\code{OGK-\allowbreak{}Server}} (\code{server/\allowbreak{}}) & Xác thực phụ huynh/thiết bị, mô hình \code{1:\allowbreak{}n:\allowbreak{}m}, quản lý \code{15} bảng, ký HMAC-SHA256 chính sách, phát lệnh Dual Delivery, tổng hợp báo cáo, kiểm toán, tự xóa 90 ngày. & HTTPS REST \& WSS cổng \code{8443} (\code{TLS 1.2+}). & Tài khoản người dùng chuẩn (không cần Admin). \\ \hline
+\rowcolor{rowalt} \textbf{\code{OGK-\allowbreak{}Agent}} (\code{agent/\allowbreak{}}) & Thực thi Offline-First: đếm giờ Monotonic, khóa \code{Lock\allowbreak{}Work\allowbreak{}Station}/WTS, chặn app SHA-256, \code{Local\allowbreak{}Dns\allowbreak{}Proxy}, chống đổi DNS, đồng bộ lô sự kiện, Tray Watchdog \code{90s}. & HTTPS/WSS tới Server (Pinning); Named Pipe tới Tray UI; UDP/53 DNS. & Windows Service \code{Local\allowbreak{}System} (Session 0) hoặc \code{Administrator}. \\ \hline
+\textbf{\code{Child Tray UI}} (\code{agent/\allowbreak{}tray\_\allowbreak{}ui/\allowbreak{}}) & Minh bạch thời gian còn lại, cảnh báo \code{10/\allowbreak{}5/\allowbreak{}1} phút, lý do chặn \code{Child\allowbreak{}Alert}, \textit{``Hôm nay em đã dùng gì''}, \textit{``Nhật ký thay đổi''}, xin thêm giờ, nhiệm vụ thưởng, nghỉ mắt \code{20-\allowbreak{}20-\allowbreak{}20}. & Named Pipe \code{\textbackslash{}\allowbreak{}\textbackslash{}\allowbreak{}.\allowbreak{}\textbackslash{}\allowbreak{}pipe\textbackslash{}\allowbreak{}Familio\allowbreak{}Agent} (hoặc TCP \code{:\allowbreak{}47890} ở \code{-Safe\allowbreak{}Mode}). & Session 1+, Windows Standard User (không giữ token mạng). \\ \hline
+\rowcolor{rowalt} \textbf{\code{Web /\allowbreak{}dashboard}} (\code{dashboard/\allowbreak{}}) & \textbf{Giao diện phụ huynh chính} (HTML5/CSS3/ES6 thuần, mobile-first, 0 CDN, CSP chặt): quản lý hồ sơ, lịch \code{7x48}, danh sách app/web, lệnh khẩn, duyệt yêu cầu, báo cáo CSV/PDF. & HTTPS \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}*} (Cookie + CSRF) \& WSS \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}ws/\allowbreak{}parent}. & Trình duyệt điện thoại / máy tính. \\ \hline
+\textbf{\code{Parentio Desktop}} (\code{parent\_\allowbreak{}ui/\allowbreak{}}) & \textbf{Thành phần mở rộng} (ứng dụng desktop PySide6 song song Web Dashboard, đồng bộ cùng \code{7} tab, toast real-time, xuất PDF qua \code{QPrinter} --- giải trình \code{C13}). & Dùng chung hoàn toàn REST Cookie/CSRF và WSS \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}ws/\allowbreak{}parent}. & Tài khoản người dùng chuẩn trên máy phụ huynh. \\ \hline
+\end{longtable}
+}
+
+\section{\texorpdfstring{Mô hình cơ sở dữ liệu và cơ chế khởi tạo \code{init\_\allowbreak{}db(\allowbreak{})}}{Mô hình cơ sở dữ liệu và cơ chế khởi tạo init\_db()}}
+
+\subsection{\texorpdfstring{Cơ sở dữ liệu máy chủ \code{ogk\_\allowbreak{}server.\allowbreak{}db} (15 bảng --- SQLite WAL)}{Cơ sở dữ liệu máy chủ ogk\_server.db (15 bảng - SQLite WAL)}}
+
+\code{server/\allowbreak{}database.\allowbreak{}py} bật \code{PRAGMA journal\_\allowbreak{}mode=\allowbreak{}WAL}, \code{PRAGMA foreign\_\allowbreak{}keys=\allowbreak{}ON}, \code{PRAGMA busy\_\allowbreak{}timeout=\allowbreak{}5000} và dùng cơ chế di trú idempotent trong \code{init\_\allowbreak{}db(\allowbreak{})} (\code{CREATE TABLE IF NOT EXISTS} kết hợp kiểm tra cột \code{ALTER TABLE} và tự động nâng cấp mã hóa bản ghi cũ \code{policy\_\allowbreak{}secret}/\code{csrf\_\allowbreak{}token} sang \code{AES-\allowbreak{}256-\allowbreak{}GCM}, \code{session\_\allowbreak{}id} sang \code{SHA-\allowbreak{}256} --- giải trình \code{C16}). Chi tiết DDL đầy đủ lưu tại \code{server/\allowbreak{}database.\allowbreak{}py}.
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\centering\arraybackslash}p{1.15cm}|>{\raggedright\arraybackslash}p{4.85cm}|>{\raggedright\arraybackslash}p{8.81cm}|}
+\caption{Danh mục 15 bảng ứng dụng trong cơ sở dữ liệu máy chủ \code{ogk\_\allowbreak{}server.\allowbreak{}db}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{STT}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tên bảng}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Vai trò và cột/ràng buộc kỹ thuật trọng yếu}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{STT}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tên bảng}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Vai trò và cột/ràng buộc kỹ thuật trọng yếu}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+1 & \code{parents} & Tài khoản phụ huynh/người xem: \code{email} (UNIQUE), \code{password\_\allowbreak{}hash} (\code{scrypt}), \code{role} (\code{parent}/\code{child-\allowbreak{}view}/\code{admin}), \code{linked\_\allowbreak{}child\_\allowbreak{}id}. \\ \hline
+\rowcolor{rowalt} 2 & \code{children} & Hồ sơ trẻ (\code{1 parent :\allowbreak{} n children}): \code{child\_\allowbreak{}id}, \code{parent\_\allowbreak{}id} (FK), \code{display\_\allowbreak{}name}, \code{age\_\allowbreak{}group} (\code{6-\allowbreak{}11}). \\ \hline
+3 & \code{enroll\_\allowbreak{}codes} & Mã ghép đôi \code{8} ký tự dùng một lần (hạn \code{10} phút): \code{code}, \code{child\_\allowbreak{}id}, \code{expires\_\allowbreak{}at}, \code{used}. \\ \hline
+\rowcolor{rowalt} 4 & \code{devices} & Thiết bị của trẻ (\code{1 child :\allowbreak{} m devices}): \code{device\_\allowbreak{}id}, \code{device\_\allowbreak{}fingerprint} (\code{SHA-\allowbreak{}256(\allowbreak{}Machine\allowbreak{}Guid)}), \code{policy\_\allowbreak{}secret} (mã hóa \code{AES-\allowbreak{}256-\allowbreak{}GCM}), \code{status} (\code{ACTIVE}/\code{REVOKED}), \code{quota\_\allowbreak{}used\_\allowbreak{}sec}, \code{pause\_\allowbreak{}until}, \code{last\_\allowbreak{}heartbeat\_\allowbreak{}at}. \\ \hline
+5 & \code{refresh\_\allowbreak{}tokens} & Lưu băm \code{SHA-\allowbreak{}256} của Refresh Token (hạn \code{7} ngày), gắn \code{device\_\allowbreak{}id} và cờ \code{revoked}. \\ \hline
+\rowcolor{rowalt} 6 & \code{policies} & Chính sách JSON theo \code{child\_\allowbreak{}id}, tăng \code{policy\_\allowbreak{}version} nguyên tử (chống ghi đè bằng \code{409 Conflict}). \\ \hline
+7 & \code{event\_\allowbreak{}batches} & Lưu \code{idempotency\_\allowbreak{}key} (\code{UNIQUE}) chống ghi trùng lô sự kiện khi Agent gửi lại sau mất mạng. \\ \hline
+\rowcolor{rowalt} 8 & \code{events} & Lưu sự kiện hoạt động chuẩn \code{7} trường F3 (\code{ts}, \code{device\_\allowbreak{}id}, \code{child\_\allowbreak{}id}, \code{type}, \code{subject}, \code{duration\_\allowbreak{}sec}, \code{policy\_\allowbreak{}id}), tự động xóa quá \code{90} ngày. \\ \hline
+9 & \code{commands} & Hàng đợi lệnh điều khiển Dual Delivery (\code{LOCK}, \code{UNLOCK}, \code{ADD\_\allowbreak{}TIME}, \code{SYNC\_\allowbreak{}POLICY}, \code{PAUSE}, \code{WIPE\_\allowbreak{}LOCAL\_\allowbreak{}DATA}, \code{REFRESH\_\allowbreak{}STATUS}), trạng thái \code{PENDING}/\code{EXECUTED}/\code{FAILED}. \\ \hline
+\rowcolor{rowalt} 10 & \code{web\_\allowbreak{}sessions} & Phiên đăng nhập Web/Parentio hạn \code{12} giờ: \code{session\_\allowbreak{}id} (lưu băm \code{SHA-\allowbreak{}256}), \code{csrf\_\allowbreak{}token} (mã hóa \code{AES-\allowbreak{}256-\allowbreak{}GCM}), \code{expires\_\allowbreak{}at}. \\ \hline
+11 & \code{login\_\allowbreak{}attempts} & Theo dõi số lần nhập sai mật khẩu theo \code{email} độc lập IP (khóa tạm \code{15} phút sau \code{5} lần sai). \\ \hline
+\rowcolor{rowalt} 12 & \code{audit\_\allowbreak{}logs} & Nhật ký kiểm toán bất biến: \code{actor\_\allowbreak{}type}, \code{actor\_\allowbreak{}id}, \code{action}, \code{old\_\allowbreak{}value\_\allowbreak{}json}, \code{new\_\allowbreak{}value\_\allowbreak{}json}, \code{ip\_\allowbreak{}address}, \code{created\_\allowbreak{}at}. \\ \hline
+13 & \code{unlock\_\allowbreak{}request\_\allowbreak{}decisions} & Trạng thái duyệt yêu cầu xin thêm giờ (\code{PENDING}/\code{APPROVED}/\code{DENIED}), tự xóa theo chu kỳ \code{90} ngày. \\ \hline
+\rowcolor{rowalt} 14 & \code{reward\_\allowbreak{}tasks} & Danh sách nhiệm vụ thưởng giờ hai chiều (\code{ASSIGNED}/\code{CHILD\_\allowbreak{}DONE}/\code{COMPLETED}), cộng thưởng an toàn giao dịch. \\ \hline
+15 & \code{device\_\allowbreak{}apps} & Danh mục ứng dụng người dùng cài/chạy trên máy trẻ (đã lọc hệ thống) để phụ huynh cấu hình chặn trực quan. \\ \hline
+\end{longtable}
+}
+
+\subsection{\texorpdfstring{Cơ sở dữ liệu cục bộ máy trẻ \code{ogk\_\allowbreak{}agent.\allowbreak{}db} (5 bảng --- SQLite WAL)}{Cơ sở dữ liệu cục bộ máy trẻ ogk\_agent.db (5 bảng - SQLite WAL)}}
+
+Trên máy trẻ, \code{agent/\allowbreak{}storage/\allowbreak{}db.\allowbreak{}py :\allowbreak{}:\allowbreak{} Local\allowbreak{}Storage} quản lý \code{5} bảng trong thư mục khóa Protected NTFS ACL (chỉ \code{SYSTEM}/\code{Administrators} được ghi):
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\centering\arraybackslash}p{1.15cm}|>{\raggedright\arraybackslash}p{4.85cm}|>{\raggedright\arraybackslash}p{8.81cm}|}
+\caption{Danh mục 5 bảng trong cơ sở dữ liệu cục bộ \code{ogk\_\allowbreak{}agent.\allowbreak{}db}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{STT}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tên bảng}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trách nhiệm trong cơ chế Offline-First \& phục hồi sau sự cố}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{STT}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tên bảng}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trách nhiệm trong cơ chế Offline-First \& phục hồi sau sự cố}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+1 & \code{device\_\allowbreak{}config} & Lưu \code{device\_\allowbreak{}id}, \code{child\_\allowbreak{}id}, \code{child\_\allowbreak{}name}, \code{server\_\allowbreak{}url} (không lưu token mạng --- bí mật lưu riêng ở DPAPI). \\ \hline
+\rowcolor{rowalt} 2 & \code{policy\_\allowbreak{}cache} & Lưu bản sao chính sách gần nhất (\code{policy\_\allowbreak{}version}, \code{policy\_\allowbreak{}json}, \code{signature\_\allowbreak{}hmac}), xác minh HMAC-SHA256 trước khi nạp. \\ \hline
+3 & \code{event\_\allowbreak{}queue} & Hàng đợi đệm sự kiện ngoại tuyến kèm \code{batch\_\allowbreak{}key} (\code{UUID}) cố định cho đến khi Server xác nhận \code{200 OK}. \\ \hline
+\rowcolor{rowalt} 4 & \code{sync\_\allowbreak{}state} & Trạng thái bền vững qua reboot/kill: \code{quota\_\allowbreak{}date}, \code{quota\_\allowbreak{}used\_\allowbreak{}sec}, \code{lock\_\allowbreak{}active}, \code{lock\_\allowbreak{}remaining\_\allowbreak{}sec}, \code{last\_\allowbreak{}sync\_\allowbreak{}at}, \code{pause\_\allowbreak{}until}, \code{fail\_\allowbreak{}open\_\allowbreak{}active}. \\ \hline
+5 & \code{processed\_\allowbreak{}commands} & Lưu \code{command\_\allowbreak{}id} đã thực thi để bảo đảm tính idempotent khi lệnh đến đồng thời qua cả WebSocket và Heartbeat. \\ \hline
+\end{longtable}
+}
+
+\section{Đặc tả chi tiết 5 giao thức và vòng đời hệ thống}
+
+\subsection{Giao thức Ghép đôi (Enrollment) \& Cơ sở pháp lý Nghị định 13/2023/NĐ-CP}
+
+\begin{enumerate}
+
+\item Phụ huynh đăng nhập Web Dashboard/Parentio, tạo hồ sơ trẻ và gọi \code{POST /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}children/\allowbreak{}\{id\}/\allowbreak{}enroll-\allowbreak{}code} (bắt buộc Cookie phiên + \code{X-\allowbreak{}CSRF-\allowbreak{}Token}) để sinh mã một lần 8 ký tự (\code{XXXX-\allowbreak{}XXXX}, hiệu lực \code{10} phút). Đây là điểm ghi nhận \textbf{sự đồng ý chủ động của người đại diện hợp pháp theo Điều 20 Nghị định 13/2023/NĐ-CP} và được ghi ngay vào \code{audit\_\allowbreak{}logs}.
+
+\item Trên máy trẻ, phụ huynh nhập mã vào hộp thoại ghép đôi trên \code{Child Tray UI} $\rightarrow$ gửi qua IPC tới \code{OGK-\allowbreak{}Agent} $\rightarrow$ Agent thiết lập kết nối \code{TLS 1.2+} (đã xác minh mã băm DER SHA-256 của \code{root\_\allowbreak{}ca.\allowbreak{}crt}), gửi \code{POST /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}enroll} kèm mã ghép đôi và \code{device\_\allowbreak{}fingerprint =\allowbreak{} SHA-\allowbreak{}256(\allowbreak{}Machine\allowbreak{}Guid)} (không dùng địa chỉ MAC).
+
+\item Server chạy giao dịch nguyên tử \code{BEGIN IMMEDIATE} kiểm tra mã chưa dùng và còn hạn, đánh dấu \code{used=\allowbreak{}1}, sinh \code{device\_\allowbreak{}id}, cặp \code{access\_\allowbreak{}token} (JWT HS256 hạn \code{15} phút) + \code{refresh\_\allowbreak{}token} (\code{7} ngày) và \code{policy\_\allowbreak{}secret} (256-bit, mã hóa \code{AES-\allowbreak{}256-\allowbreak{}GCM} vào bảng \code{devices}).
+
+\item Agent giữ \code{access\_\allowbreak{}token} \textbf{duy nhất trên RAM}, niêm phong \code{refresh\_\allowbreak{}token} và \code{policy\_\allowbreak{}secret} qua \textbf{Windows DPAPI} (\code{Crypt\allowbreak{}Protect\allowbreak{}Data} gắn entropy \code{Machine\allowbreak{}Guid}) vào \code{auth\_\allowbreak{}credentials.\allowbreak{}dpapi}, rồi gán lại định danh cho mọi sự kiện đệm trước ghép đôi (chống lỗi Poison Pill \code{[B05]}).
+
+\end{enumerate}
+
+\subsection{Giao thức Nhịp tim (Heartbeat) \& Đồng bộ chính sách}
+
+\begin{itemize}
+
+\item \textbf{Chu kỳ:} Mặc định \code{60} giây ở Windows Service / \code{agent/\allowbreak{}main.\allowbreak{}py} theo đặc tả (\code{-{}-interval 15} khi chạy demo qua \code{run\_\allowbreak{}familio.\allowbreak{}ps1} --- giải trình \code{C15}).
+
+\item \textbf{Tải trọng gửi (\code{POST /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}heartbeat}):} \code{device\_\allowbreak{}id}, \code{quota\_\allowbreak{}used\_\allowbreak{}sec}, \code{policy\_\allowbreak{}version}, \code{local\_\allowbreak{}time}, trạng thái khóa/pause, danh sách ứng dụng gần nhất.
+
+\item \textbf{Phản hồi từ Server:} \code{server\_\allowbreak{}time} (UTC), \code{latest\_\allowbreak{}policy\_\allowbreak{}version}, \code{pause\_\allowbreak{}until}, \code{child\_\allowbreak{}name}, và danh sách \code{pending\_\allowbreak{}commands} chưa nhận ACK.
+
+\item \textbf{Xử lý phía Agent:} (a) Đối chiếu \code{|\allowbreak{}local\_\allowbreak{}time - server\_\allowbreak{}time|\allowbreak{} \textgreater{} 120s} để phát hiện lệch đồng hồ (\code{M6}), chuyển sang \code{get\_\allowbreak{}trusted\_\allowbreak{}time(\allowbreak{}) =\allowbreak{} server\_\allowbreak{}time + delta monotonic}; (b) Nếu \code{latest\_\allowbreak{}policy\_\allowbreak{}version \textgreater{} local\_\allowbreak{}policy\_\allowbreak{}version}, Agent gọi \code{GET /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}policy}, xác minh chữ ký \code{HMAC-\allowbreak{}SHA256} trên Canonical JSON (\code{sort\_\allowbreak{}keys=\allowbreak{}True,\allowbreak{} separators=\allowbreak{}(\allowbreak{}\textquotedbl{},\allowbreak{}\textquotedbl{},\allowbreak{} \textquotedbl{}:\allowbreak{}\textquotedbl{}),\allowbreak{} ensure\_\allowbreak{}ascii=\allowbreak{}False}) rồi mới ghi \code{policy\_\allowbreak{}cache} và nạp nóng vào các Enforcer; (c) Thực thi các lệnh dự phòng trong \code{pending\_\allowbreak{}commands} nếu WebSocket bị gián đoạn.
+
+\end{itemize}
+
+\subsection{\texorpdfstring{Giao thức Lệnh khẩn WebSocket Dual Delivery (\code{\textless{} 5} giây)}{Giao thức Lệnh khẩn WebSocket Dual Delivery (< 5 giây)}}
+
+Để vừa đạt độ trễ thời gian thực dưới \code{5} giây, vừa không mất lệnh khi mất kết nối tạm thời, mọi lệnh điều khiển (\code{LOCK}, \code{UNLOCK}, \code{ADD\_\allowbreak{}TIME}, \code{SYNC\_\allowbreak{}POLICY}, \code{PAUSE}, \code{WIPE\_\allowbreak{}LOCAL\_\allowbreak{}DATA}, \code{REFRESH\_\allowbreak{}STATUS}) đều đi qua \textbf{Dual Delivery}:
+
+
+\begin{codebox}
+\begin{Verbatim}[fontsize=\tiny, baselinestretch=0.96]
+Phụ huynh (Web/Parentio)        OGK-Server (:8443)           OGK-Agent            Child Tray UI
+   |-- POST /commands --------->|                                                        |
+   |                            |-- Ghi bảng commands (PENDING)                          |
+   |                            |== [Đường 1: WSS /api/v1/ws/agent] ===>| (Ping30/Pong10)|
+   |                            |   (Nếu WS đứt -> Đường 2: Heartbeat)  |-- Check dedup  |
+   |                            |                                       |-- Thực thi     |
+   |                            |<== WS ACK (command_id, EXECUTED) =====|                |
+   |                            |-- Cập nhật commands + audit_logs      |-- IPC push --->|
+   |<== WSS /api/v1/ws/parent ==| (Đẩy thông báo 2 chiều tới phụ huynh) |                |
+\end{Verbatim}
+\end{codebox}
+
+Khi WebSocket mất kết nối, \code{Ws\allowbreak{}Client} tự nối lại theo \textbf{Exponential Backoff (\code{1s -> 30s}) kèm Random Jitter \code{+/-20\%}} tránh bão kết nối (Thundering Herd); bảng \code{processed\_\allowbreak{}commands} trên Agent chặn triệt để thực thi lặp giữa 2 đường truyền.
+
+
+\subsection{\texorpdfstring{Chế độ ngoại tuyến (Offline-First) \& Đồng bộ chống trùng \code{idempotency\_\allowbreak{}key}}{Chế độ ngoại tuyến (Offline-First) \& Đồng bộ chống trùng idempotency\_key}}
+
+Khi máy trẻ mất kết nối mạng hoặc Server ngừng hoạt động:
+
+
+\begin{itemize}
+
+\item \code{OGK-\allowbreak{}Agent} tiếp tục cưỡng chế hoàn toàn dựa trên \code{policy\_\allowbreak{}cache} (đã xác minh HMAC-SHA256), tích lũy thời lượng bằng \code{time.\allowbreak{}monotonic(\allowbreak{})} và lưu định kỳ mỗi \code{5} giây vào \code{sync\_\allowbreak{}state} (phục hồi nguyên vẹn qua reboot/kill).
+
+\item Mọi sự kiện phát sinh được đệm vào \code{event\_\allowbreak{}queue} với một \code{batch\_\allowbreak{}key} cố định (\code{UUID}). Khi có mạng lại, \code{Sync\allowbreak{}Client.\allowbreak{}flush\_\allowbreak{}events(\allowbreak{})} gửi \code{POST /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}events/\allowbreak{}batch} mang trường \code{idempotency\_\allowbreak{}key =\allowbreak{} batch\_\allowbreak{}key}.
+
+\item Phía Server chạy giao dịch \code{BEGIN IMMEDIATE} kiểm tra \code{event\_\allowbreak{}batches.\allowbreak{}idempotency\_\allowbreak{}key} (\code{UNIQUE}): nếu khóa đã tồn tại, Server trả ngay \code{200 OK} với \code{\{\textquotedbl{}duplicate\textquotedbl{}:\allowbreak{} true,\allowbreak{} \textquotedbl{}accepted\textquotedbl{}:\allowbreak{} 0\}} thay vì đếm trùng; chỉ khi nhận \code{200 OK}, Agent mới xóa lô sự kiện khỏi \code{event\_\allowbreak{}queue}.
+
+\end{itemize}
+
+\subsection{\texorpdfstring{Chính sách hết hạn ngoại tuyến \code{fail-\allowbreak{}open} sau \code{N =\allowbreak{} 4} ngày}{Chính sách hết hạn ngoại tuyến fail-open sau N = 4 ngày}}
+
+Hệ thống lựa chọn chính sách \textbf{\code{fail-\allowbreak{}open}} có cấu hình động \code{offline\_\allowbreak{}fail\_\allowbreak{}open\_\allowbreak{}days} (mặc định \textbf{\code{4} ngày}, miền hợp lệ \code{1.\allowbreak{}.30} ngày) thay vì \code{fail-\allowbreak{}closed}. Khi vượt quá \code{N} ngày liên tiếp không đồng bộ được với Server, Agent tạm nới lỏng các hạn chế khóa/chặn và tự động khôi phục cưỡng chế ngay khi nhận lại Heartbeat hợp lệ (nhưng tách hoàn toàn cờ \code{fail\_\allowbreak{}open\_\allowbreak{}active} khỏi trạng thái tạm nghỉ \code{pause\_\allowbreak{}active} --- \code{[B20]}).
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{2.72cm}|>{\raggedright\arraybackslash}p{6.04cm}|>{\raggedright\arraybackslash}p{6.04cm}|}
+\caption{Phân tích đánh đổi kỹ thuật giữa \code{fail-\allowbreak{}open} và \code{fail-\allowbreak{}closed} sau \code{N} ngày ngoại tuyến} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tiêu chí}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{\textbf{\code{fail-\allowbreak{}open} (Lựa chọn của Familio, mặc định \code{4} ngày)}}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{\code{fail-\allowbreak{}closed} (Khóa cứng khi hết hạn)}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tiêu chí}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{\textbf{\code{fail-\allowbreak{}open} (Lựa chọn của Familio, mặc định \code{4} ngày)}}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{\code{fail-\allowbreak{}closed} (Khóa cứng khi hết hạn)}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{Tính khả dụng cho học tập} & \textbf{Cao:} Không làm trẻ bị khóa cứng máy tính nếu Server gia đình hỏng, đổi Wi-Fi dài ngày hoặc mang máy đi học xa. & \textbf{Thấp:} Chỉ cần Server tắt quá \code{N} ngày, trẻ mất hoàn toàn quyền dùng máy để làm bài tập. \\ \hline
+\rowcolor{rowalt} \textbf{An toàn trước ngắt mạng ngắn hạn} & Ngưỡng \code{4} ngày (\code{96} giờ) đủ dài để vô hiệu hóa hành vi trẻ tự rút cáp/tắt Wi-Fi vài giờ nhằm lách quota; toàn bộ lịch sử ngoại tuyến vẫn ghi nhận đầy đủ khi nối mạng lại. & Chặn triệt để mọi ngắt mạng kéo dài, nhưng đánh đổi bằng rủi ro gián đoạn nghiêm trọng và trải nghiệm cực đoan trái nguyên tắc ``đồng hành''. \\ \hline
+\end{longtable}
+}
+
+\section{Giao tiếp liên tiến trình cục bộ (IPC)}
+
+Giữa \code{OGK-\allowbreak{}Agent} (Session 0 \code{Local\allowbreak{}System}) và \code{Child Tray UI} (Session 1+ Standard User), hệ thống triển khai giao thức NDJSON (\code{\textbackslash{}\allowbreak{}n}-delimited JSON, giới hạn khung \code{64 Ki\allowbreak{}B}) trên \code{Windows Named Pipe} (\code{\textbackslash{}\allowbreak{}\textbackslash{}\allowbreak{}.\allowbreak{}\textbackslash{}\allowbreak{}pipe\textbackslash{}\allowbreak{}Familio\allowbreak{}Agent}) dùng \textbf{Overlapped I/O}, gắn cờ \code{PIPE\_\allowbreak{}REJECT\_\allowbreak{}REMOTE\_\allowbreak{}CLIENTS} (chặn kết nối SMB từ máy khác trong LAN), DACL chỉ cấp \code{GENERIC\_\allowbreak{}READ|\allowbreak{}GENERIC\_\allowbreak{}WRITE} cho \code{Authenticated Users} và \code{GENERIC\_\allowbreak{}ALL} cho \code{SYSTEM}/\code{Administrators}. Phía client \code{agent/\allowbreak{}tray\_\allowbreak{}ui/\allowbreak{}ipc/\allowbreak{}pipe\_\allowbreak{}client.\allowbreak{}py} xác minh \textbf{Owner SID} của Pipe (\code{S-\allowbreak{}1-\allowbreak{}5-\allowbreak{}18} hoặc \code{S-\allowbreak{}1-\allowbreak{}5-\allowbreak{}32-\allowbreak{}544}) trước khi gửi dữ liệu. Các tác vụ chậm có gọi HTTPS (\code{enroll}, \code{verify\_\allowbreak{}parent}, \code{request\_\allowbreak{}extra\_\allowbreak{}time}, \code{force\_\allowbreak{}sync}, nhiệm vụ) được tách sang \code{Thread\allowbreak{}Pool\allowbreak{}Executor(\allowbreak{}4)} để không chặn nhịp \code{get\_\allowbreak{}status} \code{1.5s} (\code{[B21]}). Tuyệt đối lọc sạch mọi token/secret khỏi tải trọng IPC.
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{3.30cm}|>{\raggedright\arraybackslash}p{5.75cm}|>{\raggedright\arraybackslash}p{5.75cm}|}
+\caption{Đặc tả các nhóm thông điệp và mã lỗi trên kênh IPC cục bộ (\code{agent/\allowbreak{}ipc/\allowbreak{}pipe\_\allowbreak{}server.\allowbreak{}py})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Nhóm thông điệp / Mã lỗi}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Các lệnh / Giá trị cụ thể}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Ghi chú kỹ thuật}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Nhóm thông điệp / Mã lỗi}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Các lệnh / Giá trị cụ thể}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Ghi chú kỹ thuật}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{Truy vấn trạng thái \& minh bạch} & \code{get\_\allowbreak{}status}, \code{get\_\allowbreak{}today\_\allowbreak{}activity}, \code{get\_\allowbreak{}audit\_\allowbreak{}logs}, \code{get\_\allowbreak{}reward\_\allowbreak{}tasks}, \code{tray\_\allowbreak{}heartbeat} & \code{tray\_\allowbreak{}heartbeat} nuôi bộ đếm Anti-Stalkerware (\code{90s}); đọc danh tính không giải mã lại DPAPI. \\ \hline
+\rowcolor{rowalt} \textbf{Tương tác của trẻ \& phụ huynh tại chỗ} & \code{enroll}, \code{request\_\allowbreak{}extra\_\allowbreak{}time}, \code{mark\_\allowbreak{}task\_\allowbreak{}done}, \code{verify\_\allowbreak{}parent}, \code{force\_\allowbreak{}sync}, \code{uninstall\_\allowbreak{}event} & Có rate-limit chống gửi trùng; \code{verify\_\allowbreak{}parent} xác thực mật khẩu thật lên Server + ghi \code{audit\_\allowbreak{}logs}. \\ \hline
+\textbf{Đẩy chủ động Agent $\rightarrow$ Tray} & \code{time\_\allowbreak{}warning}, \code{blocked\_\allowbreak{}app}, \code{blocked\_\allowbreak{}domain}, \code{locked}, \code{unlocked}, \code{reward\_\allowbreak{}granted}, \code{task\_\allowbreak{}assigned}, \code{audio\_\allowbreak{}mute} & \code{blocked\_\allowbreak{}domain} dedup \code{5s}; \code{audio\_\allowbreak{}mute} mang \code{\{\textquotedbl{}send\_\allowbreak{}media\_\allowbreak{}stop\textquotedbl{}:\allowbreak{} true\}} hỗ trợ tắt tiếng từ Session 0 (\code{[B22]}). \\ \hline
+\rowcolor{rowalt} \textbf{7 mã lỗi chuẩn} & \code{INVALID\_\allowbreak{}JSON}, \code{PAYLOAD\_\allowbreak{}TOO\_\allowbreak{}LARGE}, \code{UNKNOWN\_\allowbreak{}ACTION}, \code{UNAUTHORIZED}, \code{RATE\_\allowbreak{}LIMITED}, \code{NOT\_\allowbreak{}ENROLLED}, \code{INTERNAL\_\allowbreak{}ERROR} & Chuẩn hóa tiếng Việt thân thiện trên UI, không lộ stacktrace/thuật ngữ kỹ thuật (\code{[B26]}). \\ \hline
+\end{longtable}
+}
+
+\section{Tổng hợp 9 nhóm Endpoint REST API và WebSocket (56 routes)}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{2.74cm}|>{\raggedright\arraybackslash}p{5.17cm}|>{\centering\arraybackslash}p{1.42cm}|>{\raggedright\arraybackslash}p{5.17cm}|}
+\caption{Phân nhóm 56 endpoint trên \code{OGK-\allowbreak{}Server} (\code{server/\allowbreak{}main.\allowbreak{}py}, commit \code{3a50991})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Nhóm API}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Đường dẫn đại diện}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Phương thức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế xác thực \& bảo vệ}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Nhóm API}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Đường dẫn đại diện}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Phương thức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế xác thực \& bảo vệ}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{1. Hệ thống \& chứng chỉ} & \code{/\allowbreak{}health}, \code{/\allowbreak{}ca.\allowbreak{}crt}, \code{/\allowbreak{}dashboard}, \code{/\allowbreak{}assets/\allowbreak{}*} & \code{GET} & Công khai; \code{/\allowbreak{}ca.\allowbreak{}crt} chỉ phục vụ chứng chỉ công khai (chặn khóa riêng). \\ \hline
+\rowcolor{rowalt} \textbf{2. Thiết lập \& phiên Web} & \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}setup-\allowbreak{}status}, \code{/\allowbreak{}setup}, \code{/\allowbreak{}auth/\allowbreak{}login}, \code{/\allowbreak{}logout}, \code{/\allowbreak{}me}, \code{/\allowbreak{}change-\allowbreak{}password} & \code{GET}, \code{POST} & \code{scrypt}, lockout \code{5} lần/\code{15} phút theo \code{email}, Cookie \code{ogk\_\allowbreak{}session} + \code{X-\allowbreak{}CSRF-\allowbreak{}Token}. \\ \hline
+\textbf{3. Quản lý hồ sơ trẻ \& ghép đôi} & \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}children}, \code{/\allowbreak{}\{id\}}, \code{/\allowbreak{}\{id\}/\allowbreak{}enroll-\allowbreak{}code}, \code{POST /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}enroll} & \code{GET}, \code{POST}, \code{PATCH}, \code{DELETE} & RBAC (\code{parent}/\code{admin}) + kiểm tra chủ sở hữu SQL (IDOR); mã ghép đôi \code{BEGIN IMMEDIATE}. \\ \hline
+\rowcolor{rowalt} \textbf{4. Chính sách gia đình} & \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}children/\allowbreak{}\{id\}/\allowbreak{}policy}, \code{GET /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}policy} & \code{GET}, \code{PUT} & \code{\_\allowbreak{}deep\_\allowbreak{}merge}, kiểm tra phiên bản (\code{409 Conflict}), ký \code{HMAC-\allowbreak{}SHA256} bằng \code{policy\_\allowbreak{}secret}. \\ \hline
+\textbf{5. Thiết bị \& xác thực tại chỗ} & \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}children/\allowbreak{}\{id\}/\allowbreak{}devices}, \code{/\allowbreak{}devices/\allowbreak{}\{id\}/\allowbreak{}revoke}, \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}device/\allowbreak{}verify-\allowbreak{}parent}, \code{/\allowbreak{}auth/\allowbreak{}refresh} & \code{GET}, \code{POST}, \code{DELETE} & Gắn chặt JWT claim với \code{device\_\allowbreak{}id}; thu hồi thiết bị đóng WS ngay (\code{4003}). \\ \hline
+\rowcolor{rowalt} \textbf{6. Điều khiển khẩn \& Tạm nghỉ} & \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}children/\allowbreak{}\{id\}/\allowbreak{}commands}, \code{/\allowbreak{}pause}, \code{/\allowbreak{}resume}, \code{/\allowbreak{}refresh} & \code{POST} & Dual Delivery (WSS + Heartbeat), chặn gửi lệnh tới thiết bị \code{REVOKED} (\code{409}). \\ \hline
+\textbf{7. Yêu cầu thêm giờ \& Nhiệm vụ} & \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}children/\allowbreak{}\{id\}/\allowbreak{}unlock-\allowbreak{}requests/\allowbreak{}*}, \code{/\allowbreak{}tasks/\allowbreak{}*}, \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}device/\allowbreak{}tasks/\allowbreak{}*} & \code{GET}, \code{POST}, \code{DELETE} & Giao dịch nguyên tử \code{BEGIN IMMEDIATE} chống cộng giờ thưởng trùng (\code{[B09]}). \\ \hline
+\rowcolor{rowalt} \textbf{8. Sự kiện, Báo cáo \& Kiểm toán} & \code{POST /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}heartbeat}, \code{/\allowbreak{}events/\allowbreak{}batch}, \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}children/\allowbreak{}\{id\}/\allowbreak{}reports}, \code{/\allowbreak{}reports/\allowbreak{}export}, \code{/\allowbreak{}audit-\allowbreak{}logs}, \code{DELETE /\allowbreak{}data} & \code{GET}, \code{POST}, \code{DELETE} & \code{idempotency\_\allowbreak{}key}, cắt SLD phía Server, chống CSV Formula Injection, xóa đồng bộ Server + \code{WIPE\_\allowbreak{}LOCAL\_\allowbreak{}DATA}. \\ \hline
+\textbf{9. WebSocket hai chiều} & \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}ws/\allowbreak{}agent}, \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}ws/\allowbreak{}parent} & \code{WSS} & Agent dùng Bearer JWT (\code{4001}/\code{4003}); Parent dùng Cookie + kiểm tra \code{Origin} (chống CSWSH). \\ \hline
+\end{longtable}
+}
+
+\chapter{ĐẶC TẢ CÀI ĐẶT CHỨC NĂNG (F1--F5)}
+
+\section{Nhóm F1 --- Quản lý thời gian sử dụng}
+
+Lớp \code{agent/\allowbreak{}enforcer/\allowbreak{}screentime.\allowbreak{}py :\allowbreak{}:\allowbreak{} Screen\allowbreak{}Time\allowbreak{}Enforcer} duy trì vòng lặp đánh giá mỗi \code{1} giây:
+
+
+\begin{itemize}
+
+\item \textbf{Đếm thời gian chống chỉnh đồng hồ:} Sử dụng \code{time.\allowbreak{}monotonic(\allowbreak{})} làm nguồn tăng thời gian thực (bỏ qua bước nhảy Sleep \code{\textgreater{} 15s}), đối chiếu đồng hồ tường với đơn điệu để vô hiệu hóa cả \textbf{chỉnh lùi (\code{\textless{} -120s}, ghi \code{clock\_\allowbreak{}tamper\_\allowbreak{}rollback})} lẫn \textbf{chỉnh tiến ngày ngoại tuyến (\code{\textgreater{} +120s}, lưu offset không reset quota, ghi \code{clock\_\allowbreak{}tamper\_\allowbreak{}forward} --- \code{[B16]})}. Khi trực tuyến, \code{Sync\allowbreak{}Client} neo vào \code{server\_\allowbreak{}time + delta monotonic} khi lệch \code{\textgreater{} 120s} và gửi cảnh báo thời gian thực tới phụ huynh.
+
+\item \textbf{Hybrid Idle 5 phút \& lịch \code{7x48}:} Không tính giờ khi phiên người dùng bị khóa (\code{WTSQuery\allowbreak{}Session\allowbreak{}Information}) hoặc không có thao tác bàn phím/chuột (\code{Get\allowbreak{}Last\allowbreak{}Input\allowbreak{}Info}) quá \code{300} giây (tổng hợp cả báo cáo từ Tray UI cho Session 0). Ma trận lịch tuần \code{7x48} (mỗi ô \code{30} phút) kích hoạt khóa trong vòng \code{\textless{} 5} giây khi ngoài khung giờ cho phép.
+
+\item \textbf{Cảnh báo \& ân hạn:} Đẩy thông báo qua IPC ở các mốc \code{10}, \code{5}, \code{1} phút và cấp đúng \code{60} giây ân hạn để trẻ lưu bài trước khi gửi \code{audio\_\allowbreak{}mute} và gọi \code{Lock\allowbreak{}Work\allowbreak{}Station} (kiểm tra mã trả về thật --- \code{[B20]}). Lưu trạng thái khóa vào \code{sync\_\allowbreak{}state} mỗi \code{5s} để tự khóa lại sau reboot.
+
+\item \textbf{Ngân sách nhóm ứng dụng \& Thưởng giờ:} \code{App\allowbreak{}Controller} duy trì bộ đếm độc lập theo nhóm (ví dụ: \code{study =\allowbreak{} null} không giới hạn, \code{games =\allowbreak{} 45} phút); quy trình nhiệm vụ thưởng giờ hai chiều (\code{ASSIGNED -> CHILD\_\allowbreak{}DONE -> COMPLETED}) cộng thẳng vào \code{bonus\_\allowbreak{}quota\_\allowbreak{}sec} và phát lệnh \code{ADD\_\allowbreak{}TIME}.
+
+\end{itemize}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{3.91cm}|>{\centering\arraybackslash}p{2.05cm}|>{\raggedright\arraybackslash}p{6.57cm}|>{\centering\arraybackslash}p{1.97cm}|}
+\caption{Đối chiếu trạng thái cài đặt nhóm chức năng F1 (commit \code{3a50991})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục F1}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục F1}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+Hạn mức ngày thường / cuối tuần & Bắt buộc & \code{daily\_\allowbreak{}quota\_\allowbreak{}min.\allowbreak{}weekday} / \code{weekend}, kiểm thử quota nhỏ khóa đúng hạn. & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Lịch tuần \code{7x48} (khóa trong \code{5s}) & Bắt buộc & Ma trận \code{7x48} xác thực Pydantic + vòng quét \code{1s} trong \code{Screen\allowbreak{}Time\allowbreak{}Enforcer}. & \textbf{Đạt} \\ \hline
+Đếm thời gian thực (Idle 5 phút) & Bắt buộc & \code{time.\allowbreak{}monotonic(\allowbreak{})} + Hybrid Idle \code{300s} + WTS Session lock detection. & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Cảnh báo \code{10/\allowbreak{}5/\allowbreak{}1} phút + ân hạn \code{60s} & Bắt buộc & \code{time\_\allowbreak{}warning} IPC + đếm ngược \code{60s} đơn điệu trước khi gọi khóa. & \textbf{Đạt} \\ \hline
+Chống chỉnh đồng hồ (lùi/tiến) & Bắt buộc & Chặn lùi \code{-3h}, chặn tiến \code{+1 ngày} ngoại tuyến, \code{get\_\allowbreak{}trusted\_\allowbreak{}time(\allowbreak{})} + \code{CLOCK\_\allowbreak{}SKEW\_\allowbreak{}DETECTED}. & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Ngân sách nhóm ứng dụng độc lập & Nên có & \code{app\_\allowbreak{}groups} (\code{study:\allowbreak{} null} vs \code{games:\allowbreak{} 45m}), bộ đếm độc lập không cộng nhầm. & \textbf{Đạt} \\ \hline
+Thưởng giờ hoàn thành nhiệm vụ & Có thì tốt & Hệ thống nhiệm vụ hai chiều (\code{reward\_\allowbreak{}tasks}) + lệnh \code{ADD\_\allowbreak{}TIME} qua Dual Delivery. & \textbf{Đạt} \\ \hline
+\end{longtable}
+}
+
+\section{Nhóm F2 --- Lọc và kiểm soát ứng dụng và nội dung mạng}
+
+\begin{itemize}
+
+\item \textbf{Kiểm soát ứng dụng (\code{agent/\allowbreak{}enforcer/\allowbreak{}app\_\allowbreak{}controller.\allowbreak{}py}):} Quét tiến trình định kỳ kèm bộ nhớ đệm \code{Exe\allowbreak{}Hash\allowbreak{}Cache} tính mã băm \textbf{\code{SHA-\allowbreak{}256}} của tệp thực thi \code{.\allowbreak{}exe} (vô hiệu hóa thủ thuật đổi tên tệp như \code{notepad.\allowbreak{}exe -> game.\allowbreak{}exe}). Khi chặn, Agent chấm dứt tiến trình và đẩy sự kiện \code{blocked\_\allowbreak{}app} qua IPC để \code{Child Tray UI} mở hộp thoại \code{Child\allowbreak{}Alert} giải thích lý do minh bạch. Hỗ trợ lọc tiến trình nền Windows và nhánh dự phòng nhận diện Roblox khi cơ chế Hyperion trả \code{Access\allowbreak{}Denied} (\code{[B23]}).
+
+\item \textbf{Local DNS Proxy (\code{agent/\allowbreak{}enforcer/\allowbreak{}dns\_\allowbreak{}proxy.\allowbreak{}py}):} Lắng nghe đồng thời IPv4 (\code{127.0.0.1:\allowbreak{}53}) và IPv6 (\code{[:\allowbreak{}:\allowbreak{}1]:\allowbreak{}53} --- \code{[B01]}) trên \code{UDPServer} dùng \code{Thread\allowbreak{}Pool\allowbreak{}Executor(\allowbreak{}max\_\allowbreak{}workers=\allowbreak{}32)} (\code{[B02]}), xử lý tuần tự 6 bước: (1) bỏ qua nếu \code{fail\_\allowbreak{}open}/\code{pause\_\allowbreak{}active}; (2) chặn \code{15} endpoint DoH và trả \code{NXDOMAIN} cho \code{4} miền canary (\code{use-\allowbreak{}application-\allowbreak{}dns.\allowbreak{}net}, \code{mask.\allowbreak{}icloud.\allowbreak{}com}, \code{mask-\allowbreak{}h2.\allowbreak{}icloud.\allowbreak{}com}, \code{\_\allowbreak{}dns.\allowbreak{}resolver.\allowbreak{}arpa}); (3) cưỡng chế \textbf{SafeSearch / YouTube Restricted Mode} cho \code{14} tên miền Google, YouTube, Bing, DuckDuckGo qua bản ghi \code{CNAME} (\code{forcesafesearch.\allowbreak{}google.\allowbreak{}com}, \code{restrict.\allowbreak{}youtube.\allowbreak{}com}, \code{strict.\allowbreak{}bing.\allowbreak{}com}, \code{safe.\allowbreak{}duckduckgo.\allowbreak{}com}); (4) bỏ qua nếu thuộc \code{allowed\_\allowbreak{}domains}; (5) chặn danh mục và tên miền cấm theo khớp hậu tố ranh giới dấu chấm (\code{agent/\allowbreak{}data/\allowbreak{}domain\_\allowbreak{}categories.\allowbreak{}json} gồm \textbf{\code{269} mục}: \code{250} miền thuộc \code{6} nhóm + \code{19} mục DoH, sử dụng hoàn toàn miền mô phỏng an toàn RFC 2606), trả \code{NXDOMAIN} + ghi sự kiện \code{blocked\_\allowbreak{}domain} (SLD) + đẩy cảnh báo IPC (dedup \code{5s}); (6) tra cứu \code{DNSCache} RAM LRU (TTL \code{30s.\allowbreak{}.600s}) trước khi chuyển tiếp Upstream UDP (\code{8.8.8.8}/\code{1.1.1.1}).
+
+\item \textbf{Bảo vệ cấu hình DNS (\code{Windows\allowbreak{}Dns\allowbreak{}Manager}):} Sao lưu cấu hình gốc vào \code{dns\_\allowbreak{}backup.\allowbreak{}json}, ép DNS các giao diện mạng về \code{127.0.0.1} / \code{:\allowbreak{}:\allowbreak{}1}, chạy Watchdog mỗi \code{5s} phát hiện và đảo ngược ngay thao tác đổi DNS thủ công kèm \code{ipconfig /\allowbreak{}flushdns}, và khôi phục nguyên trạng DNS khi dừng chuẩn.
+
+\end{itemize}
+
+\safeimage{nslookup.png}{Kiểm chứng cưỡng chế SafeSearch (\code{www.\allowbreak{}google.\allowbreak{}com} ánh xạ \code{forcesafesearch.\allowbreak{}google.\allowbreak{}com}) và chặn tên miền (\code{tiktok.\allowbreak{}com} trả \code{NXDOMAIN}) bằng lệnh \code{nslookup} tới \code{127.0.0.1}}
+
+\safeimage{YouTube-restriction.png}{Kiểm chứng YouTube Restricted Mode tự động kích hoạt (\code{Restricted Mode:\allowbreak{} On}) trên trình duyệt ở chế độ InPrivate khi bật \code{Local\allowbreak{}Dns\allowbreak{}Proxy}}
+
+\safeimage{ui_child_alert.png}{Hộp thoại giải thích lý do chặn (\code{Child\allowbreak{}Alert}) hiển thị trên máy trẻ khi \code{Local\allowbreak{}Dns\allowbreak{}Proxy} từ chối truy cập \code{facebook.\allowbreak{}com} (\code{DNS\_\allowbreak{}PROBE\_\allowbreak{}FINISHED\_\allowbreak{}NXDOMAIN})}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{4.71cm}|>{\centering\arraybackslash}p{1.90cm}|>{\raggedright\arraybackslash}p{6.07cm}|>{\centering\arraybackslash}p{1.82cm}|}
+\caption{Đối chiếu trạng thái cài đặt nhóm chức năng F2 (commit \code{3a50991})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục F2}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục F2}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+Kiểm soát ứng dụng \code{ALLOWLIST}/\code{BLOCKLIST} + \code{SHA-\allowbreak{}256} & Bắt buộc & \code{App\allowbreak{}Controller} hỗ trợ đủ \code{SHA-\allowbreak{}256} \& \code{ALLOWLIST}/\code{BLOCKLIST} (test đổi tên \code{.\allowbreak{}exe} PASS); UI phụ huynh hiện tập trung \code{BLOCKLIST} theo tên app (giải trình Chương 5). & \textbf{Đạt tầng Agent (UI mở rộng sau)} \\ \hline
+\rowcolor{rowalt} Kết thúc tiến trình + cửa sổ giải thích lý do & Bắt buộc & Chấm dứt tiến trình + đẩy \code{blocked\_\allowbreak{}app} mở \code{Child\allowbreak{}Alert} không im lặng. & \textbf{Đạt} \\ \hline
+Local DNS Proxy \code{127.0.0.1:\allowbreak{}53} \& \code{[:\allowbreak{}:\allowbreak{}1]:\allowbreak{}53} & Bắt buộc & Chặn miền + miền con: \code{30/\allowbreak{}30} (\code{100\%} $\ge$ \code{95\%}), \code{0/\allowbreak{}20} (\code{0\%}) dương tính giả giáo dục. & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Phân loại \code{6} nhóm (\code{\textgreater{}=\allowbreak{} 200} mục), mặc định \code{6-\allowbreak{}11} tuổi & Bắt buộc & \code{269} mục trong \code{domain\_\allowbreak{}categories.\allowbreak{}json} (\code{250} miền \code{6} nhóm + \code{19} mục DoH), \code{0} miền người lớn thật. & \textbf{Đạt} \\ \hline
+Cưỡng chế SafeSearch bằng DNS \code{CNAME} & Bắt buộc & Ánh xạ \code{14} tên miền Google/YouTube/Bing/DuckDuckGo (đã kiểm chứng \code{nslookup} \& Edge InPrivate). & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Đối phó DNS-over-HTTPS (DoH) & Nên có & Chặn \code{15} endpoint DoH + \code{4} canary \code{NXDOMAIN} (\code{5/\allowbreak{}5} PASS trong bộ test 60 miền). & \textbf{Đạt} \\ \hline
+Chặn cấu hình lại DNS thủ công & Nên có & \code{Windows\allowbreak{}Dns\allowbreak{}Manager} Watchdog tự ép lại \code{127.0.0.1} + \code{ipconfig /\allowbreak{}flushdns}. & \textbf{Đạt} \\ \hline
+\end{longtable}
+}
+
+\section{Nhóm F3 --- Ghi nhận sự kiện, báo cáo và quyền riêng tư}
+
+\begin{itemize}
+
+\item \textbf{Lược đồ tối thiểu 7 trường / 9 loại sự kiện:} Mọi sự kiện chỉ gồm đúng \code{ts}, \code{device\_\allowbreak{}id}, \code{child\_\allowbreak{}id}, \code{type} (\code{app\_\allowbreak{}start}, \code{app\_\allowbreak{}stop}, \code{domain\_\allowbreak{}query}, \code{blocked\_\allowbreak{}app}, \code{blocked\_\allowbreak{}domain}, \code{quota\_\allowbreak{}warning}, \code{locked}, \code{unlock\_\allowbreak{}request}, \code{override\_\allowbreak{}granted}), \code{subject}, \code{duration\_\allowbreak{}sec}, \code{policy\_\allowbreak{}id}. Hàm chuẩn hóa SLD chạy ở cả Agent và Server (\code{[B17]}) cắt bỏ đường dẫn/tham số URL và nhận diện hậu tố ghép (\code{.\allowbreak{}edu.\allowbreak{}vn}, \code{.\allowbreak{}com.\allowbreak{}vn}).
+
+\item \textbf{Minh bạch hai chiều \& Lưu trữ 90 ngày:} Phụ huynh xem biểu đồ ngày/tuần, Top 10 ứng dụng, Top 10 tên miền SLD, số lần bị chặn, danh sách yêu cầu và xuất \textbf{CSV (UTF-8 BOM, chống CSV Formula Injection)} hoặc \textbf{PDF} (\code{@media print} / \code{QPrinter} --- \code{C17}). Trẻ xem đúng dữ liệu của mình tại màn hình \textit{``Hôm nay em đã dùng gì''} và nhận nhắc nghỉ mắt \textbf{20-20-20} (\code{eye\_\allowbreak{}care\_\allowbreak{}toast.\allowbreak{}py}). Tác vụ \code{cleanup\_\allowbreak{}old\_\allowbreak{}events\_\allowbreak{}90d(\allowbreak{})} trên Server và \code{purge\_\allowbreak{}old\_\allowbreak{}events(\allowbreak{}90)} trên Agent (\code{[B18]}) tự động dọn dữ liệu quá \code{90} ngày mỗi \code{6} giờ. Nút \textit{``Xóa toàn bộ dữ liệu của con tôi''} (\code{DELETE /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}web/\allowbreak{}children/\allowbreak{}\{id\}/\allowbreak{}data}) xóa sạch dữ liệu/bộ đếm Server đồng thời phát lệnh \code{WIPE\_\allowbreak{}LOCAL\_\allowbreak{}DATA} xuống Agent (giữ nguyên DPAPI để thiết bị không mất ghép đôi).
+
+\item \textbf{Bảng đối chiếu quyền riêng tư đầy đủ} (kèm phiên bản dễ hiểu cho trẻ) được nộp tại tệp bắt buộc \code{docs/\allowbreak{}PRIVACY.\allowbreak{}md}.
+
+\end{itemize}
+
+\safeimage{ui_reports_f3.jpg}{Giao diện Báo cáo phụ huynh trên Parentio (trái) và màn hình minh bạch ``Hôm nay em đã dùng gì?'' trên Child Tray UI (phải) đồng bộ cùng dữ liệu thời lượng}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{4.71cm}|>{\centering\arraybackslash}p{1.90cm}|>{\raggedright\arraybackslash}p{6.07cm}|>{\centering\arraybackslash}p{1.82cm}|}
+\caption{Đối chiếu trạng thái cài đặt nhóm chức năng F3 (commit \code{3a50991})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục F3}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục F3}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+Lược đồ \code{7} trường / \code{9} loại, chỉ lưu SLD & Bắt buộc & Chuẩn hóa SLD hai lớp Agent + Server, không lưu URL đầy đủ. & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Dashboard phụ huynh \& màn hình minh bạch trẻ & Bắt buộc & Biểu đồ ngày/tuần, Top 10 app/SLD, số lần chặn, yêu cầu; màn hình \textit{``Hôm nay em đã dùng gì''}. & \textbf{Đạt} \\ \hline
+Lưu trữ \code{90} ngày + Xóa toàn bộ dữ liệu & Bắt buộc & Tự dọn mỗi \code{6} giờ ở cả Server \& Agent; \code{DELETE /\allowbreak{}data} + \code{WIPE\_\allowbreak{}LOCAL\_\allowbreak{}DATA}. & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Tệp \code{docs/\allowbreak{}PRIVACY.\allowbreak{}md} (bảng + bản cho trẻ) & Bắt buộc & Đầy đủ bảng mục đích--thời hạn--người xem và Mục 4 cho trẻ đọc. & \textbf{Đạt} \\ \hline
+Xuất báo cáo CSV / PDF \& Nhắc nghỉ mắt \code{20-\allowbreak{}20-\allowbreak{}20} & Nên có / Tốt & CSV UTF-8 BOM chống Formula Injection, PDF client (\code{C17}); \code{eye\_\allowbreak{}care\_\allowbreak{}toast.\allowbreak{}py} 20-20-20. & \textbf{Đạt} \\ \hline
+\end{longtable}
+}
+
+\section{Nhóm F4 --- Quản trị từ xa, toàn vẹn chính sách và kiểm toán}
+
+\begin{itemize}
+
+\item Hỗ trợ đầy đủ mô hình \code{1 parent :\allowbreak{} n children :\allowbreak{} m devices}, cập nhật chính sách có kiểm soát xung đột phiên bản (\code{409 Conflict}), gộp đệ quy \code{\_\allowbreak{}deep\_\allowbreak{}merge} tránh mất cấu hình con (\code{[B12]}), ký toàn vẹn \code{HMAC-\allowbreak{}SHA256} trên Canonical JSON và đẩy nóng qua Dual Delivery (\code{p50 =\allowbreak{} 106.261 ms << 60,\allowbreak{}000 ms}).
+
+\item Ghi nhận đầy đủ \code{audit\_\allowbreak{}logs} (\code{actor\_\allowbreak{}type}, \code{actor\_\allowbreak{}id}, \code{action}, \code{old\_\allowbreak{}value\_\allowbreak{}json}, \code{new\_\allowbreak{}value\_\allowbreak{}json}, \code{ip\_\allowbreak{}address}, \code{created\_\allowbreak{}at}); trẻ xem được bản tóm tắt tiếng Việt trực quan trên \code{Child Tray UI} (\code{C19}).
+
+\item Hỗ trợ gỡ cài đặt/thoát khay hợp pháp qua \code{POST /\allowbreak{}api/\allowbreak{}v1/\allowbreak{}device/\allowbreak{}verify-\allowbreak{}parent} (xác thực mật khẩu thật phụ huynh + ghi \code{audit\_\allowbreak{}logs}) và chế độ \textbf{tạm nghỉ của phụ huynh 2 giờ} (\code{PAUSE}/\code{RESUME}, tự động khôi phục khi hết hạn, có ghi nhật ký kiểm toán).
+
+\end{itemize}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{4.44cm}|>{\centering\arraybackslash}p{1.95cm}|>{\raggedright\arraybackslash}p{6.24cm}|>{\centering\arraybackslash}p{1.87cm}|}
+\caption{Đối chiếu trạng thái cài đặt nhóm chức năng F4 (commit \code{3a50991})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục F4}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục F4}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mức}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+Mô hình \code{1:\allowbreak{}n:\allowbreak{}m}, áp dụng \code{\textless{} 60s}, lệnh khẩn \code{\textless{} 5s} & Bắt buộc & E2E \code{p50 =\allowbreak{} 106.261 ms}, lệnh \code{LOCK} \code{35.09 ms} (Dual Delivery). & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Đánh số phiên bản \& ký toàn vẹn chính sách & Bắt buộc & \code{policy\_\allowbreak{}version} (\code{409 Conflict}) + \code{HMAC-\allowbreak{}SHA256} trên Canonical JSON. & \textbf{Đạt} \\ \hline
+Nhật ký kiểm toán + trẻ được xem & Bắt buộc & \code{audit\_\allowbreak{}logs} đầy đủ trên Server; trẻ xem bản tóm tắt trên Child Tray UI (\code{C19}). & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} Gỡ cài đặt hợp pháp \& Tạm nghỉ \code{2} giờ & Nên có / Tốt & \code{verify-\allowbreak{}parent} xác thực mật khẩu thật + audit; \code{PAUSE} \code{2} giờ tự khôi phục. & \textbf{Đạt} \\ \hline
+\end{longtable}
+}
+
+\section{Nhóm F5 --- Cơ chế bảo mật hệ thống chuyên sâu}
+
+Sau đợt kiểm toán toàn diện tại commit \code{97d7431} (hợp nhất trong \code{3a50991}), toàn bộ 9 trụ cột bảo mật của nhóm \code{F5} đã được hiện thực đầy đủ (chi tiết 10 mối đe dọa STRIDE gồm \textit{chính trẻ là người tấn công} \code{T3}--\code{T5} và \textit{lạm dụng stalkerware} \code{T10} cùng checklist OWASP ASVS được đặc tả tại \code{docs/\allowbreak{}THREATMODEL.\allowbreak{}md}):
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{4.05cm}|>{\raggedright\arraybackslash}p{5.37cm}|>{\raggedright\arraybackslash}p{5.37cm}|}
+\caption{Đặc tả 9 cơ chế bảo mật chuyên sâu nhóm F5 trong mã nguồn (\code{3a50991})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Lớp bảo mật F5}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt kỹ thuật thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tệp mã nguồn đối chiếu}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Lớp bảo mật F5}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cơ chế cài đặt kỹ thuật thực tế}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tệp mã nguồn đối chiếu}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{1. Xác thực phụ huynh \& chống brute-force} & Băm mật khẩu bằng \code{hashlib.\allowbreak{}scrypt} kèm salt ngẫu nhiên, tối thiểu \code{10} ký tự; khóa tạm \code{15} phút sau \code{5} lần sai theo \code{email} độc lập IP cho cả \code{login}, \code{change-\allowbreak{}password} và \code{verify-\allowbreak{}parent} (\code{429 ACCOUNT\_\allowbreak{}LOCKED}); \code{Rate\allowbreak{}Limit\allowbreak{}Middleware} đọc \code{CF-\allowbreak{}Connecting-\allowbreak{}IP} khi qua loopback tunnel (\code{[B04]}, \code{[B15]}). & \code{server/\allowbreak{}auth\_\allowbreak{}web.\allowbreak{}py}, \code{server/\allowbreak{}rate\_\allowbreak{}limit.\allowbreak{}py}, \code{server/\allowbreak{}main.\allowbreak{}py} \\ \hline
+\rowcolor{rowalt} \textbf{2. Bảo mật phiên Web \& chống CSRF / CSWSH} & Cookie \code{ogk\_\allowbreak{}session} đặt cờ \code{Http\allowbreak{}Only}, \code{Secure}, \code{Same\allowbreak{}Site=\allowbreak{}Lax}, hạn \code{12} giờ; lưu băm \code{SHA-\allowbreak{}256(\allowbreak{}session\_\allowbreak{}id)} trong DB; mọi API ghi bắt buộc khớp \code{X-\allowbreak{}CSRF-\allowbreak{}Token} bằng \code{hmac.\allowbreak{}compare\_\allowbreak{}digest(\allowbreak{})}; \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}ws/\allowbreak{}parent} xác thực tiêu đề \code{Origin} (đóng \code{4003} nếu sai nguồn) và ngắt ngay mọi WS khi đăng xuất/đổi mật khẩu (\code{[B15]}). & \code{server/\allowbreak{}auth\_\allowbreak{}web.\allowbreak{}py}, \code{server/\allowbreak{}ws\_\allowbreak{}manager.\allowbreak{}py}, \code{server/\allowbreak{}main.\allowbreak{}py} \\ \hline
+\textbf{3. Bảo mật kênh truyền TLS 1.2+ \& Pinning} & Bắt buộc tối thiểu \code{TLSv1.2}; \code{gen\_\allowbreak{}certs.\allowbreak{}py} sinh chứng chỉ X.509v3 chuẩn RFC 5280 (\code{SKI}, \code{AKI}, \code{Key\allowbreak{}Usage}, \code{EKU}, \code{SAN} cho IP LAN); \code{tls\_\allowbreak{}client.\allowbreak{}py} \textbf{không} nạp Windows Root Store mặc định và xác minh chặt mã băm \code{DER SHA-\allowbreak{}256} của \code{root\_\allowbreak{}ca.\allowbreak{}crt} bằng \code{hmac.\allowbreak{}compare\_\allowbreak{}digest(\allowbreak{})}. & \code{server/\allowbreak{}gen\_\allowbreak{}certs.\allowbreak{}py}, \code{agent/\allowbreak{}network/\allowbreak{}tls\_\allowbreak{}client.\allowbreak{}py} \\ \hline
+\rowcolor{rowalt} \textbf{4. Định danh \& vòng đời Token thiết bị} & \code{access\_\allowbreak{}token} JWT HS256 (hạn \code{15} phút) chỉ tồn tại trên RAM; \code{refresh\_\allowbreak{}token} (\code{7} ngày) lưu băm \code{SHA-\allowbreak{}256} trên Server; khóa \code{OGK\_\allowbreak{}JWT\_\allowbreak{}SECRET} sinh ngẫu nhiên vào \code{.\allowbreak{}runtime/\allowbreak{}certs/\allowbreak{}jwt\_\allowbreak{}secret.\allowbreak{}key} (không hardcode --- \code{[B13]}); thu hồi thiết bị đóng WS \code{4003} và chặn ngay \code{409}/\code{403}. & \code{server/\allowbreak{}auth.\allowbreak{}py}, \code{agent/\allowbreak{}network/\allowbreak{}auth\_\allowbreak{}manager.\allowbreak{}py}, \code{run\_\allowbreak{}familio.\allowbreak{}ps1} \\ \hline
+\textbf{5. Mã hóa dữ liệu lưu trữ (Server \& Agent)} & Server mã hóa \code{devices.\allowbreak{}policy\_\allowbreak{}secret} và \code{web\_\allowbreak{}sessions.\allowbreak{}csrf\_\allowbreak{}token} bằng \textbf{\code{AES-\allowbreak{}256-\allowbreak{}GCM}} (\code{server/\allowbreak{}crypto\_\allowbreak{}utils.\allowbreak{}py}, khóa từ \code{OGK\_\allowbreak{}DATA\_\allowbreak{}KEY} hoặc tự sinh tại \code{.\allowbreak{}runtime/\allowbreak{}certs/\allowbreak{}data\_\allowbreak{}key.\allowbreak{}key}); Agent bảo vệ \code{refresh\_\allowbreak{}token} \& \code{policy\_\allowbreak{}secret} bằng \textbf{Windows DPAPI} gắn entropy \code{Machine\allowbreak{}Guid} (\code{C18}, \code{[B13]}). & \code{server/\allowbreak{}crypto\_\allowbreak{}utils.\allowbreak{}py}, \code{server/\allowbreak{}database.\allowbreak{}py}, \code{agent/\allowbreak{}security/\allowbreak{}dpapi\_\allowbreak{}store.\allowbreak{}py} \\ \hline
+\rowcolor{rowalt} \textbf{6. Phân quyền RBAC 3 vai trò \& chống IDOR} & 3 vai trò (\code{parent}, \code{child-\allowbreak{}view}, \code{admin}); mọi API Web kiểm tra \code{require\_\allowbreak{}parent\_\allowbreak{}or\_\allowbreak{}admin(\allowbreak{})} và \code{verify\_\allowbreak{}child\_\allowbreak{}ownership(\allowbreak{})} ngay ở tầng truy vấn SQL; \code{/\allowbreak{}events/\allowbreak{}batch} đối chiếu chặt claim JWT với \code{device\_\allowbreak{}id}/\code{child\_\allowbreak{}id}. & \code{server/\allowbreak{}auth\_\allowbreak{}web.\allowbreak{}py}, \code{server/\allowbreak{}main.\allowbreak{}py} \\ \hline
+\textbf{7. Đặc quyền cục bộ \& bảo vệ log} & Trẻ dùng Windows Standard User; thư mục dữ liệu Agent khóa Protected NTFS ACL (\code{fs\_\allowbreak{}acl.\allowbreak{}py}) chỉ cho \code{SYSTEM}/\code{Administrators} ghi; \code{Secret\allowbreak{}Redacting\allowbreak{}Filter} hoạt động fail-closed (\code{[LOG\_\allowbreak{}REDACTION\_\allowbreak{}ERROR]} --- \code{[B19]}) chặn rò rỉ token ra log. & \code{agent/\allowbreak{}security/\allowbreak{}fs\_\allowbreak{}acl.\allowbreak{}py}, \code{agent/\allowbreak{}ipc/\allowbreak{}pipe\_\allowbreak{}server.\allowbreak{}py}, \code{agent/\allowbreak{}service/\allowbreak{}logging\_\allowbreak{}setup.\allowbreak{}py} \\ \hline
+\rowcolor{rowalt} \textbf{8. Chống XSS \& CSV Formula Injection} & Web \code{/\allowbreak{}dashboard} dùng \code{0} CDN ngoài, \code{0} \code{inner\allowbreak{}HTML}, gắn CSP chặt; xuất báo cáo CSV thêm tiền tố \code{'} vô hiệu hóa các ô bắt đầu bằng \code{=\allowbreak{}}, \code{+}, \code{-}, \code{@} (\code{[B17]}). & \code{dashboard/\allowbreak{}assets/\allowbreak{}app.\allowbreak{}js}, \code{server/\allowbreak{}main.\allowbreak{}py} \\ \hline
+\textbf{9. Chống chạy ẩn (Anti-Stalkerware)} & Khi phiên người dùng mở khóa nhưng mất tín hiệu \code{tray\_\allowbreak{}heartbeat} từ \code{Child Tray UI} quá \code{90} giây, Agent khôi phục DNS và thoát sạch với mã \code{0} (không kích hoạt SCM Recovery). Ở chế độ thật, mục \textit{``Thoát''} trên khay bắt buộc xác thực mật khẩu phụ huynh (\code{[B14]}). & \code{agent/\allowbreak{}main.\allowbreak{}py}, \code{agent/\allowbreak{}service/\allowbreak{}win\_\allowbreak{}service.\allowbreak{}py}, \code{agent/\allowbreak{}tray\_\allowbreak{}ui/\allowbreak{}tray\_\allowbreak{}icon.\allowbreak{}py} \\ \hline
+\end{longtable}
+}
+
+\chapter{KIỂM THỬ, ĐÁNH GIÁ \& KHẮC PHỤC LỖI}
+
+\section{\texorpdfstring{Kết quả kiểm thử tự động (\code{93/\allowbreak{}93 PASS}), kiểm tra tĩnh và phạm vi nhật ký}{Kết quả kiểm thử tự động (93/93 PASS), kiểm tra tĩnh và phạm vi nhật ký}}
+
+\subsection{Kiểm thử tự động và kiểm tra tĩnh}
+
+Bộ kiểm thử chuẩn hóa chạy qua \code{.\allowbreak{}\textbackslash{}\allowbreak{}tests\textbackslash{}\allowbreak{}run\_\allowbreak{}tests.\allowbreak{}ps1 -Suite all} trên môi trường \code{.\allowbreak{}venv} duy nhất (Python \code{3.11}) đạt \textbf{93/93 PASS} (vượt xa yêu cầu tối thiểu \code{15} unit + \code{5} integration), kết hợp kiểm tra tĩnh đạt \code{0} lỗi (\code{python -m compileall}, phân tích AST PowerShell cho \code{setup.\allowbreak{}ps1}/\code{run\_\allowbreak{}familio.\allowbreak{}ps1}/\code{tests/\allowbreak{}run\_\allowbreak{}tests.\allowbreak{}ps1}, kiểm tra cú pháp JS/HTML/CSS Web Dashboard).
+
+
+{
+\scriptsize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{2.14cm}|>{\raggedright\arraybackslash}p{3.71cm}|>{\centering\arraybackslash}p{1.62cm}|>{\raggedright\arraybackslash}p{5.17cm}|>{\centering\arraybackslash}p{1.55cm}|}
+\caption{Phân bổ kết quả 93 bài kiểm thử tự động theo 4 bộ kiểm thử (commit \code{3a50991})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Bộ kiểm thử}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tệp nguồn}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Số bài}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Phạm vi kiểm chứng chính}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Kết quả}}} \\
+\hline
+\endfirsthead
+\multicolumn{5}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Bộ kiểm thử}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tệp nguồn}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Số bài}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Phạm vi kiểm chứng chính}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Kết quả}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{Unit: Agent (F1--F5)} & \code{test\_\allowbreak{}agent\_\allowbreak{}enforcers.\allowbreak{}py} (\code{20}), \code{test\_\allowbreak{}agent\_\allowbreak{}ipc\_\allowbreak{}and\_\allowbreak{}security.\allowbreak{}py} (\code{12}) & 32 & Quota, \code{7x48}, Idle 5p, chống chỉnh giờ lùi/tiến, \code{fail-\allowbreak{}open}, \code{SHA-\allowbreak{}256} đổi tên \code{.\allowbreak{}exe}, DNS 60 miền + SafeSearch + DoH, Watchdog, IPC, HMAC, Anti-Stalkerware, \code{run\_\allowbreak{}familio.\allowbreak{}ps1}. & \textbf{32/32 PASS} \\ \hline
+\rowcolor{rowalt} \textbf{Unit: Server (Auth/RBAC/WS)} & \code{test\_\allowbreak{}server\_\allowbreak{}api\_\allowbreak{}and\_\allowbreak{}security.\allowbreak{}py} & 32 & \code{scrypt}, lockout \code{5} lần/\code{15p}, Cookie + CSRF, 3 vai trò \& IDOR, \code{409} policy, xóa 90 ngày, WS \code{4001}/\code{4003}/\code{Origin}, \code{AES-\allowbreak{}256-\allowbreak{}GCM}, CSV injection, SLD, Dual Delivery. & \textbf{32/32 PASS} \\ \hline
+\textbf{Unit: UI (Tray \& Parentio)} & \code{test\_\allowbreak{}ui\_\allowbreak{}child\_\allowbreak{}and\_\allowbreak{}parent.\allowbreak{}py} & 22 & Owner SID Pipe, \code{Live\allowbreak{}Dashboard\allowbreak{}Client}, \code{Http\allowbreak{}Client} CSRF, \code{Parent\allowbreak{}Ws\allowbreak{}Client}, popup thưởng giờ/\code{20-\allowbreak{}20-\allowbreak{}20}, Dark/Light Mode, \code{0} thuật ngữ kỹ thuật, nút xóa F3. & \textbf{22/22 PASS} \\ \hline
+\rowcolor{rowalt} \textbf{Integration: E2E Live} & \code{test\_\allowbreak{}e2e\_\allowbreak{}integration.\allowbreak{}py} & 7 & Dựng Uvicorn HTTPS + \code{OGK-\allowbreak{}Agent} live thật: ghép đôi, đồng bộ chính sách/\code{409}, \code{idempotency\_\allowbreak{}key}, \code{LOCK}/\code{UNLOCK}/\code{WIPE}, đổi tên/thưởng giờ/\code{PAUSE 2h}, \code{M6} lệch đồng hồ + WS alert, \code{verify-\allowbreak{}parent}/revoke. & \textbf{7/7 PASS} \\ \hline
+\textbf{Tổng cộng} & \textbf{5 tệp kiểm thử} & \textbf{93} & \textbf{Toàn bộ chức năng F1--F5 \& kịch bản tích hợp HTTPS/WSS} & \textbf{93/93 PASS} \\ \hline
+\end{longtable}
+}
+
+\safeimage{test_93_pass.png}{Kết quả thực thi bộ kiểm thử tự động \code{.\allowbreak{}\textbackslash{}\allowbreak{}tests\textbackslash{}\allowbreak{}run\_\allowbreak{}tests.\allowbreak{}ps1 -Suite all} trên Windows (commit \code{d8a63b5}): đạt \code{100\% PASS} toàn bộ \code{93/\allowbreak{}93} bài (\code{32} Agent, \code{32} Server, \code{22} UI, \code{7} Integration E2E Live)}
+
+\subsection{Phạm vi kiểm chứng nhật ký và dữ liệu loại bỏ}
+
+Quá trình phân tích sự cố thực tế đối chiếu trực tiếp \code{11} tệp nhật ký và CSDL sao lưu trong ngày \code{2026-\allowbreak{}12-\allowbreak{}26} (gồm \code{server.\allowbreak{}out.\allowbreak{}log}, \code{agent.\allowbreak{}err.\allowbreak{}log}, \code{agent.\allowbreak{}err.\allowbreak{}prev.\allowbreak{}log}, \code{child\_\allowbreak{}ui.\allowbreak{}err.\allowbreak{}log}, \code{ogk\_\allowbreak{}server.\allowbreak{}db}, \code{ogk\_\allowbreak{}agent.\allowbreak{}db} tại thời điểm gỡ lỗi trước commit \code{97d7431}), giúp phát hiện và chứng minh gốc rễ các lỗi bão \code{7} API gây \code{HTTP 429} (\code{[B06]}), đệ quy \code{REFRESH\_\allowbreak{}STATUS} (\code{[B07]}), lỗ đen IPv6 (\code{[B01]}) và lỗi font UTF-8 (\code{[B27]}). Toàn bộ các bản ghi lỗi và số liệu cũ trước \code{97d7431} được \textbf{tách biệt và loại bỏ} khỏi tập số liệu đánh giá hiệu năng cuối cùng; mọi kết quả đánh giá sau vá đều căn cứ duy nhất trên nhánh \code{main} tại commit \code{3a50991}.
+
+
+\section{Tóm lược kết quả thực nghiệm kỹ thuật mạng (M1--M6)}
+
+{\small\itshape\color{mutedgray} (Chi tiết sơ đồ gói tin, bảng so sánh 4 phương án \code{M2}, phân tích đầy đủ 9 đường vòng \code{M3} và bảng số liệu từng pha được trình bày chuyên sâu trong Phụ lục bắt buộc \code{/\allowbreak{}docs/\allowbreak{}Bao\allowbreak{}Cao\allowbreak{}Ky\allowbreak{}Thuat\allowbreak{}Mang.\allowbreak{}pdf}, nguồn thô \code{docs/\allowbreak{}benchmark\_\allowbreak{}results.\allowbreak{}csv} và \code{docs/\allowbreak{}Technical-\allowbreak{}report/\allowbreak{}dns\_\allowbreak{}proxy.\allowbreak{}pcapng}.)}
+
+
+\subsection{Tóm lược M1--M3 (Bắt gói DNS, lựa chọn Local DNS Proxy và chống vượt rào)}
+
+\begin{itemize}
+
+\item \textbf{M1:} Đã kiểm chứng bắt gói đầy đủ trên cả mặt phẳng DNS lẫn mạng LAN 2 máy: (a) \code{docs/\allowbreak{}Technical-\allowbreak{}report/\allowbreak{}dns\_\allowbreak{}proxy.\allowbreak{}pcapng} (\code{4,\allowbreak{}200} bytes, \code{30/\allowbreak{}30} gói IPv4 UDP/53) và \code{wireshark.\allowbreak{}jpg} xác nhận \code{Local\allowbreak{}Dns\allowbreak{}Proxy} trả ngay \code{NXDOMAIN} kèm \code{SOA ns.\allowbreak{}familio.\allowbreak{}local}; (b) \code{docs/\allowbreak{}Technical-\allowbreak{}report/\allowbreak{}lan\_\allowbreak{}tls\_\allowbreak{}https\_\allowbreak{}wss.\allowbreak{}pcapng} (\code{140,\allowbreak{}784} bytes, \code{249} khung gói tin thực tế giữa Máy A \code{192.168.137.31:\allowbreak{}8443} và Máy B \code{192.168.137.1}) cùng \code{lan\_\allowbreak{}tls\_\allowbreak{}handshake.\allowbreak{}png} và \code{lan\_\allowbreak{}tls\_\allowbreak{}application\_\allowbreak{}data.\allowbreak{}png} xác nhận bắt tay \textbf{\code{TLS 1.3 (\allowbreak{}0x0304)}} với bộ mật mã \textbf{\code{TLS\_\allowbreak{}AES\_\allowbreak{}256\_\allowbreak{}GCM\_\allowbreak{}SHA384}} và toàn bộ lưu lượng HTTPS REST/WSS được mã hóa (\code{Encrypted Application Data}), không đọc được bản rõ.
+
+\item \textbf{M2:} So sánh 4 phương án (\code{hosts}, \code{Local\allowbreak{}Dns\allowbreak{}Proxy 127.0.0.1:\allowbreak{}53}, MITM HTTPS Proxy, WFP Kernel Driver) theo 5 tiêu chí cho thấy \code{Local\allowbreak{}Dns\allowbreak{}Proxy} đạt cân bằng tối ưu: chặn được HTTPS ở tầng tên miền (kể cả miền con), bảo toàn quyền riêng tư F3 (không giải mã TLS), độ trễ thấp và không có rủi ro BSOD kernel driver.
+
+\item \textbf{M3:} Đã kiểm chứng thực tế trọn vẹn 9 đường vòng (chặn thành công đổi DNS tay qua Watchdog \code{dns\_\allowbreak{}tamper\_\allowbreak{}reverted} trên Wi-Fi/ProtonVPN, chặn DoH \code{5/\allowbreak{}5}, chống chỉnh đồng hồ \code{-3h}/\code{+1d}, chống đổi tên \code{.\allowbreak{}exe} bằng \code{SHA-\allowbreak{}256}, chống sửa \code{policy\_\allowbreak{}cache} bằng \code{HMAC-\allowbreak{}SHA256}; đồng thời đo kiểm tra trực tiếp cổng DoT \code{TCP/\allowbreak{}853} tới \code{1.1.1.1} cho \code{Tcp\allowbreak{}Test\allowbreak{}Succeeded=\allowbreak{}True} và rà soát tài khoản cục bộ \code{Get-\allowbreak{}Local\allowbreak{}User} xác nhận tắt \code{Guest}, ghi nhận đầy đủ giới hạn mức OS/phần cứng với VPN, Safe Mode và USB Live/BIOS).
+
+\end{itemize}
+
+\safeimage{wireshark.jpg}{Ảnh chụp Wireshark trên giao diện Loopback minh họa truy vấn DNS (\code{HTTPS}/\code{A}) cho \code{www.\allowbreak{}tiktok.\allowbreak{}com} bị \code{Local\allowbreak{}Dns\allowbreak{}Proxy} trả \code{NXDOMAIN} kèm bản ghi \code{SOA ns.\allowbreak{}familio.\allowbreak{}local}}
+
+\safeimage{lan_tls_handshake.png}{Ảnh chụp Wireshark bắt tay TLS 2 máy LAN (\code{192.168.137.31:\allowbreak{}8443} $\leftrightarrow$ \code{192.168.137.1}): \code{Server Hello} thương lượng \textbf{\code{TLS 1.3 (\allowbreak{}0x0304)}}, bộ mật mã \textbf{\code{TLS\_\allowbreak{}AES\_\allowbreak{}256\_\allowbreak{}GCM\_\allowbreak{}SHA384 (\allowbreak{}0x1302)}} (\code{lan\_\allowbreak{}tls\_\allowbreak{}https\_\allowbreak{}wss.\allowbreak{}pcapng}, \code{249} gói)}
+
+\safeimage{lan_tls_application_data.png}{Ảnh chụp Wireshark lưu lượng \code{Application Data} mã hóa (\code{TLSv1.3}/\code{TLSv1.2}) trao đổi giữa Máy B (\code{192.168.137.1}) và Máy A (\code{192.168.137.31:\allowbreak{}8443}), xác nhận không lộ bản rõ HTTPS REST/WSS}
+
+\safeimage{Screenshot 2026-11-28 111007.png}{Ảnh chụp kiểm chứng \code{Windows\allowbreak{}Dns\allowbreak{}Manager} Watchdog phát hiện và tự động đảo ngược thay đổi DNS thủ công (\code{dns\_\allowbreak{}tamper\_\allowbreak{}reverted}) trên giao diện Wi-Fi/ProtonVPN, khôi phục DNS khi dừng dịch vụ}
+
+\safeimage{m3_dot_localuser.png}{Kiểm chứng thực tế M3 trên Windows: xác nhận cổng DoT \code{1.1.1.1:\allowbreak{}853} (\code{Tcp\allowbreak{}Test\allowbreak{}Succeeded=\allowbreak{}True} --- giới hạn user-mode DNS Proxy) và kiểm tra cấu hình tài khoản cục bộ (\code{Get-\allowbreak{}Local\allowbreak{}User}, tài khoản \code{Guest} đã tắt)}
+
+\subsection{\texorpdfstring{Số liệu hiệu năng M4 (\code{\textgreater{}=\allowbreak{} 30} mẫu --- đo máy sạch, commit \code{d8a63b5})}{Số liệu hiệu năng M4 (>= 30 mẫu - đo máy sạch, commit d8a63b5)}}
+
+Đo tự động bằng \code{tests/\allowbreak{}benchmark\_\allowbreak{}m4\_\allowbreak{}m6.\allowbreak{}py} trên máy Windows sạch không mở IDE/ứng dụng nặng (Windows build \code{10.0.26300}, CPU \code{Intel64 Family 6 Model 141 Stepping 1} \code{8} nhân vật lý / \code{16} luồng logic, RAM \code{15.73 GB}, Python \code{3.11.9}, ngày \code{2026-\allowbreak{}12-\allowbreak{}28}):
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{3.78cm}|>{\centering\arraybackslash}p{1.92cm}|>{\raggedright\arraybackslash}p{6.15cm}|>{\centering\arraybackslash}p{2.65cm}|}
+\caption{Tóm lược kết quả đo hiệu năng M4 (\code{30}--\code{35} mẫu/phép đo, nguồn \code{docs/\allowbreak{}benchmark\_\allowbreak{}results.\allowbreak{}csv})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục đo M4}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cỡ mẫu}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Giá trị đo thực tế (Mean / p50 / p95 / Max)}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Ngưỡng / Đánh giá}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục đo M4}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Cỡ mẫu}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Giá trị đo thực tế (Mean / p50 / p95 / Max)}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Ngưỡng / Đánh giá}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{CPU / RAM rảnh (Idle)} & 30 & Server: \code{p50=\allowbreak{}0.000\%} (\code{p95=\allowbreak{}0.203\%}) / \code{66.605 MB}; Agent: \code{p50=\allowbreak{}0.156\%} (\code{mean=\allowbreak{}1.085\%}) / \code{56.598 MB}; Tray UI: \code{p50=\allowbreak{}0.000\%} (\code{p95=\allowbreak{}1.115\%}) / \code{75.730 MB}. & Nhẹ, ổn định ở nền \\ \hline
+\rowcolor{rowalt} \textbf{CPU / RAM cao điểm (Peak)} & 30 & Server: \code{p50=\allowbreak{}3.513\%} (\code{p95=\allowbreak{}5.934\%}) / \code{68.275 MB}; Agent: \code{p50=\allowbreak{}2.538\%} (\code{p95=\allowbreak{}4.300\%}) / \code{58.223 MB}; Tray UI: \code{p50=\allowbreak{}1.703\%} (\code{p95=\allowbreak{}5.880\%}) / \code{95.219 MB}. & Ổn định dưới tải đồng thời \\ \hline
+\textbf{Độ chính xác lọc DNS (60 miền)} & 60 & Chặn miền cấm: \textbf{\code{30/\allowbreak{}30} (\code{100.00\%})}; Dương tính giả giáo dục: \textbf{\code{0/\allowbreak{}20} (\code{0.00\%})}. & Đạt (\code{\textgreater{}=\allowbreak{} 95\%}, \code{0} FP) \\ \hline
+\rowcolor{rowalt} \textbf{Độ trễ DNS (Upstream cục bộ)} & 35 & Direct: \code{p50=\allowbreak{}4.312 ms} (\code{p95=\allowbreak{}6.241}); Proxy Miss: \code{p50=\allowbreak{}23.950 ms} (\code{p95=\allowbreak{}39.103}); \textbf{Proxy Cache Hit: \code{p50=\allowbreak{}0.877 ms} (\code{p95=\allowbreak{}1.660})}; \textbf{Blocked NXDOMAIN: \code{p50=\allowbreak{}0.746 ms} (\code{p95=\allowbreak{}1.389})}. & Cache Hit nhanh hơn \code{4.9x} \\ \hline
+\textbf{Áp dụng chính sách E2E (\code{PUT /\allowbreak{}policy} $\rightarrow$ Agent)} & 30 & \code{min=\allowbreak{}93.821 ms}, \code{mean=\allowbreak{}109.554 ms}, \textbf{\code{p50=\allowbreak{}106.261 ms}}, \textbf{\code{p95=\allowbreak{}132.313 ms}}, \code{max=\allowbreak{}148.144 ms}. & Đạt (\code{\textless{}=\allowbreak{} 60,\allowbreak{}000 ms}) \\ \hline
+\end{longtable}
+}
+
+\subsection{Khả năng chịu lỗi M5 \& Đồng bộ thời gian M6}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{3.28cm}|>{\raggedright\arraybackslash}p{3.74cm}|>{\raggedright\arraybackslash}p{3.74cm}|>{\raggedright\arraybackslash}p{3.74cm}|}
+\caption{Kết quả thực nghiệm khả năng chịu lỗi M5 (tách rõ Hành vi mong đợi, Hành vi thực tế và Thời gian phục hồi)} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Kịch bản M5}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hành vi mong đợi}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hành vi thực tế đo được (\code{benchmark\_\allowbreak{}m4\_\allowbreak{}m6.\allowbreak{}py})}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Thời gian phục hồi}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Kịch bản M5}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hành vi mong đợi}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hành vi thực tế đo được (\code{benchmark\_\allowbreak{}m4\_\allowbreak{}m6.\allowbreak{}py})}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Thời gian phục hồi}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{1. Máy chủ \code{OGK-\allowbreak{}Server} ngừng hoạt động \& khởi động lại} & Agent giữ nguyên cưỡng chế cục bộ, tự nối lại WSS bằng Exponential Backoff + Jitter, và nhận lệnh khẩn \code{\textless{} 5s} sau khi Server hoạt động lại. & Agent tự nối lại WSS thành công ngay khi Server khởi chạy lại trên cùng cổng \& CSDL; lệnh \code{LOCK} gửi ngay sau phục hồi được thực thi chính xác qua Dual Delivery. & Nối lại WSS: \textbf{\code{1,\allowbreak{}633.63 ms}}; Thực thi \code{LOCK}: \textbf{\code{35.09 ms}} (\code{\textless{} 5,\allowbreak{}000 ms}). \\ \hline
+\rowcolor{rowalt} \textbf{2. Mất kết nối mạng (giả lập)} & Agent tiếp tục đếm giờ và đệm sự kiện vào SQLite \code{event\_\allowbreak{}queue} với \code{batch\_\allowbreak{}key} cố định; khi có mạng lại đẩy đồng bộ theo lô không mất và không trùng bản ghi. & Lưu đệm đủ \textbf{\code{10/\allowbreak{}10}} sự kiện khi mất mạng; đẩy lên Server thành công khi khôi phục; gửi lặp lại cùng \code{idempotency\_\allowbreak{}key} trả \code{duplicate =\allowbreak{} true}, \code{accepted =\allowbreak{} 0} (\code{0} trùng lặp). & Đồng bộ ngay trong lần \code{flush\_\allowbreak{}events(\allowbreak{})} đầu tiên sau khi nối mạng lại. \\ \hline
+\textbf{3. Tiến trình Agent bị kết thúc cưỡng bức (\code{kill} / \code{taskkill /\allowbreak{}F})} & SQLite WAL không hỏng dữ liệu; \code{policy\_\allowbreak{}cache} và \code{quota\_\allowbreak{}used\_\allowbreak{}sec} phục hồi nguyên vẹn; ở chế độ Windows Service thật, SCM Recovery tự khởi động lại. & Mở lại SQLite sau \code{kill(\allowbreak{})} đạt \code{PRAGMA integrity\_\allowbreak{}check =\allowbreak{} ok}, \code{policy\_\allowbreak{}cache} (\code{v3}) và \code{quota\_\allowbreak{}used\_\allowbreak{}sec \textgreater{}=\allowbreak{} 420s} nguyên vẹn; thử thực tế trên Windows Service \code{Local\allowbreak{}System} dùng \code{taskkill /\allowbreak{}F /\allowbreak{}IM pythonservice.\allowbreak{}exe} (\code{PID 22124}) $\rightarrow$ SCM tự hồi sinh \code{PID 25428} (\code{RUNNING}). & SQLite phục hồi tức thì; SCM Recovery thực tế tự khởi động lại sau \textbf{\code{\textasciitilde{}5 giây}} (cấu hình \code{5s -> 15s -> 60s}, \code{Reset\allowbreak{}Period=\allowbreak{}86400s}). \\ \hline
+\end{longtable}
+}
+
+\safeimage{m5_scm_recovery.jpg}{Kiểm chứng thực tế Windows Service \code{Familio\allowbreak{}Agent} (\code{Local\allowbreak{}System}, Protected NTFS ACL \code{SYSTEM + Administrators}): sau lệnh \code{taskkill /\allowbreak{}F} chấm dứt \code{PID 22124}, Windows SCM Recovery (\code{5s -> 15s -> 60s}) tự khởi động lại thành \code{PID 25428} ở trạng thái \code{RUNNING}}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{6.17cm}|>{\raggedright\arraybackslash}p{6.64cm}|>{\centering\arraybackslash}p{1.99cm}|}
+\caption{Kết quả thực nghiệm đồng bộ thời gian và chống chỉnh đồng hồ M6} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tình huống M6}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Kết quả thực tế (\code{tests/\allowbreak{}benchmark\_\allowbreak{}m4\_\allowbreak{}m6.\allowbreak{}py})}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Tình huống M6}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Kết quả thực tế (\code{tests/\allowbreak{}benchmark\_\allowbreak{}m4\_\allowbreak{}m6.\allowbreak{}py})}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{Lệch đồng hồ trực tuyến (\code{-300s \textgreater{} 120s} tự động \& \code{+3,\allowbreak{}639s} trên 2 máy LAN)} & Benchmark tự động: phát hiện \code{300s}, chuyển \code{get\_\allowbreak{}trusted\_\allowbreak{}time(\allowbreak{})} (sai số \code{0.689s}), đẩy cảnh báo WS sau \textbf{\code{53.58 ms}}. Thực nghiệm 2 máy LAN (\code{192.168.137.31:\allowbreak{}8443} $\leftrightarrow$ \code{192.168.137.1}): phát hiện ngay độ lệch \textbf{\code{+3,\allowbreak{}639s}}, bật toast cảnh báo tức thì trên Web Dashboard và ghi đủ \code{3} bản ghi \code{CLOCK\_\allowbreak{}SKEW\_\allowbreak{}DETECTED} (\code{audit\_\allowbreak{}id=\allowbreak{}20.\allowbreak{}.22}) trong SQLite \code{audit\_\allowbreak{}logs} \& \code{server.\allowbreak{}err.\allowbreak{}log}. & \textbf{Đạt} \\ \hline
+\rowcolor{rowalt} \textbf{Chỉnh lùi đồng hồ ngoại tuyến (\code{-3 giờ})} & Giữ nguyên \code{quota\_\allowbreak{}used\_\allowbreak{}sec} (không tăng thời gian còn lại), ghi \code{clock\_\allowbreak{}tamper\_\allowbreak{}rollback}. & \textbf{Đạt} \\ \hline
+\textbf{Chỉnh tiến ngày ngoại tuyến (\code{+1 ngày})} & Giữ nguyên \code{quota\_\allowbreak{}date} (\code{2026-\allowbreak{}03-\allowbreak{}02}) và \code{quota\_\allowbreak{}used\_\allowbreak{}sec} (không reset hạn mức), ghi \code{clock\_\allowbreak{}tamper\_\allowbreak{}forward}. & \textbf{Đạt} \\ \hline
+\end{longtable}
+}
+
+\safeimage{m6_clock_rollback_1pc.jpg}{Thử nghiệm chỉnh lùi đồng hồ Windows Settings \code{-3} giờ (\code{07:\allowbreak{}24} $\rightarrow$ \code{04:\allowbreak{}25 AM}): hạn mức giữ nguyên \code{6} phút (còn \code{1 giờ 24 phút}), kích hoạt khóa ngoài khung giờ cho phép \code{7x48} và ghi nhận sự kiện \code{clock\_\allowbreak{}tamper\_\allowbreak{}rollback} / \code{clock\_\allowbreak{}tamper\_\allowbreak{}forward} trong CSDL}
+
+\safeimage{m6_clock_skew_toast.jpg}{Thực nghiệm M6 trực tuyến 2 máy LAN (\code{192.168.137.31:\allowbreak{}8443} $\leftrightarrow$ \code{192.168.137.1}): Web Dashboard phụ huynh nhận cảnh báo tức thì \textit{``Cảnh báo chỉnh đồng hồ hệ thống (+3639 giây)''} qua WebSocket}
+
+\safeimage{m6_clock_skew_audit_log.png}{Bản ghi nhật ký kiểm toán trên Web Dashboard hiển thị 3 sự kiện \textit{``Phát hiện lệch đồng hồ hệ thống''} (\code{CLOCK\_\allowbreak{}SKEW\_\allowbreak{}DETECTED}, \code{audit\_\allowbreak{}id =\allowbreak{} 20.\allowbreak{}.22}, đối chiếu \code{m6\_\allowbreak{}clock\_\allowbreak{}skew\_\allowbreak{}evidence.\allowbreak{}txt})}
+
+\section{\texorpdfstring{Tổng hợp 28 lỗi mức Trung bình--Nghiêm trọng đã khắc phục (\code{[B01]}--\code{[B28]})}{Tổng hợp 28 lỗi mức Trung bình-Nghiêm trọng đã khắc phục ([B01]-[B28])}}
+
+Qua thử nghiệm thực tế, phân tích 11 tệp nhật ký vận hành và kiểm toán mã nguồn từ mốc \code{v8} đến \code{3a50991}, nhóm đã phát hiện và khắc phục triệt để \textbf{28 lỗi/nhóm lỗi} (\code{7} Nghiêm trọng, \code{13} Cao, \code{1} Trung bình--Cao, \code{7} Trung bình), tổng hợp theo 5 nhóm kỹ thuật tại Bảng 4.5.
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{1.95cm}|>{\raggedright\arraybackslash}p{4.73cm}|>{\raggedright\arraybackslash}p{4.73cm}|>{\raggedright\arraybackslash}p{3.09cm}|}
+\caption{Tổng hợp 28 lỗi mức Trung bình--Nghiêm trọng đã khắc phục (\code{[B01]}--\code{[B28]})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mã \& Mức độ}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Nguyên nhân gốc}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Biện pháp khắc phục (Tệp / Commit)}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Kiểm chứng}}} \\
+\hline
+\endfirsthead
+\multicolumn{4}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mã \& Mức độ}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Nguyên nhân gốc}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Biện pháp khắc phục (Tệp / Commit)}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Kiểm chứng}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{\code{[B01]}} Nghiêm trọng & \textbf{Lỗ đen DNS IPv6:} \code{Windows\allowbreak{}Dns\allowbreak{}Manager} đặt IPv6 về \code{:\allowbreak{}:\allowbreak{}1} nhưng \code{Local\allowbreak{}Dns\allowbreak{}Proxy} chỉ mở IPv4 \code{127.0.0.1:\allowbreak{}53}. & Mở song song socket UDP IPv6 \code{[:\allowbreak{}:\allowbreak{}1]:\allowbreak{}53} và đồng bộ khôi phục IPv4/IPv6 (\code{dns\_\allowbreak{}proxy.\allowbreak{}py}, \code{e79cc43}). & PASS Agent unit; log \code{ipv6\_\allowbreak{}bound=\allowbreak{}True}. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B02]}} Trung bình & \code{Threading\allowbreak{}UDPServer} tạo luồng OS không giới hạn mỗi gói UDP \& thiếu \code{DEFAULT\_\allowbreak{}TMP\_\allowbreak{}TEST\_\allowbreak{}DIR} nhánh CLI. & Chuyển \code{UDPServer} + \code{Thread\allowbreak{}Pool\allowbreak{}Executor(\allowbreak{}32)}, khai báo hằng số thiếu (\code{dns\_\allowbreak{}proxy.\allowbreak{}py}, \code{97d7431}). & PASS 35 mẫu DNS \& \code{32/\allowbreak{}32} Agent test. \\ \hline
+\textbf{\code{[B03]}} Nghiêm trọng & Heartbeat luôn gọi \code{set\_\allowbreak{}pause\_\allowbreak{}until(\allowbreak{}0)} vô điều kiện làm xóa sạch bộ đệm DNS RAM và đặt lại ân hạn nhóm app mỗi 15--60s. & Chỉ gọi và thực thi \code{set\_\allowbreak{}pause\_\allowbreak{}until} khi giá trị thực sự thay đổi (\code{sync\_\allowbreak{}client.\allowbreak{}py}, \code{app\_\allowbreak{}controller.\allowbreak{}py}, \code{dns\_\allowbreak{}proxy.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}20\_\allowbreak{}c8} Agent unit. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B04]}} Trung bình & \code{Rate\allowbreak{}Limit\allowbreak{}Middleware} rò rỉ khóa IP trong RAM và gom mọi yêu cầu Cloudflare Tunnel về \code{127.0.0.1}. & Dọn khóa rỗng định kỳ và đọc \code{CF-\allowbreak{}Connecting-\allowbreak{}IP} khi kết nối từ loopback (\code{rate\_\allowbreak{}limit.\allowbreak{}py}, \code{97d7431}). & PASS \code{32/\allowbreak{}32} Server unit test. \\ \hline
+\textbf{\code{[B05]}} Nghiêm trọng & \textbf{Poison Pill \code{403}:} \code{446} sự kiện ghi trước ghép đôi mang \code{device\_\allowbreak{}id}/\code{child\_\allowbreak{}id} rỗng làm tắc toàn bộ hàng đợi sự kiện. & Gán lại định danh sau ghép đôi và xử lý sạch bản ghi lệch (\code{db.\allowbreak{}py}, \code{sync\_\allowbreak{}client.\allowbreak{}py}, \code{agent/\allowbreak{}main.\allowbreak{}py}, \code{7237480}). & PASS \code{test\_\allowbreak{}25} Server unit test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B06]}} Cao & Web Dashboard gọi đồng thời \code{7} API \code{GET} không lọc \code{child\_\allowbreak{}id} và không debounce mỗi sự kiện WS gây bão \code{HTTP 429}. & Dừng polling khi WS mở (\code{7237480}), lọc \code{child\_\allowbreak{}id} và debounce \code{250ms} (\code{dashboard/\allowbreak{}assets/\allowbreak{}app.\allowbreak{}js}, \code{97d7431}). & PASS \code{test\_\allowbreak{}21} \& \code{22/\allowbreak{}22} UI test. \\ \hline
+\textbf{\code{[B07]}} Cao & Đệ quy vô hạn \code{REFRESH\_\allowbreak{}STATUS} gọi \code{send\_\allowbreak{}heartbeat(\allowbreak{})} trong \code{RLock} trước khi ACK gây \code{194} ACK và \code{48} mã \code{429}. & Ghi \code{processed\_\allowbreak{}commands} trước, nhả khóa rồi đẩy đồng bộ bất đồng bộ kèm \code{\_\allowbreak{}async\_\allowbreak{}hb\_\allowbreak{}pending} (\code{command\_\allowbreak{}dispatcher.\allowbreak{}py}, \code{agent/\allowbreak{}main.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}11\_\allowbreak{}c8} Agent unit. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B08]}} Cao & Báo cáo không cộng đúng \code{bonus\_\allowbreak{}quota\_\allowbreak{}sec} từ lệnh \code{ADD\_\allowbreak{}TIME} trong ngày và thiếu nút làm mới báo cáo. & Chuẩn hóa \code{effective\_\allowbreak{}daily\_\allowbreak{}quota\_\allowbreak{}sec}/\code{bonus\_\allowbreak{}quota\_\allowbreak{}sec}, thêm \code{POST /\allowbreak{}refresh} dùng \code{asyncio.\allowbreak{}Event} (\code{server/\allowbreak{}main.\allowbreak{}py}, \code{app.\allowbreak{}js}, \code{insights.\allowbreak{}py}, \code{95e304c}, \code{97d7431}). & PASS \code{test\_\allowbreak{}27}, \code{test\_\allowbreak{}28} Server test. \\ \hline
+\textbf{\code{[B09]}} Cao & Tranh chấp TOCTOU tách \code{SELECT}/\code{UPDATE} trên \code{enroll}, \code{tasks/\allowbreak{}complete}, \code{events/\allowbreak{}batch}, \code{unlock-\allowbreak{}requests/\allowbreak{}decision}. & Bọc \code{BEGIN IMMEDIATE}, cập nhật nguyên tử có điều kiện và bắt \code{Integrity\allowbreak{}Error} trả \code{200 duplicate}/\code{409} (\code{server/\allowbreak{}main.\allowbreak{}py}, \code{97d7431}). & PASS \code{32/\allowbreak{}32} Server unit test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B10]}} Trung bình & Ghi đè socket WS thiết bị không đóng socket cũ gây báo offline giả; \code{child-\allowbreak{}view} thiếu broadcast WS. & Đóng socket bị thay thế, đối chiếu định danh socket khi ngắt và đẩy theo \code{linked\_\allowbreak{}child\_\allowbreak{}id} (\code{ws\_\allowbreak{}manager.\allowbreak{}py}, \code{server/\allowbreak{}main.\allowbreak{}py}, \code{97d7431}). & PASS Server unit \& \code{7/\allowbreak{}7} E2E. \\ \hline
+\textbf{\code{[B11]}} Cao & \code{Parent\allowbreak{}Ws\allowbreak{}Client} nuốt \code{socket.\allowbreak{}timeout} làm dead code PING, rơi dữ liệu dư sau HTTP \code{101} và đóng \code{SSLSocket} không an toàn luồng. & Cho timeout lan truyền ở byte đầu, giữ phần dư vào \code{\_\allowbreak{}rx\_\allowbreak{}buf}, dừng đồng bộ an toàn luồng (\code{parent\_\allowbreak{}ui/\allowbreak{}api/\allowbreak{}ws\_\allowbreak{}client.\allowbreak{}py}, \code{97d7431}). & PASS \code{22/\allowbreak{}22} UI unit test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B12]}} Trung bình & \code{PUT /\allowbreak{}policy} ghi đè nông làm mất khóa con; thiết bị \code{REVOKED} vẫn nhận lệnh và cộng \code{bonus\_\allowbreak{}quota\_\allowbreak{}sec}. & Cài \code{\_\allowbreak{}deep\_\allowbreak{}merge} đệ quy, chặn lệnh tới \code{REVOKED} (\code{409}) và lọc \code{status=\allowbreak{}'ACTIVE'} (\code{server/\allowbreak{}main.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}31} Server unit test. \\ \hline
+\textbf{\code{[B13]}} Nghiêm trọng & Lưu plaintext \code{policy\_\allowbreak{}secret}, \code{csrf\_\allowbreak{}token}, \code{session\_\allowbreak{}id} trên Server và gán cứng \code{OGK\_\allowbreak{}JWT\_\allowbreak{}SECRET} trong \code{run\_\allowbreak{}familio.\allowbreak{}ps1}. & Tạo \code{server/\allowbreak{}crypto\_\allowbreak{}utils.\allowbreak{}py} (\code{AES-\allowbreak{}256-\allowbreak{}GCM}), băm \code{SHA-\allowbreak{}256} \code{session\_\allowbreak{}id}, sinh khóa ngẫu nhiên lưu \code{.\allowbreak{}runtime/\allowbreak{}certs/\allowbreak{}} (\code{97d7431}). & PASS \code{test\_\allowbreak{}29\_\allowbreak{}c1} \& smoke test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B14]}} Nghiêm trọng & Mục \textit{``Thoát''} trên khay tắt \code{Child Tray UI} không cần mật khẩu khiến Windows Service tự dừng sau \code{90s}. & Bắt buộc xác thực mật khẩu phụ huynh ở chế độ thật trước khi đóng khay + nối \code{uninstall\_\allowbreak{}event} (\code{tray\_\allowbreak{}icon.\allowbreak{}py}, \code{dashboard\_\allowbreak{}window.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}22} UI unit test. \\ \hline
+\textbf{\code{[B15]}} Cao & Lockout \code{web\_\allowbreak{}login} gắn theo IP, \code{change-\allowbreak{}password} thiếu lockout, \code{/\allowbreak{}ws/\allowbreak{}parent} thiếu kiểm \code{Origin} và không ngắt khi logout. & Khóa theo \code{email} độc lập IP cho cả login \& đổi mật khẩu; kiểm \code{Origin} (\code{4003}); ngắt ngay WS khi thu hồi phiên (\code{server/\allowbreak{}main.\allowbreak{}py}, \code{ws\_\allowbreak{}manager.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}30\_\allowbreak{}c2} Server unit test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B16]}} Cao & Chỉnh tiến đồng hồ \code{+1 ngày} ngoại tuyến làm reset quota về \code{0}; \code{\_\allowbreak{}evaluate\_\allowbreak{}fail\_\allowbreak{}open(\allowbreak{})} gán cứng \code{4} ngày. & Phát hiện nhảy tiến \code{\textgreater{} +120s} lưu offset không reset quota (\code{clock\_\allowbreak{}tamper\_\allowbreak{}forward}), đọc động \code{offline\_\allowbreak{}fail\_\allowbreak{}open\_\allowbreak{}days} (\code{1.\allowbreak{}.30}) (\code{screentime.\allowbreak{}py}, \code{server/\allowbreak{}main.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}19\_\allowbreak{}c3} \& benchmark M6. \\ \hline
+\textbf{\code{[B17]}} Cao & Lỗ hổng CSV Formula Injection ở cột \code{subject} và thiếu chuẩn hóa SLD phía Server. & Thêm tiền tố \code{'} cho ô công thức (\code{=\allowbreak{}}, \code{+}, \code{-}, \code{@}) và chuẩn hóa SLD phía Server (\code{server/\allowbreak{}main.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}31} Server unit test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B18]}} Trung bình & Chưa gọi định kỳ \code{purge\_\allowbreak{}old\_\allowbreak{}events(\allowbreak{}90)} trên Agent; \code{DELETE /\allowbreak{}data} chưa xóa bộ đếm sống \code{quota\_\allowbreak{}used\_\allowbreak{}sec}, \code{device\_\allowbreak{}apps}, \code{ADD\_\allowbreak{}TIME}. & Gọi \code{purge\_\allowbreak{}old\_\allowbreak{}events(\allowbreak{}90)} khi khởi động và mỗi \code{6} giờ (\code{agent/\allowbreak{}main.\allowbreak{}py}); xóa sạch 3 mục sống trên Server (\code{server/\allowbreak{}main.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}31} \& Agent unit test. \\ \hline
+\textbf{\code{[B19]}} Trung bình & \code{Secret\allowbreak{}Redacting\allowbreak{}Filter} và \code{restore\_\allowbreak{}dns} nuốt ngoại lệ im lặng ở đường dẫn bảo mật. & Đặt fail-closed \code{[LOG\_\allowbreak{}REDACTION\_\allowbreak{}ERROR]} (\code{logging\_\allowbreak{}setup.\allowbreak{}py}), trả \code{False} khi lỗi khôi phục DNS (\code{dns\_\allowbreak{}proxy.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}11\_\allowbreak{}c8} Agent unit test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B20]}} Cao & \code{LOCK} không ghi đè \code{pause\_\allowbreak{}until} và bỏ qua kết quả \code{Lock\allowbreak{}Work\allowbreak{}Station}; Pause ghi đè \code{fail\_\allowbreak{}open\_\allowbreak{}active =\allowbreak{} 1}. & Tách \code{pause\_\allowbreak{}active} khỏi \code{fail\_\allowbreak{}open\_\allowbreak{}active}, giữ \code{\_\allowbreak{}manual\_\allowbreak{}lock\_\allowbreak{}active}, trả \code{FAILED} khi khóa lỗi (\code{screentime.\allowbreak{}py}, \code{app\_\allowbreak{}controller.\allowbreak{}py}, \code{e79cc43}, \code{97d7431}). & PASS \code{test\_\allowbreak{}16}, \code{test\_\allowbreak{}20} Agent test. \\ \hline
+\textbf{\code{[B21]}} Cao & Lệnh IPC gọi HTTPS đồng bộ (\code{10s}) làm nghẽn \code{get\_\allowbreak{}status} (\code{timeout 4s}); mỗi \code{get\_\allowbreak{}status} giải mã DPAPI \code{2} lần. & Tách \code{\_\allowbreak{}SLOW\_\allowbreak{}IPC\_\allowbreak{}ACTIONS} ra \code{Thread\allowbreak{}Pool\allowbreak{}Executor(\allowbreak{}4)} kèm \code{write\_\allowbreak{}lock} và dùng \code{get\_\allowbreak{}device\_\allowbreak{}identity(\allowbreak{})} (\code{pipe\_\allowbreak{}server.\allowbreak{}py}, \code{db.\allowbreak{}py}, \code{e79cc43}, \code{97d7431}). & PASS Agent unit \& \code{7/\allowbreak{}7} E2E. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B22]}} Cao & \code{Ipc\allowbreak{}Delegated\allowbreak{}Audio\allowbreak{}Controller} gửi \code{\{\}} cho \code{audio\_\allowbreak{}mute} gây lỗi \code{INVALID\_\allowbreak{}JSON} phía Tray UI. & Gửi đúng tải trọng \code{\{\textquotedbl{}send\_\allowbreak{}media\_\allowbreak{}stop\textquotedbl{}:\allowbreak{} True\}} kèm ghi log lỗi (\code{screentime.\allowbreak{}py}, \code{97d7431}). & PASS \code{test\_\allowbreak{}11\_\allowbreak{}c8} Agent unit test. \\ \hline
+\textbf{\code{[B23]}} Cao & Cơ chế chống gian lận Hyperion của Roblox trả \code{Access\allowbreak{}Denied} khi đọc đường dẫn \code{.\allowbreak{}exe} làm mất thống kê thời lượng. & Bổ sung nhánh nhận diện dự phòng theo tên tiến trình Roblox Win32/UWP và lọc tiến trình phụ trợ (\code{app\_\allowbreak{}controller.\allowbreak{}py}, \code{7237480}). & PASS \code{test\_\allowbreak{}17}, \code{test\_\allowbreak{}18} Agent test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B24]}} Trung bình & Race condition rò rỉ \code{httpx.\allowbreak{}Client} trong \code{\_\allowbreak{}get\_\allowbreak{}client(\allowbreak{})} và đồng bộ nhiệm vụ bỏ qua \code{Auth\allowbreak{}Manager.\allowbreak{}request}. & Khóa \code{self.\allowbreak{}\_\allowbreak{}client\_\allowbreak{}lock} (\code{auth\_\allowbreak{}manager.\allowbreak{}py}, \code{97d7431}) và đi qua \code{Auth\allowbreak{}Manager.\allowbreak{}request} (\code{sync\_\allowbreak{}client.\allowbreak{}py}, \code{56cf137}). & PASS \code{test\_\allowbreak{}24} \& Agent unit test. \\ \hline
+\textbf{\code{[B25]}} Nghiêm trọng & Crash \code{Confirm\allowbreak{}Dialog.\allowbreak{}ask(\allowbreak{})} khi xóa dữ liệu F3 trên Parentio, thiếu \code{switch-\allowbreak{}input}, Dark Mode nền trắng, hạn mức \code{0} bị đổi thành \code{90}/\code{1}, rò rỉ timer. & Sửa đồng bộ \code{dashboard/\allowbreak{}assets/\allowbreak{}app.\allowbreak{}js}, \code{styles.\allowbreak{}css} và \code{12} tệp \code{parent\_\allowbreak{}ui/\allowbreak{}} (\code{97d7431}). & PASS \code{test\_\allowbreak{}22} \& \code{22/\allowbreak{}22} UI test. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B26]}} TB--Cao & Cắt cụt lỗi, chồng lấp \code{13px}, thiếu Dark Mode một số hộp thoại và lọt thuật ngữ kỹ thuật (\code{Certificate Pinning}, \code{SHA-\allowbreak{}256}, \code{HTTP 400}) lên UI trẻ. & Chuẩn hóa bố cục, bổ sung Dark Mode và bộ dịch lỗi tiếng Việt thân thiện (\code{agent/\allowbreak{}tray\_\allowbreak{}ui/\allowbreak{}}, \code{pipe\_\allowbreak{}server.\allowbreak{}py}, \code{server/\allowbreak{}main.\allowbreak{}py}, \code{cd640da}, \code{97d7431}). & PASS \code{test\_\allowbreak{}20}, \code{test\_\allowbreak{}21}, \code{test\_\allowbreak{}22}. \\ \hline
+\textbf{\code{[B27]}} Nghiêm trọng & PowerShell 5.1 làm vỡ đường dẫn chứa dấu cách/tiếng Việt trong \code{Start-\allowbreak{}Process} và lỗi font UTF-8 khi đọc log. & Thêm \code{Format-\allowbreak{}Process\allowbreak{}Arg} bọc ngoặc kép toàn bộ tham số đường dẫn, đặt \code{PYTHONUTF8=\allowbreak{}1} \& \code{-Encoding UTF8} (\code{run\_\allowbreak{}familio.\allowbreak{}ps1}, \code{setup.\allowbreak{}ps1}, \code{97d7431}). & PASS \code{test\_\allowbreak{}12\_\allowbreak{}c7} \& AST PS \code{0} lỗi. \\ \hline
+\rowcolor{rowalt} \textbf{\code{[B28]}} Cao & \code{-Fresh} không xóa log trên PS 5.1, \code{-Regen\allowbreak{}Ca} phụ thuộc \code{-Fresh}, bỏ qua mã lỗi \code{-{}-restore-\allowbreak{}dns} và thoát sớm UI. & Sửa \code{Get-\allowbreak{}Child\allowbreak{}Item}, tách nhánh \code{-Regen\allowbreak{}Ca}, kiểm tra \code{\$LASTEXITCODE} và \code{Has\allowbreak{}Exited} (\code{run\_\allowbreak{}familio.\allowbreak{}ps1}, \code{setup.\allowbreak{}ps1}, \code{97d7431}). & PASS 2 smoke test live (\code{0} tiến trình sót). \\ \hline
+\end{longtable}
+}
+
+\chapter{GIẢI TRÌNH KHÁC BIỆT KIẾN TRÚC, GIỚI HẠN \& HƯỚNG PHÁT TRIỂN}
+
+\section{\texorpdfstring{Giải trình 7 điểm khác biệt kiến trúc được duy trì (\code{C13}--\code{C19})}{Giải trình 7 điểm khác biệt kiến trúc được duy trì (C13-C19)}}
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\centering\arraybackslash}p{0.90cm}|>{\raggedright\arraybackslash}p{6.95cm}|>{\raggedright\arraybackslash}p{6.95cm}|}
+\caption{Tổng hợp 7 điểm khác biệt kiến trúc được duy trì có cơ sở kỹ thuật (\code{C13}--\code{C19})} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mã}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Điểm khác biệt so với gợi ý đề bài}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Lý do kỹ thuật \& Cơ sở chấp nhận}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Mã}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Điểm khác biệt so với gợi ý đề bài}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Lý do kỹ thuật \& Cơ sở chấp nhận}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\textbf{\code{C13}} & Duy trì ứng dụng desktop \code{parent\_\allowbreak{}ui/\allowbreak{}} (PySide6) song song Web \code{/\allowbreak{}dashboard}. & Web \code{/\allowbreak{}dashboard} đáp ứng đầy đủ yêu cầu mobile-first của đề bài; \code{parent\_\allowbreak{}ui/\allowbreak{}} là thành phần mở rộng dùng chung 100\% REST Cookie/CSRF và WSS \code{/\allowbreak{}api/\allowbreak{}v1/\allowbreak{}ws/\allowbreak{}parent}, đồng bộ \code{7} tab. \\ \hline
+\rowcolor{rowalt} \textbf{\code{C14}} & Hỗ trợ chạy kép Windows Service (\code{Local\allowbreak{}System}) và \code{run\_\allowbreak{}familio.\allowbreak{}ps1} + \code{.\allowbreak{}runtime/\allowbreak{}}. & \code{agent/\allowbreak{}service/\allowbreak{}win\_\allowbreak{}service.\allowbreak{}py} cài đặt đủ Windows Service + SCM Recovery + Protected ACL; \code{.\allowbreak{}runtime/\allowbreak{}} (hoặc \code{C:\allowbreak{}\textbackslash{}\allowbreak{}Program\allowbreak{}Data\textbackslash{}\allowbreak{}Familio} qua \code{FAMILIO\_\allowbreak{}DATA\_\allowbreak{}DIR}) giúp tái lập sạch trong \code{15} phút không làm bẩn máy chấm. \\ \hline
+\textbf{\code{C15}} & Chu kỳ Heartbeat \code{60s} trên Service và \code{-{}-interval 15} trong \code{run\_\allowbreak{}familio.\allowbreak{}ps1}. & Mặc định ở \code{agent/\allowbreak{}main.\allowbreak{}py} và Windows Service đúng \code{60s} theo đặc tả; script trình diễn truyền \code{-{}-interval 15} rút ngắn chu kỳ cập nhật số liệu hiển thị khi demo. \\ \hline
+\rowcolor{rowalt} \textbf{\code{C16}} & Di trú lược đồ SQLite idempotent trong \code{init\_\allowbreak{}db(\allowbreak{})} thay vì dùng Alembic. & \code{CREATE TABLE IF NOT EXISTS} kết hợp kiểm tra cột \code{ALTER TABLE} và tự động nâng cấp mã hóa bản ghi cũ giúp khởi chạy 1 lệnh, giảm phụ thuộc thư viện. \\ \hline
+\textbf{\code{C17}} & Xuất CSV phía Server kết hợp xuất PDF phía client (\code{@media print} / \code{QPrinter}). & Tránh phụ thuộc thư viện nhị phân ngoài (GTK/WeasyPrint) khó cài trên máy Windows sạch; CSV vẫn xuất trực tiếp từ Server kèm UTF-8 BOM và chống Formula Injection. \\ \hline
+\rowcolor{rowalt} \textbf{\code{C18}} & Kết hợp \code{AES-\allowbreak{}256-\allowbreak{}GCM} trên Server và Windows DPAPI trên Agent. & Bảo vệ \code{policy\_\allowbreak{}secret}/\code{csrf\_\allowbreak{}token} bằng \code{AES-\allowbreak{}256-\allowbreak{}GCM} và băm \code{SHA-\allowbreak{}256} \code{session\_\allowbreak{}id} phía Server; phía máy trẻ dùng DPAPI gắn \code{Machine\allowbreak{}Guid} + Protected NTFS ACL thay vì giữ thêm tệp khóa AES thô. \\ \hline
+\textbf{\code{C19}} & Ẩn địa chỉ IP và JSON thô trên giao diện \textit{Nhật ký thay đổi} của trẻ. & Server vẫn lưu và trả đủ \code{ip\_\allowbreak{}address}, \code{old\_\allowbreak{}value\_\allowbreak{}json}, \code{new\_\allowbreak{}value\_\allowbreak{}json} qua API; UI trẻ hiển thị tóm tắt tiếng Việt trực quan phù hợp lứa tuổi tiểu học. \\ \hline
+\end{longtable}
+}
+
+\section{Giới hạn kỹ thuật hiện tại}
+
+\begin{enumerate}
+
+\item \textbf{Giới hạn Session 0 với \code{Get\allowbreak{}Foreground\allowbreak{}Window(\allowbreak{})} (\code{E18}):} Khi \code{OGK-\allowbreak{}Agent} chạy dưới dạng Windows Service tại Session 0 (\code{Local\allowbreak{}System}), lời gọi Win32 \code{user32.\allowbreak{}Get\allowbreak{}Foreground\allowbreak{}Window(\allowbreak{})} trả về \code{0} do cô lập phiên (Session 0 Isolation); thống kê ứng dụng hoạt động ở chế độ Service quy về nhóm tổng \code{\textquotedbl{}Máy tính\textquotedbl{}} thay vì từng cửa sổ tiền cảnh (chưa có kênh chuyển tiếp cửa sổ tiền cảnh từ tiến trình \code{Child Tray UI} ở Session 1).
+
+\item \textbf{Giới hạn giao diện cấu hình nâng cao F2:} Tầng thực thi \code{App\allowbreak{}Controller} và \code{Local\allowbreak{}Dns\allowbreak{}Proxy} đã hỗ trợ đầy đủ đối chiếu mã băm \code{SHA-\allowbreak{}256}, chế độ \code{ALLOWLIST} và chặn DoH; tuy nhiên giao diện phụ huynh hiện tập trung vào chế độ \code{BLOCKLIST} theo danh sách ứng dụng ghi nhận tự động và bật chặn DoH cố định ở Agent, chưa mở biểu mẫu nhập tay mã băm \code{SHA-\allowbreak{}256}, nút chuyển \code{ALLOWLIST} hay công tắc DoH riêng.
+
+\item \textbf{Giới hạn đường vòng tầng nhân và hệ điều hành:} Bộ lọc user-mode \code{Local\allowbreak{}Dns\allowbreak{}Proxy} không chặn trực tiếp cổng DoT (\code{TCP/\allowbreak{}853}), lưu lượng VPN mã hóa mức gói tin, truy cập bằng IP trần, Windows Safe Mode hay khởi động USB Live (yêu cầu khóa BIOS/UEFI, tài khoản Admin riêng của phụ huynh hoặc bổ sung WFP kernel driver).
+
+\end{enumerate}
+
+\section{Hướng phát triển kỹ thuật}
+
+\begin{itemize}
+
+\item \textbf{Chuyển tiếp cửa sổ tiền cảnh từ Session 1 (\code{E18}):} Bổ sung bản tin định kỳ trên Named Pipe từ \code{Child Tray UI} (Session 1) báo cửa sổ tiền cảnh hiện hành xuống Service Session 0, kết hợp xác minh PID/đường dẫn và mã băm \code{SHA-\allowbreak{}256} tại Service.
+
+\item \textbf{Mở rộng giao diện F2 \& xác thực hai yếu tố:} Bổ sung biểu mẫu nhập/chọn tệp tính \code{SHA-\allowbreak{}256}, công tắc \code{ALLOWLIST}/\code{BLOCKLIST} và xác thực hai yếu tố \code{TOTP (\allowbreak{}RFC 6238)} cho tài khoản phụ huynh.
+
+\item \textbf{Tăng cường lọc tầng mạng:} Nghiên cứu bổ sung Windows Filtering Platform (WFP) ở mức giới hạn (chặn cổng \code{853} DoT và ứng dụng VPN theo tiến trình) khi có hạ tầng ký mã EV/WHQL.
+
+\end{itemize}
+
+\clearpage\phantomsection\renewcommand{\thetable}{K.\arabic{table}}\setcounter{table}{0}
+
+\chapter*{KẾT LUẬN \& TÀI LIỆU THAM KHẢO}
+
+\addcontentsline{toc}{chapter}{KẾT LUẬN \& TÀI LIỆU THAM KHẢO}
+
+\phantomsection\section*{1. Kết luận}
+
+\addcontentsline{toc}{section}{1. Kết luận}
+
+Đồ án đã thiết kế, cài đặt và kiểm chứng hoàn chỉnh hệ thống \textbf{Familio (OpenGuard Kids)} trên Windows 10/11 (x64) theo mô hình kiến trúc Client--Server kết hợp Offline-First và nguyên tắc minh bạch chống chạy ẩn. Hệ thống đáp ứng trọn vẹn 5 nhóm yêu cầu chức năng (\code{F1}--\code{F5}), đạt \textbf{93/93 PASS} kiểm thử tự động, \code{0} lỗi kiểm tra tĩnh, khắc phục triệt để \textbf{28 lỗi} (\code{[B01]}--\code{[B28]}) và đạt các chỉ tiêu đo tự động cốt lõi về lọc DNS (\code{30/\allowbreak{}30} chặn, \code{0/\allowbreak{}20} dương tính giả giáo dục, Cache Hit \code{p50 =\allowbreak{} 0.877 ms}), áp dụng chính sách E2E (\code{p50 =\allowbreak{} 106.261 ms}), phục hồi sự cố và chống chỉnh đồng hồ.
+
+
+{
+\footnotesize
+\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{codefg}#1}}
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{longtable}{|>{\raggedright\arraybackslash}p{4.64cm}|>{\centering\arraybackslash}p{2.70cm}|>{\raggedright\arraybackslash}p{7.46cm}|}
+\caption{Đối chiếu trạng thái các hạng mục sản phẩm nộp bài theo Mục 8 đề bài} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục nộp bài}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái tại mốc \code{3a50991}}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Ghi chú hoàn tất trước khi nộp cuối}}} \\
+\hline
+\endfirsthead
+\multicolumn{3}{l}{\textit{(Tiếp theo bảng trước)}} \\
+\hline
+\rowcolor{navy} {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Hạng mục nộp bài}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Trạng thái tại mốc \code{3a50991}}}} & {\DeclareRobustCommand{\code}[1]{{\upshape\ttfamily\color{white}#1}}\textcolor{white}{\textbf{Ghi chú hoàn tất trước khi nộp cuối}}} \\
+\hline
+\endhead
+\hline
+\endfoot
+\hline
+\endlastfoot
+\code{/\allowbreak{}agent}, \code{/\allowbreak{}server}, \code{/\allowbreak{}dashboard}, \code{/\allowbreak{}README.\allowbreak{}md} & \textbf{Đạt 100\%} & Đã vá và kiểm chứng chạy ổn định trên máy Windows sạch (\code{d8a63b5} / \code{906956f}). \\ \hline
+\rowcolor{rowalt} \code{/\allowbreak{}tests} (\code{93} bài) & \textbf{Đạt 100\% (\code{93/\allowbreak{}93 PASS})} & Đã đính kèm ảnh chụp kết quả chạy \code{test\_\allowbreak{}93\_\allowbreak{}pass.\allowbreak{}png} và 3 ảnh chi tiết. \\ \hline
+\code{/\allowbreak{}docs/\allowbreak{}PRIVACY.\allowbreak{}md}, \code{/\allowbreak{}docs/\allowbreak{}THREATMODEL.\allowbreak{}md} & \textbf{Đạt 100\%} & Đủ bảng dữ liệu + bản cho trẻ; 10 STRIDE + ASVS. \\ \hline
+\rowcolor{rowalt} \code{/\allowbreak{}docs/\allowbreak{}AI\_\allowbreak{}USAGE.\allowbreak{}md} & \textbf{Đạt 100\%} & Đã khai báo đầy đủ Gemini, Antigravity, Figma MCP, Codex và tỷ lệ \code{33\% /\allowbreak{} 34\% /\allowbreak{} 33\%}. \\ \hline
+\code{/\allowbreak{}docs/\allowbreak{}Bao\allowbreak{}Cao.\allowbreak{}docx} \& \code{/\allowbreak{}docs/\allowbreak{}Bao\allowbreak{}Cao\allowbreak{}Ky\allowbreak{}Thuat\allowbreak{}Mang.\allowbreak{}pdf} & \textbf{Đạt 100\% nội dung \& M1--M6} & Đã điền \code{\%}, nhúng đủ \code{15} ảnh thật (\code{M1}--\code{M6}, UI, \code{93/\allowbreak{}93 PASS}) và tệp \code{.\allowbreak{}pcapng}. \\ \hline
+\rowcolor{rowalt} \code{/\allowbreak{}demo/\allowbreak{}video.\allowbreak{}mp4} & \textbf{Đang hoàn thiện} & \todo{[NHÓM TỰ ĐIỀN: Đặt bản dựng cuối video demo 5--7 phút vào demo/video.mp4]} \\ \hline
+\end{longtable}
+}
+
+\phantomsection\section*{2. Tài liệu tham khảo}
+
+\addcontentsline{toc}{section}{2. Tài liệu tham khảo}
+
+\begin{enumerate}
+
+\item Chính phủ nước CHXHCN Việt Nam, \textit{Nghị định số 13/2023/NĐ-CP ngày 17/04/2023 về bảo vệ dữ liệu cá nhân} (Điều 20: Bảo vệ dữ liệu cá nhân của trẻ em).
+
+\item IETF RFC 8446 (2018), \textit{The Transport Layer Security (TLS) Protocol Version 1.3} \& RFC 5280 (2008), \textit{Internet X.509 Public Key Infrastructure Certificate and CRL Profile}.
+
+\item IETF RFC 6455 (2011), \textit{The WebSocket Protocol}.
+
+\item IETF RFC 1035 (1987), \textit{Domain Names --- Implementation and Specification} \& RFC 2606 (1999), \textit{Reserved Top Level DNS Names}.
+
+\item OWASP Foundation, \textit{Application Security Verification Standard (ASVS) v4.0.3}.
+
+\item Microsoft Learn, \textit{Windows Named Pipes Security, Service Recovery Options (SCM), Data Protection API (DPAPI) \& Session 0 Isolation}.
+
+\item FastAPI, Uvicorn, SQLite Write-Ahead Logging (WAL) \& PySide6 Technical Documentation.
+
+\item Kho mã nguồn đồ án Familio (OpenGuard Kids), nhánh \code{main}, commit \code{906956f}, \code{https:\allowbreak{}/\allowbreak{}/\allowbreak{}github.\allowbreak{}com/\allowbreak{}Miken\allowbreak{}Vo/\allowbreak{}Familio}.
+
+\end{enumerate}
+
+\end{document}
