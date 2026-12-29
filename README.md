@@ -169,4 +169,4 @@ Familio/
 - Hướng dẫn tải, cài đặt & sử dụng: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) · Phụ lục kỹ thuật mạng (M1–M6): [`docs/NETWORK_APPENDIX_M1_M6.md`](docs/NETWORK_APPENDIX_M1_M6.md)
 - Chính sách quyền riêng tư: [`docs/PRIVACY.md`](docs/PRIVACY.md) · Mô hình mối đe dọa: [`docs/THREATMODEL.md`](docs/THREATMODEL.md) · Tuyên bố AI: [`docs/AI_USAGE.md`](docs/AI_USAGE.md)
 - Hợp đồng API: [`docs/api_contract_v1.md`](docs/api_contract_v1.md) · [`docs/api_contract_v2.md`](docs/api_contract_v2.md) · Tổng hợp tính năng: [`report/FEATURES_SUMMARY.md`](report/FEATURES_SUMMARY.md)
-- Video demo (nhóm tự ghi hình 5–7 phút và đặt trước khi nộp): `/demo/video.mp4`
+- Video demo (YouTube): https://www.youtube.com/watch?v=q7TeDX2BMWs (bản lưu cục bộ: `demo/video.mp4`)
